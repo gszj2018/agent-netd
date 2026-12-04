@@ -217,9 +217,7 @@ impl Limits {
             || !(1..=1_048_576).contains(&self.max_http_header_bytes)
             || timeouts.iter().any(|n| !(1..=86_400_000).contains(n))
         {
-            return Err(Error::Config(
-                "limits must be positive and within supported bounds",
-            ));
+            return Err(Error::Config("limits must be positive and within supported bounds"));
         }
         Ok(())
     }

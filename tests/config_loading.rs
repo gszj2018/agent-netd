@@ -229,17 +229,9 @@ fn loads_referenced_credentials() {
         0o600,
     );
     let candidate = load_config(&fixture.main).unwrap();
-    assert_eq!(
-        candidate
-            .config()
-            .upstream
-            .auth
-            .as_ref()
-            .unwrap()
-            .username
-            .expose_secret(),
-        "fictional-user"
-    );
+    let auth = candidate.config().upstream.auth.as_ref().unwrap();
+    assert_eq!(auth.username, "fictional-user");
+    assert_eq!(auth.password.expose_secret(), "fictional-password");
 }
 
 #[cfg(unix)]
@@ -490,6 +482,23 @@ fn bounded_input_and_redacted_parse_failure() {
     let output = format!("{error} {error:?}");
     assert!(!output.contains("fictional-invalid-field"));
     assert!(!output.contains("fictional-api-key"));
+    assert!(matches!(
+        error,
+        Error::RedactedYaml {
+            role: FileRole::Credentials,
+            ..
+        }
+    ));
+    fixture.main(&fixture.config().replace("level: \"info\"", "level: invalid-log-level"));
+    let error = load_config(&fixture.main).unwrap_err();
+    assert!(error.to_string().contains("invalid-log-level"));
+    assert!(matches!(
+        error,
+        Error::Yaml {
+            role: FileRole::MainConfig,
+            ..
+        }
+    ));
     fixture.main(&"#".repeat(1024 * 1024 + 1));
     assert!(load_config(&fixture.main).is_err());
 }

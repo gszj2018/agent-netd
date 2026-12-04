@@ -13,7 +13,12 @@ pub use files::OpenedFile;
 pub use schema::{ErrorLogConfig, Limits, LogFormat, LogLevel, LoggingConfig, RequestLogConfig};
 pub use secrets::{ApiKey, SecretValue, UpstreamAuth};
 
-use self::{files::Protection, schema::ConfigFile, secrets::Credentials, yaml::parse};
+use self::{
+    files::Protection,
+    schema::ConfigFile,
+    secrets::Credentials,
+    yaml::{parse, parse_credentials},
+};
 
 pub(crate) mod files;
 mod schema;
@@ -184,7 +189,7 @@ pub fn load_config(path: &Path) -> Result<ConfigCandidate> {
 
     let credentials = if let Some(reference) = raw.secrets.as_ref() {
         let mut file = files::open_required(FileRole::Credentials, &reference.file, Protection::Private)?;
-        let value: Credentials = parse(&files::read_text(&mut file, MAX_CONFIG_BYTES)?, FileRole::Credentials)?;
+        let value = parse_credentials(&files::read_text(&mut file, MAX_CONFIG_BYTES)?)?;
         inputs.push(file);
         value
     } else {

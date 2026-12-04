@@ -13,7 +13,7 @@ fn sample_config() -> String {
 fn compile_config(main: &str, secrets: &str) -> Result<Arc<RuntimeConfig>> {
     let raw: ConfigFile = parse(main, FileRole::MainConfig)?;
     raw.check_paths()?;
-    let credentials: Credentials = parse(secrets, FileRole::Credentials)?;
+    let credentials = parse_credentials(secrets)?;
     credentials.validate()?;
     let path = Path::new(config_root()).join("config.yaml");
     build_runtime_config(raw, credentials, path, CaStatus::Absent)
@@ -260,11 +260,7 @@ fn references_and_target_normalization() {
 
 #[test]
 fn provider_authentication_header_validation() {
-    let credentials: Credentials = parse(
-        "api_keys:\n  demo:\n    value: fictional-key\nupstream_auths: {}",
-        FileRole::Credentials,
-    )
-    .unwrap();
+    let credentials = parse_credentials("api_keys:\n  demo:\n    value: fictional-key\nupstream_auths: {}").unwrap();
     credentials.validate().unwrap();
     let keys: HashMap<_, _> = credentials
         .api_keys
@@ -352,11 +348,7 @@ fn provider_targets_share_api_keys() {
 
 #[test]
 fn provider_mapping_validates_each_placeholder_and_reference() {
-    let credentials: Credentials = parse(
-        "api_keys:\n  demo:\n    value: fictional-key\nupstream_auths: {}",
-        FileRole::Credentials,
-    )
-    .unwrap();
+    let credentials = parse_credentials("api_keys:\n  demo:\n    value: fictional-key\nupstream_auths: {}").unwrap();
     credentials.validate().unwrap();
     let keys: HashMap<_, _> = credentials
         .api_keys
@@ -431,25 +423,4 @@ fn manual_ca_creation_requires_unused_outputs() {
         );
         std::fs::remove_file(&path).unwrap();
     }
-}
-
-#[test]
-fn parse_errors_do_not_leak_source() {
-    let error = parse::<Credentials>(
-        "upstream_auths: {}\napi_keys:\n  test:\n    unknown: 'fictional-secret'\n    value: 'fictional-key'",
-        FileRole::Credentials,
-    )
-    .err()
-    .unwrap();
-    let output = format!("{error} {error:?}");
-    assert!(!output.contains("fictional-secret"));
-    assert!(!output.contains("fictional-key"));
-    assert!(matches!(
-        error,
-        Error::Yaml {
-            role: FileRole::Credentials,
-            ..
-        }
-    ));
-    assert!(output.contains("invalid YAML in credentials"));
 }

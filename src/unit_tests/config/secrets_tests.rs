@@ -43,8 +43,15 @@ fn upstream_limits_and_secret_debug() {
     .unwrap();
     file.validate().unwrap();
     let debug = format!("{:?}", file.upstream_auths["test"]);
-    assert!(!debug.contains("demo-user"));
+    assert!(debug.contains("demo-user"));
     assert!(!debug.contains("demo-password"));
-    file.upstream_auths.get_mut("test").unwrap().password = SecretValue("a".repeat(256));
-    assert!(file.validate().is_err());
+    for length in [0, 1, 255, 256] {
+        file.upstream_auths.get_mut("test").unwrap().username = "a".repeat(length);
+        assert_eq!(file.validate().is_ok(), (1..=255).contains(&length));
+    }
+    file.upstream_auths.get_mut("test").unwrap().username = "demo-user".into();
+    for length in [0, 1, 255, 256] {
+        file.upstream_auths.get_mut("test").unwrap().password = SecretValue("a".repeat(length));
+        assert_eq!(file.validate().is_ok(), (1..=255).contains(&length));
+    }
 }

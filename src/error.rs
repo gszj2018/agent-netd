@@ -29,7 +29,7 @@ impl fmt::Display for FileRole {
     }
 }
 
-/// Diagnostics deliberately exclude untrusted values and parser source text.
+/// Credential diagnostics exclude sensitive values and parser source text.
 #[derive(Debug, Error)]
 pub enum Error {
     #[error("invalid domain name")]
@@ -48,8 +48,10 @@ pub enum Error {
     FileMode { role: FileRole, path: PathBuf },
     #[error("cannot identify {role}: {path:?}")]
     FileIdentity { role: FileRole, path: PathBuf },
+    #[error("invalid YAML in {role}: {source}")]
+    Yaml { role: FileRole, source: yaml_serde::Error },
     #[error("invalid YAML in {role}{location}")]
-    Yaml { role: FileRole, location: String },
+    RedactedYaml { role: FileRole, location: String },
     #[error("could not initialize service diagnostics")]
     Diagnostics,
     #[error("not implemented in this development stage: {0}")]

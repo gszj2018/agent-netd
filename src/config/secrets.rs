@@ -50,7 +50,7 @@ impl ApiKey {
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct UpstreamAuth {
-    pub username: SecretValue,
+    pub username: String,
     pub password: SecretValue,
 }
 
@@ -81,9 +81,8 @@ impl Credentials {
         }
         for (name, auth) in &self.upstream_auths {
             if !valid_reference(name)
-                || ![&auth.username, &auth.password]
-                    .iter()
-                    .all(|s| (1..=255).contains(&s.expose_secret().len()))
+                || !(1..=255).contains(&auth.username.len())
+                || !(1..=255).contains(&auth.password.expose_secret().len())
             {
                 return Err(Error::Config("invalid upstream auth"));
             }
