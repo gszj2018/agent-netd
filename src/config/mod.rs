@@ -7,7 +7,7 @@ use std::{
     sync::Arc,
 };
 
-use crate::{AccessPolicy, Destination, DomainName, Error, FileRole, Host, HostRules, Result};
+use crate::{AccessPolicy, Destination, DomainName, Error, FileRole, HostRules, Result};
 
 pub use files::OpenedFile;
 pub use schema::{ErrorLogConfig, Limits, LogFormat, LogLevel, LoggingConfig, RequestLogConfig};
@@ -31,8 +31,6 @@ mod yaml;
 mod tests;
 
 const MAX_CONFIG_BYTES: usize = 1024 * 1024;
-const MAX_RULES: usize = 4096;
-const MAX_TARGETS: usize = 256;
 
 #[derive(Debug)]
 pub struct RuntimeConfig {
@@ -233,12 +231,6 @@ fn build_runtime_config(
         return Err(Error::Config("server.listen port must be nonzero"));
     }
     raw.limits.check()?;
-    if raw.acl.rules.len() + raw.upstream.exclude.len() > MAX_RULES {
-        return Err(Error::Config("too many ACL or exclusion rules"));
-    }
-    if raw.provider_auth.targets.len() > MAX_TARGETS {
-        return Err(Error::Config("too many provider credential injection targets"));
-    }
     let acl = AccessPolicy {
         default: raw.acl.default,
         rules: raw
@@ -254,11 +246,6 @@ fn build_runtime_config(
         .as_deref()
         .map(Destination::parse_endpoint)
         .transpose()?;
-    if let Some(endpoint) = &socks
-        && obvious_self_loop(raw.server.listen, endpoint)
-    {
-        return Err(Error::Config("upstream points to the SOCKS5 listener"));
-    }
     let mut auths: HashMap<_, _> = credentials
         .upstream_auths
         .into_iter()
@@ -315,21 +302,4 @@ fn build_runtime_config(
         logging: raw.logging,
         limits: raw.limits,
     }))
-}
-
-fn obvious_self_loop(listen: SocketAddr, upstream: &Destination) -> bool {
-    if listen.port() != upstream.port.get() {
-        return false;
-    }
-    match &upstream.host {
-        Host::Ip(ip) => {
-            // Canonicalization here is only for obvious listener conflicts, not ACLs.
-            let ip = ip.to_canonical();
-            let bound = listen.ip().to_canonical();
-            ip == bound || (bound.is_unspecified() && ip.is_loopback() && (bound.is_ipv6() || ip.is_ipv4()))
-        }
-        Host::Domain(name) => {
-            name.as_str() == "localhost" && (listen.ip().is_loopback() || listen.ip().is_unspecified())
-        }
-    }
 }

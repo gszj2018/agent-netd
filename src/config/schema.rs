@@ -182,7 +182,7 @@ impl From<LogLevel> for tracing::Level {
     }
 }
 
-/// Limits are finite and bounded before a runtime snapshot is created.
+/// Limits must be positive before a runtime snapshot is created.
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct Limits {
@@ -213,11 +213,8 @@ impl Limits {
             self.udp_peer_idle_timeout_ms,
             self.shutdown_grace_ms,
         ];
-        if counts.iter().any(|n| !(1..=65536).contains(n))
-            || !(1..=1_048_576).contains(&self.max_http_header_bytes)
-            || timeouts.iter().any(|n| !(1..=86_400_000).contains(n))
-        {
-            return Err(Error::Config("limits must be positive and within supported bounds"));
+        if counts.contains(&0) || self.max_http_header_bytes == 0 || timeouts.contains(&0) {
+            return Err(Error::Config("limits must be positive"));
         }
         Ok(())
     }

@@ -1,3 +1,5 @@
+use crate::Host;
+
 use super::*;
 
 const EMPTY_CREDENTIALS: &str = "api_keys: {}\nupstream_auths: {}\n";
@@ -84,11 +86,10 @@ fn strict_schema_and_bounds() {
             "  rules:\n    - { domain: api.example.com, action: allow, unknown: true }",
         ),
         ("max_connections: 256", "max_connections: 0"),
-        ("idle_timeout_ms: 300000", "idle_timeout_ms: 86400001"),
+        ("idle_timeout_ms: 300000", "idle_timeout_ms: 0"),
         ("listen: \"127.0.0.1:1080\"", "listen: '127.0.0.1:0'"),
         ("upstream:\n", "upstream:\n  socks: 'proxy.example.com'\n"),
         ("upstream:\n", "upstream:\n  socks: '127.0.0.1:0'\n"),
-        ("upstream:\n", "upstream:\n  socks: '127.0.0.1:1080'\n"),
     ] {
         assert!(
             compile_config(&sample.replace(from, to), EMPTY_CREDENTIALS).is_err(),

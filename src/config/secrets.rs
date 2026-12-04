@@ -10,8 +10,6 @@ use super::validation::{valid_header_value, valid_reference};
 #[path = "../unit_tests/config/secrets_tests.rs"]
 mod tests;
 
-const MAX_CREDENTIALS: usize = 1024;
-
 /// A sensitive string with an explicitly redacted Debug implementation and no
 /// Display implementation. This does not promise automatic memory zeroization.
 #[derive(Deserialize)]
@@ -72,9 +70,6 @@ impl Credentials {
     }
 
     pub(super) fn validate(&self) -> Result<()> {
-        if self.api_keys.len() + self.upstream_auths.len() > MAX_CREDENTIALS {
-            return Err(Error::Config("too many credentials"));
-        }
         for (name, key) in &self.api_keys {
             if !valid_reference(name) {
                 return Err(Error::Config("invalid credential name"));
