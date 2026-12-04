@@ -203,23 +203,19 @@ fn references_and_target_normalization() {
     let credentials = "api_keys:\n  demo:\n    value: fictional-api-key\nupstream_auths:\n  proxy:\n    username: fictional-user\n    password: fictional-password";
     let root = config_root();
     let ca = format!("  ca_cert_file: '{root}/ca.crt'\n  ca_key_file: '{root}/ca.key'");
-    let target = "    'API.Example.COM.':\n      port: 443\n      auth:\n        kind: bearer\n      name: 'demo'\n      placeholder: 'fictional-placeholder'";
+    let target = "    'API.Example.COM.':\n      auth:\n        kind: bearer\n      mapping:\n        'fictional-placeholder': 'demo'";
     let sample = sample_config();
     let configured = sample.replace("\n  targets: {}\n", &format!("\n{ca}\n  targets:\n{target}\n"));
     let config = compile_config(&configured, credentials).unwrap();
+    let resolved = &config.provider_auth.targets[&DomainName::parse("api.example.com").unwrap()];
+    assert!(matches!(resolved.auth, ProviderAuth::Bearer));
+    assert_eq!(resolved.auth.header_name(), "authorization");
     assert_eq!(
-        config.provider_auth.targets[&DomainName::parse("api.example.com").unwrap()]
-            .port
-            .get(),
-        443
+        resolved.mapping["fictional-placeholder"].value().expose_secret(),
+        "fictional-api-key"
     );
-    let auth = &config.provider_auth.targets[&DomainName::parse("api.example.com").unwrap()].auth;
-    assert!(matches!(auth, ProviderAuth::Bearer { .. }));
-    assert_eq!(auth.header_name(), "authorization");
-    assert_eq!(auth.value().expose_secret(), "fictional-api-key");
     let debug = format!("{config:?}");
     assert!(!debug.contains("fictional-api-key"));
-    assert!(!debug.contains("fictional-placeholder"));
     assert!(matches!(
         config.check_ca_required(),
         Err(Error::Config(
@@ -239,19 +235,6 @@ fn references_and_target_normalization() {
         )
         .is_err()
     );
-    for (port_field, expected) in [("", 443), ("      port: 8443\n", 8443)] {
-        let config = compile_config(&configured.replace("      port: 443\n", port_field), credentials).unwrap();
-        assert_eq!(
-            config.provider_auth.targets[&DomainName::parse("api.example.com").unwrap()]
-                .port
-                .get(),
-            expected
-        );
-    }
-    assert!(matches!(
-        compile_config(&configured.replace("port: 443", "port: 0"), credentials),
-        Err(Error::Port)
-    ));
     assert!(compile_config(&configured, EMPTY_CREDENTIALS).is_err());
     assert!(compile_config(&configured.replace("'demo'", "'proxy'"), credentials).is_err());
     let duplicate = configured.replace(
@@ -299,32 +282,34 @@ fn provider_authentication_header_validation() {
         "bad name",
         ":authority",
     ] {
-        let text =
-            format!("auth:\n  kind: header\n  header: '{header}'\nname: demo\nplaceholder: fictional-placeholder");
+        let text = format!("auth:\n  kind: header\n  header: '{header}'\nmapping:\n  fictional-placeholder: demo");
         let target = parse::<schema::ProviderTarget>(&text, FileRole::MainConfig).unwrap();
         assert!(ProviderTarget::resolve(target, &keys).is_err(), "{header}");
     }
     let target = parse::<schema::ProviderTarget>(
-        "auth:\n  kind: header\n  header: X-API-Key\nname: demo\nplaceholder: fictional-placeholder",
+        "auth:\n  kind: header\n  header: X-API-Key\nmapping:\n  fictional-placeholder: demo",
         FileRole::MainConfig,
     )
     .unwrap();
-    let auth = ProviderTarget::resolve(target, &keys).unwrap().auth;
-    assert_eq!(auth.header_name(), "x-api-key");
-    assert_eq!(auth.value().expose_secret(), "fictional-key");
-    assert!(!format!("{auth:?}").contains("fictional-key"));
+    let target = ProviderTarget::resolve(target, &keys).unwrap();
+    assert_eq!(target.auth.header_name(), "x-api-key");
+    assert_eq!(
+        target.mapping["fictional-placeholder"].value().expose_secret(),
+        "fictional-key"
+    );
+    assert!(!format!("{target:?}").contains("fictional-key"));
     for invalid in [
-        "name: demo",
+        "mapping: {}",
         "auth:\n  kind: bearer",
-        "auth: {}\nname: demo",
-        "auth:\n  kind: header\nname: demo",
+        "auth: {}\nmapping: {}",
+        "auth:\n  kind: header\nmapping: {}",
         "auth:\n  kind: header\n  header: X-API-Key",
-        "auth:\n  kind: invalid\nname: demo",
-        "auth:\n  kind: bearer\n  header: X-API-Key\nname: demo",
+        "auth:\n  kind: invalid\nmapping: {}",
+        "auth:\n  kind: bearer\n  header: X-API-Key\nmapping: {}",
+        "auth:\n  kind: bearer\nmapping: []",
     ] {
-        let text = format!("{invalid}\nplaceholder: fictional-placeholder");
         assert!(matches!(
-            parse::<schema::ProviderTarget>(&text, FileRole::MainConfig),
+            parse::<schema::ProviderTarget>(invalid, FileRole::MainConfig),
             Err(Error::Yaml { .. })
         ));
     }
@@ -336,20 +321,79 @@ fn provider_targets_share_api_keys() {
     let sample = sample_config();
     let configured = sample.replace(
         "  targets: {}\n",
-        &format!("  ca_cert_file: '{root}/ca.crt'\n  ca_key_file: '{root}/ca.key'\n  targets:\n    api.example.com:\n      auth:\n        kind: bearer\n      name: demo\n      placeholder: fictional-placeholder\n    api.example.net:\n      auth:\n        kind: header\n        header: X-API-Key\n      name: demo\n      placeholder: fictional-placeholder\n"),
+        &format!("  ca_cert_file: '{root}/ca.crt'\n  ca_key_file: '{root}/ca.key'\n  targets:\n    api.example.com:\n      auth:\n        kind: bearer\n      mapping:\n        fictional-placeholder: demo\n        another-placeholder: demo\n        other-key-placeholder: other\n    api.example.net:\n      auth:\n        kind: header\n        header: X-API-Key\n      mapping:\n        fictional-placeholder: demo\n"),
     );
     let config = compile_config(
         &configured,
-        "api_keys:\n  demo:\n    value: fictional-key\nupstream_auths: {}",
+        "api_keys:\n  demo:\n    value: fictional-key\n  other:\n    value: fictional-other-key\nupstream_auths: {}",
     )
     .unwrap();
-    let bearer = &config.provider_auth.targets[&DomainName::parse("api.example.com").unwrap()].auth;
-    let header = &config.provider_auth.targets[&DomainName::parse("api.example.net").unwrap()].auth;
-    let (ProviderAuth::Bearer { key: bearer_key }, ProviderAuth::Header { key: header_key, .. }) = (bearer, header)
-    else {
-        panic!("expected distinct authentication kinds");
-    };
-    assert!(Arc::ptr_eq(bearer_key, header_key));
+    let bearer = &config.provider_auth.targets[&DomainName::parse("api.example.com").unwrap()];
+    let header = &config.provider_auth.targets[&DomainName::parse("api.example.net").unwrap()];
+    assert!(matches!(bearer.auth, ProviderAuth::Bearer));
+    assert!(matches!(header.auth, ProviderAuth::Header { .. }));
+    let key = &bearer.mapping["fictional-placeholder"];
+    assert_eq!(key.value().expose_secret(), "fictional-key");
+    assert!(Arc::ptr_eq(key, &header.mapping["fictional-placeholder"]));
+    assert!(Arc::ptr_eq(key, &bearer.mapping["another-placeholder"]));
+    assert_eq!(
+        bearer.mapping["other-key-placeholder"].value().expose_secret(),
+        "fictional-other-key"
+    );
+    for missing in ["fictional", "Fictional-placeholder", "unknown-placeholder"] {
+        assert!(!bearer.mapping.contains_key(missing));
+    }
+    assert!(!header.mapping.contains_key("another-placeholder"));
+    let debug = format!("{config:?}");
+    for secret in ["fictional-key", "fictional-other-key"] {
+        assert!(!debug.contains(secret));
+    }
+}
+
+#[test]
+fn provider_mapping_validates_each_placeholder_and_reference() {
+    let credentials: Credentials = parse(
+        "api_keys:\n  demo:\n    value: fictional-key\nupstream_auths: {}",
+        FileRole::Credentials,
+    )
+    .unwrap();
+    credentials.validate().unwrap();
+    let keys: HashMap<_, _> = credentials
+        .api_keys
+        .into_iter()
+        .map(|(name, key)| (name, Arc::new(key)))
+        .collect();
+    for placeholder in [
+        String::new(),
+        " leading".into(),
+        "trailing ".into(),
+        "line\nbreak".into(),
+        "x".repeat(8193),
+    ] {
+        let target = schema::ProviderTarget {
+            auth: schema::ProviderAuthMethod::Bearer {},
+            mapping: HashMap::from([
+                ("valid-placeholder".into(), "demo".into()),
+                (placeholder, "demo".into()),
+            ]),
+        };
+        assert!(matches!(
+            ProviderTarget::resolve(target, &keys),
+            Err(Error::Config("invalid provider credential placeholder"))
+        ));
+    }
+    let target = parse::<schema::ProviderTarget>(
+        "auth:\n  kind: bearer\nmapping:\n  valid-placeholder: demo\n  invalid-placeholder: unknown",
+        FileRole::MainConfig,
+    )
+    .unwrap();
+    assert!(matches!(
+        ProviderTarget::resolve(target, &keys),
+        Err(Error::Config("unknown API key reference"))
+    ));
+    let target = parse::<schema::ProviderTarget>("auth:\n  kind: bearer\nmapping: {}", FileRole::MainConfig).unwrap();
+    let resolved = ProviderTarget::resolve(target, &keys).unwrap();
+    assert!(!resolved.mapping.contains_key("any-placeholder"));
 }
 
 #[test]

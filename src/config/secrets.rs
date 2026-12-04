@@ -23,10 +23,6 @@ impl fmt::Debug for SecretValue {
 }
 
 impl SecretValue {
-    pub(super) fn from_string(value: String) -> Self {
-        Self(value)
-    }
-
     pub fn expose_secret(&self) -> &str {
         &self.0
     }

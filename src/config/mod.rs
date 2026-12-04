@@ -3,7 +3,6 @@
 use std::{
     collections::HashMap,
     net::SocketAddr,
-    num::NonZeroU16,
     path::{Path, PathBuf},
     sync::Arc,
 };
@@ -66,19 +65,14 @@ pub enum CaStatus {
 
 #[derive(Debug)]
 pub struct ProviderTarget {
-    pub port: NonZeroU16,
     pub auth: ProviderAuth,
-    pub placeholder: SecretValue,
+    pub mapping: HashMap<String, Arc<ApiKey>>,
 }
 
 impl ProviderTarget {
     fn resolve(target: schema::ProviderTarget, keys: &HashMap<String, Arc<ApiKey>>) -> Result<Self> {
-        let key = keys
-            .get(&target.name)
-            .cloned()
-            .ok_or(Error::Config("unknown API key reference"))?;
         let auth = match target.auth {
-            schema::ProviderAuthMethod::Bearer {} => ProviderAuth::Bearer { key },
+            schema::ProviderAuthMethod::Bearer {} => ProviderAuth::Bearer,
             schema::ProviderAuthMethod::Header { mut header } => {
                 if !secrets::valid_header_name(&header) {
                     return Err(Error::Config("invalid API key header name"));
@@ -87,38 +81,38 @@ impl ProviderTarget {
                 if secrets::forbidden_header(&header) {
                     return Err(Error::Config("reserved API key header name"));
                 }
-                ProviderAuth::Header { header, key }
+                ProviderAuth::Header { header }
             }
         };
-        let port = NonZeroU16::new(target.port.unwrap_or(443)).ok_or(Error::Port)?;
-        if !secrets::valid_header_value(&target.placeholder) {
-            return Err(Error::Config("invalid provider credential placeholder"));
-        }
-        Ok(Self {
-            port,
-            auth,
-            placeholder: SecretValue::from_string(target.placeholder),
-        })
+        let mapping = target
+            .mapping
+            .into_iter()
+            .map(|(placeholder, name)| {
+                if !secrets::valid_header_value(&placeholder) {
+                    return Err(Error::Config("invalid provider credential placeholder"));
+                }
+                let key = keys
+                    .get(&name)
+                    .cloned()
+                    .ok_or(Error::Config("unknown API key reference"))?;
+                Ok((placeholder, key))
+            })
+            .collect::<Result<_>>()?;
+        Ok(Self { auth, mapping })
     }
 }
 
 #[derive(Debug)]
 pub enum ProviderAuth {
-    Bearer { key: Arc<ApiKey> },
-    Header { header: String, key: Arc<ApiKey> },
+    Bearer,
+    Header { header: String },
 }
 
 impl ProviderAuth {
     pub fn header_name(&self) -> &str {
         match self {
-            Self::Bearer { .. } => "authorization",
-            Self::Header { header, .. } => header,
-        }
-    }
-
-    pub fn value(&self) -> &SecretValue {
-        match self {
-            Self::Bearer { key } | Self::Header { key, .. } => key.value(),
+            Self::Bearer => "authorization",
+            Self::Header { header } => header,
         }
     }
 }

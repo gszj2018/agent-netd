@@ -116,10 +116,8 @@ pub(super) struct ProviderAuth {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct ProviderTarget {
-    pub port: Option<u16>,
-    pub name: String,
-    pub placeholder: String,
     pub auth: ProviderAuthMethod,
+    pub mapping: HashMap<String, String>,
 }
 
 #[derive(Deserialize)]

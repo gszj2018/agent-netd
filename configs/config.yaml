@@ -46,17 +46,17 @@ provider_auth:
   # To enable a target, replace targets: {} above with a domain-keyed mapping:
   # targets:
   #   api.example.com:
-  #     port: 443 # Optional, defaults to 443.
   #     auth:
   #       kind: "bearer"
-  #     name: "llm_api"
-  #     placeholder: "agent-placeholder"
+  #     mapping:
+  #       "agent-placeholder": "llm_api"
+  #       "another-placeholder": "llm_api"
   #   api.example.net:
   #     auth:
   #       kind: "header"
   #       header: "x-api-key"
-  #     name: "custom_api"
-  #     placeholder: "agent-placeholder"
+  #     mapping:
+  #       "agent-placeholder": "custom_api"
   # Also allow the targets via the ACL and configure the credentials file.
 
 # Required when a credential is referenced. The file must be private.
