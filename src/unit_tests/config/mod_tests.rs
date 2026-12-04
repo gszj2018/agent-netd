@@ -203,7 +203,7 @@ fn logging_configuration_accepts_supported_levels_and_formats() {
 fn references_and_target_normalization() {
     let credentials = "api_keys:\n  demo:\n    value: fictional-api-key\nupstream_auths:\n  proxy:\n    username: fictional-user\n    password: fictional-password";
     let root = config_root();
-    let ca = format!("  ca_cert_file: '{root}/ca.crt'\n  ca_key_file: '{root}/ca.key'");
+    let ca = format!("  ca:\n    cert_file: '{root}/ca.crt'\n    key_file: '{root}/ca.key'");
     let target = "    'API.Example.COM.':\n      auth:\n        kind: bearer\n      mapping:\n        'fictional-placeholder': 'demo'";
     let sample = sample_config();
     let configured = sample.replace("\n  targets: {}\n", &format!("\n{ca}\n  targets:\n{target}\n"));
@@ -318,7 +318,7 @@ fn provider_targets_share_api_keys() {
     let sample = sample_config();
     let configured = sample.replace(
         "  targets: {}\n",
-        &format!("  ca_cert_file: '{root}/ca.crt'\n  ca_key_file: '{root}/ca.key'\n  targets:\n    api.example.com:\n      auth:\n        kind: bearer\n      mapping:\n        fictional-placeholder: demo\n        another-placeholder: demo\n        other-key-placeholder: other\n    api.example.net:\n      auth:\n        kind: header\n        header: X-API-Key\n      mapping:\n        fictional-placeholder: demo\n"),
+        &format!("  ca:\n    cert_file: '{root}/ca.crt'\n    key_file: '{root}/ca.key'\n  targets:\n    api.example.com:\n      auth:\n        kind: bearer\n      mapping:\n        fictional-placeholder: demo\n        another-placeholder: demo\n        other-key-placeholder: other\n    api.example.net:\n      auth:\n        kind: header\n        header: X-API-Key\n      mapping:\n        fictional-placeholder: demo\n"),
     );
     let config = compile_config(
         &configured,
@@ -395,15 +395,15 @@ fn manual_ca_creation_requires_unused_outputs() {
     let mut config = compile_config(&sample_config(), EMPTY_CREDENTIALS).unwrap();
     assert!(matches!(
         config.check_ca_creation(),
-        Err(Error::Config(
-            "ca requires provider_auth.ca_cert_file and provider_auth.ca_key_file"
-        ))
+        Err(Error::Config("ca requires provider_auth.ca"))
     ));
     let provider_auth = &mut Arc::get_mut(&mut config).unwrap().provider_auth;
     let cert = temp.path().join("certs/root.pem");
     let key = temp.path().join("keys/root.key");
-    provider_auth.ca_cert_file = Some(cert.clone());
-    provider_auth.ca_key_file = Some(key.clone());
+    provider_auth.ca = Some(CaConfig {
+        cert_file: cert.clone(),
+        key_file: key.clone(),
+    });
     assert!(config.check_ca_creation().is_ok());
     assert_eq!(std::fs::read_dir(temp.path()).unwrap().count(), 0);
     for path in [cert, key] {

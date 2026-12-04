@@ -39,8 +39,9 @@ upstream:
 provider_auth:
   targets: {}
   # Configure both paths for LLM provider credential injection.
-  # ca_cert_file: "/etc/agent-netd/ca.crt"
-  # ca_key_file: "/etc/agent-netd/ca.key"
+  # ca:
+  #   cert_file: "/etc/agent-netd/ca.crt"
+  #   key_file: "/etc/agent-netd/ca.key"
   # Optional additional trust anchor for the upstream API:
   # upstream_ca_file: "/etc/agent-netd/trusted-upstream-ca.pem"
   # To enable a target, replace targets: {} above with a domain-keyed mapping:

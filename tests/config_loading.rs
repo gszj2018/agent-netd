@@ -64,7 +64,7 @@ impl Fixture {
         config.replace(
             "provider_auth:\n",
             &format!(
-                "provider_auth:\n  ca_cert_file: {}\n  ca_key_file: {}\n",
+                "provider_auth:\n  ca:\n    cert_file: {}\n    key_file: {}\n",
                 path_value(&self.root.join("certs/root.pem")),
                 path_value(&self.root.join("keys/root.key"))
             ),
@@ -186,11 +186,11 @@ fn rejects_relative_or_empty_path_fields() {
             ),
             config.replace(
                 "provider_auth:\n",
-                &format!("provider_auth:\n  ca_cert_file: {invalid_value}\n  ca_key_file: {key}\n"),
+                &format!("provider_auth:\n  ca:\n    cert_file: {invalid_value}\n    key_file: {key}\n"),
             ),
             config.replace(
                 "provider_auth:\n",
-                &format!("provider_auth:\n  ca_cert_file: {cert}\n  ca_key_file: {invalid_value}\n"),
+                &format!("provider_auth:\n  ca:\n    cert_file: {cert}\n    key_file: {invalid_value}\n"),
             ),
         ] {
             fixture.main(&text);
@@ -334,29 +334,41 @@ fn rejects_log_file_identity_conflicts() {
 }
 
 #[test]
-fn ca_paths_are_optional_but_must_be_paired() {
+fn ca_configuration_is_optional_with_required_paths() {
     let fixture = Fixture::new();
     fixture.main(&fixture.config());
     let candidate = load_config(&fixture.main).unwrap();
     let config = candidate.config();
-    assert!(config.provider_auth.ca_cert_file.is_none());
-    assert!(config.provider_auth.ca_key_file.is_none());
+    assert!(config.provider_auth.ca.is_none());
+    assert_eq!(config.provider_auth.ca_status, CaStatus::Absent);
     drop(candidate);
     let cert = fixture.root.join("certs/root.pem");
     let key = fixture.root.join("keys/root.key");
-    for (field, path) in [("ca_cert_file", &cert), ("ca_key_file", &key)] {
-        fixture.main(&fixture.config().replace(
-            "provider_auth:\n",
-            &format!("provider_auth:\n  {field}: {}\n", path_value(path)),
+    for ca in [
+        "  ca: {}\n".to_owned(),
+        format!("  ca:\n    cert_file: {}\n", path_value(&cert)),
+        format!("  ca:\n    key_file: {}\n", path_value(&key)),
+    ] {
+        fixture.main(
+            &fixture
+                .config()
+                .replace("provider_auth:\n", &format!("provider_auth:\n{ca}")),
+        );
+        assert!(matches!(
+            load_config(&fixture.main),
+            Err(Error::Yaml {
+                role: FileRole::MainConfig,
+                ..
+            })
         ));
-        assert!(load_config(&fixture.main).is_err());
     }
     fixture.main(&fixture.with_ca(&fixture.config()));
     let candidate = load_config(&fixture.main).unwrap();
     let config = candidate.config();
-    assert_eq!(config.provider_auth.ca_cert_file.as_ref(), Some(&cert));
-    assert_eq!(config.provider_auth.ca_key_file.as_ref(), Some(&key));
-    assert_eq!(config.provider_auth.ca, CaStatus::Absent);
+    let ca = config.provider_auth.ca.as_ref().unwrap();
+    assert_eq!(ca.cert_file, cert);
+    assert_eq!(ca.key_file, key);
+    assert_eq!(config.provider_auth.ca_status, CaStatus::Absent);
     assert!(!cert.parent().unwrap().exists());
     assert!(!key.parent().unwrap().exists());
 }

@@ -10,7 +10,7 @@ use std::{
 use crate::{AccessPolicy, Destination, DomainName, Error, FileRole, HostRules, Result};
 
 pub use files::OpenedFile;
-pub use schema::{ErrorLogConfig, Limits, LogFormat, LogLevel, LoggingConfig, RequestLogConfig};
+pub use schema::{CaConfig, ErrorLogConfig, Limits, LogFormat, LogLevel, LoggingConfig, RequestLogConfig};
 pub use secrets::{ApiKey, SecretValue, UpstreamAuth};
 
 use self::{
@@ -54,11 +54,10 @@ pub struct UpstreamConfig {
 
 #[derive(Debug)]
 pub struct ProviderAuthConfig {
-    pub ca_cert_file: Option<PathBuf>,
-    pub ca_key_file: Option<PathBuf>,
+    pub ca: Option<CaConfig>,
     pub upstream_ca_file: Option<PathBuf>,
     pub targets: HashMap<DomainName, ProviderTarget>,
-    pub ca: CaStatus,
+    pub ca_status: CaStatus,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -123,7 +122,7 @@ impl ProviderAuth {
 
 impl RuntimeConfig {
     pub(crate) fn check_ca_required(&self) -> Result<()> {
-        if !self.provider_auth.targets.is_empty() && self.provider_auth.ca == CaStatus::Absent {
+        if !self.provider_auth.targets.is_empty() && self.provider_auth.ca_status == CaStatus::Absent {
             return Err(Error::Config(
                 "provider credential injection requires an existing CA; run agent-netd ca --config PATH first",
             ));
@@ -132,12 +131,10 @@ impl RuntimeConfig {
     }
 
     pub(crate) fn check_ca_creation(&self) -> Result<()> {
-        let (Some(cert), Some(key)) = (&self.provider_auth.ca_cert_file, &self.provider_auth.ca_key_file) else {
-            return Err(Error::Config(
-                "ca requires provider_auth.ca_cert_file and provider_auth.ca_key_file",
-            ));
+        let Some(ca) = &self.provider_auth.ca else {
+            return Err(Error::Config("ca requires provider_auth.ca"));
         };
-        files::check_ca_outputs(cert, key)
+        files::check_ca_outputs(&ca.cert_file, &ca.key_file)
     }
 
     /// Stage one can validate paths and policy, but cannot validate TLS material.
@@ -145,7 +142,7 @@ impl RuntimeConfig {
         self.check_ca_required()?;
         if !self.provider_auth.targets.is_empty()
             || self.provider_auth.upstream_ca_file.is_some()
-            || self.provider_auth.ca == CaStatus::PresentUnverified
+            || self.provider_auth.ca_status == CaStatus::PresentUnverified
         {
             return Err(Error::Unsupported("CA and TLS configuration checks"));
         }
@@ -202,22 +199,21 @@ pub fn load_config(path: &Path) -> Result<ConfigCandidate> {
             Protection::Trusted,
         )?);
     }
-    let ca =
-        if let (Some(cert_path), Some(key_path)) = (&raw.provider_auth.ca_cert_file, &raw.provider_auth.ca_key_file) {
-            let cert = files::open_optional(FileRole::CaCertificate, cert_path, Protection::Trusted)?;
-            let key = files::open_optional(FileRole::CaPrivateKey, key_path, Protection::Private)?;
-            match (cert, key) {
-                (None, None) => CaStatus::Absent,
-                (Some(cert), Some(key)) => {
-                    inputs.extend([cert, key]);
-                    CaStatus::PresentUnverified
-                }
-                _ => return Err(Error::Config("incomplete CA certificate/key pair")),
+    let ca_status = if let Some(ca) = &raw.provider_auth.ca {
+        let cert = files::open_optional(FileRole::CaCertificate, &ca.cert_file, Protection::Trusted)?;
+        let key = files::open_optional(FileRole::CaPrivateKey, &ca.key_file, Protection::Private)?;
+        match (cert, key) {
+            (None, None) => CaStatus::Absent,
+            (Some(cert), Some(key)) => {
+                inputs.extend([cert, key]);
+                CaStatus::PresentUnverified
             }
-        } else {
-            CaStatus::Absent
-        };
-    let config = build_runtime_config(raw, credentials, path.to_path_buf(), ca)?;
+            _ => return Err(Error::Config("incomplete CA certificate/key pair")),
+        }
+    } else {
+        CaStatus::Absent
+    };
+    let config = build_runtime_config(raw, credentials, path.to_path_buf(), ca_status)?;
     Ok(ConfigCandidate { config, inputs })
 }
 
@@ -225,7 +221,7 @@ fn build_runtime_config(
     raw: ConfigFile,
     credentials: Credentials,
     config_path: PathBuf,
-    ca: CaStatus,
+    ca_status: CaStatus,
 ) -> Result<Arc<RuntimeConfig>> {
     if raw.server.listen.port() == 0 {
         return Err(Error::Config("server.listen port must be nonzero"));
@@ -293,11 +289,10 @@ fn build_runtime_config(
         udp_enabled: raw.udp.enabled,
         upstream,
         provider_auth: ProviderAuthConfig {
-            ca_cert_file: raw.provider_auth.ca_cert_file,
-            ca_key_file: raw.provider_auth.ca_key_file,
+            ca: raw.provider_auth.ca,
             upstream_ca_file: raw.provider_auth.upstream_ca_file,
             targets,
-            ca,
+            ca_status,
         },
         logging: raw.logging,
         limits: raw.limits,

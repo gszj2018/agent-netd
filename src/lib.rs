@@ -2,9 +2,9 @@
 
 pub use acl::{AccessAction, AccessDecision, AccessPolicy, AccessRule, DecisionReason, HostRule, HostRules};
 pub use config::{
-    ApiKey, CaStatus, ConfigCandidate, ErrorLogConfig, Limits, LogFormat, LogLevel, LoggingConfig, OpenedFile,
-    ProviderAuth, ProviderAuthConfig, ProviderTarget, RequestLogConfig, RuntimeConfig, SecretValue, UpstreamAuth,
-    UpstreamConfig, load_config,
+    ApiKey, CaConfig, CaStatus, ConfigCandidate, ErrorLogConfig, Limits, LogFormat, LogLevel, LoggingConfig,
+    OpenedFile, ProviderAuth, ProviderAuthConfig, ProviderTarget, RequestLogConfig, RuntimeConfig, SecretValue,
+    UpstreamAuth, UpstreamConfig, load_config,
 };
 pub use destination::{Destination, DomainName, Host};
 pub use error::{Error, FileRole, Result};

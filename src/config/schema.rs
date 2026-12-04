@@ -25,17 +25,13 @@ impl ConfigFile {
         if let Some(secrets) = &self.secrets {
             check_absolute_path(&secrets.file)?;
         }
-        match (&self.provider_auth.ca_cert_file, &self.provider_auth.ca_key_file) {
-            (Some(cert), Some(key)) => {
-                check_absolute_path(cert)?;
-                check_absolute_path(key)?;
-            }
-            (None, None) if self.provider_auth.targets.is_empty() => (),
-            _ => {
-                return Err(Error::Config(
-                    "provider_auth.ca_cert_file and provider_auth.ca_key_file must be configured together for provider credential injection",
-                ));
-            }
+        if let Some(ca) = &self.provider_auth.ca {
+            check_absolute_path(&ca.cert_file)?;
+            check_absolute_path(&ca.key_file)?;
+        } else if !self.provider_auth.targets.is_empty() {
+            return Err(Error::Config(
+                "provider_auth.ca is required for provider credential injection",
+            ));
         }
         if let Some(path) = &self.provider_auth.upstream_ca_file {
             check_absolute_path(path)?;
@@ -107,10 +103,16 @@ pub(super) struct Upstream {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct ProviderAuth {
-    pub ca_cert_file: Option<PathBuf>,
-    pub ca_key_file: Option<PathBuf>,
+    pub ca: Option<CaConfig>,
     pub upstream_ca_file: Option<PathBuf>,
     pub targets: HashMap<String, ProviderTarget>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CaConfig {
+    pub cert_file: PathBuf,
+    pub key_file: PathBuf,
 }
 
 #[derive(Deserialize)]
