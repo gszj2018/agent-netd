@@ -1,4 +1,7 @@
-use crate::{Error, ErrorLogConfig, LogFormat, Result};
+use crate::{
+    config::schema::{ErrorLogConfig, LogFormat},
+    error::{Error, Result},
+};
 
 pub(crate) fn init(config: &ErrorLogConfig) -> Result<()> {
     let builder = tracing_subscriber::fmt()

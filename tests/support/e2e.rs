@@ -5,7 +5,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-pub fn run_cli(cwd: &Path, args: &[&str]) -> ExitStatus {
+pub(crate) fn run_cli(cwd: &Path, args: &[&str]) -> ExitStatus {
     let mut child = Command::new(env!("CARGO_BIN_EXE_agent-netd"))
         .current_dir(cwd)
         .args(args)

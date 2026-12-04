@@ -1,6 +1,6 @@
-use crate::Host;
+use crate::destination::Host;
 
-use super::*;
+use super::{schema::LogFormat, *};
 
 const EMPTY_CREDENTIALS: &str = "api_keys: {}\nupstream_auths: {}\n";
 

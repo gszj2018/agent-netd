@@ -2,7 +2,7 @@
 
 use serde::de::DeserializeOwned;
 
-use crate::{Error, FileRole, Result};
+use crate::error::{Error, FileRole, Result};
 
 use super::secrets::Credentials;
 

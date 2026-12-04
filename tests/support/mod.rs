@@ -1,1 +1,1 @@
-pub mod e2e;
+pub(super) mod e2e;

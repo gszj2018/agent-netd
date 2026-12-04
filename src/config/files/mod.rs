@@ -7,12 +7,11 @@ use std::{
 };
 
 use self::identity::{FileIdentity, identify};
-pub(super) use self::mode::Protection;
-use self::mode::check_mode;
-use crate::{Error, FileRole, Result};
+use self::mode::{Protection, check_mode};
+use crate::error::{Error, FileRole, Result};
 
-pub(crate) mod identity;
-mod mode;
+mod identity;
+pub(super) mod mode;
 
 /// Keep the handle alive while its identity is used for conflict checks.
 #[derive(Debug)]
@@ -103,7 +102,7 @@ pub(super) fn check_ca_outputs(cert: &Path, key: &Path) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn check_log_conflicts(log: &OpenedFile, inputs: &[OpenedFile]) -> Result<()> {
+fn check_log_conflicts(log: &OpenedFile, inputs: &[OpenedFile]) -> Result<()> {
     if inputs.iter().any(|input| input.identity == log.identity) {
         return Err(Error::Config("request log conflicts with another opened file"));
     }

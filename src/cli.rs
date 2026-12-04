@@ -2,8 +2,11 @@ use std::{net::SocketAddr, path::PathBuf, process::ExitCode};
 
 use clap::{Args, Parser, Subcommand};
 
-use crate::config::files::check_absolute_path;
-use crate::{Error, Result, diagnostics, load_config};
+use crate::{
+    config::{files::check_absolute_path, load_config},
+    diagnostics,
+    error::{Error, Result},
+};
 
 #[cfg(test)]
 #[path = "unit_tests/cli_tests.rs"]
@@ -131,7 +134,7 @@ impl Cli {
     }
 }
 
-pub(crate) fn run() -> ExitCode {
+pub(super) fn run() -> ExitCode {
     match Cli::parse().execute() {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {

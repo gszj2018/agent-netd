@@ -2,21 +2,24 @@ use std::{collections::HashMap, net::SocketAddr, path::PathBuf};
 
 use serde::Deserialize;
 
-use crate::{AccessAction, AccessRule, Error, HostRule, Result};
+use crate::{
+    acl::{AccessAction, AccessRule, HostRule},
+    error::{Error, Result},
+};
 
 use super::files::check_absolute_path;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct ConfigFile {
-    pub server: Server,
-    pub acl: Acl,
-    pub udp: Udp,
-    pub upstream: Upstream,
-    pub provider_auth: ProviderAuth,
-    pub secrets: Option<SecretFile>,
-    pub logging: LoggingConfig,
-    pub limits: Limits,
+    pub(super) server: Server,
+    pub(super) acl: Acl,
+    pub(super) udp: Udp,
+    pub(super) upstream: Upstream,
+    pub(super) provider_auth: ProviderAuth,
+    pub(super) secrets: Option<SecretFile>,
+    pub(super) logging: LoggingConfig,
+    pub(super) limits: Limits,
 }
 
 impl ConfigFile {
@@ -43,14 +46,14 @@ impl ConfigFile {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Server {
-    pub listen: SocketAddr,
+    pub(super) listen: SocketAddr,
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Acl {
-    pub default: AccessAction,
-    pub rules: Vec<AclRule>,
+    pub(super) default: AccessAction,
+    pub(super) rules: Vec<AclRule>,
 }
 
 #[derive(Deserialize)]
@@ -89,23 +92,23 @@ impl ExcludeRule {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Udp {
-    pub enabled: bool,
+    pub(super) enabled: bool,
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Upstream {
-    pub socks: Option<String>,
-    pub auth: Option<String>,
-    pub exclude: Vec<ExcludeRule>,
+    pub(super) socks: Option<String>,
+    pub(super) auth: Option<String>,
+    pub(super) exclude: Vec<ExcludeRule>,
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct ProviderAuth {
-    pub ca: Option<CaConfig>,
-    pub upstream_ca_file: Option<PathBuf>,
-    pub targets: HashMap<String, ProviderTarget>,
+    pub(super) ca: Option<CaConfig>,
+    pub(super) upstream_ca_file: Option<PathBuf>,
+    pub(super) targets: HashMap<String, ProviderTarget>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -118,8 +121,8 @@ pub struct CaConfig {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct ProviderTarget {
-    pub auth: ProviderAuthMethod,
-    pub mapping: HashMap<String, String>,
+    pub(super) auth: ProviderAuthMethod,
+    pub(super) mapping: HashMap<String, String>,
 }
 
 #[derive(Deserialize)]
@@ -132,7 +135,7 @@ pub(super) enum ProviderAuthMethod {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct SecretFile {
-    pub file: PathBuf,
+    pub(super) file: PathBuf,
 }
 
 #[derive(Debug, Deserialize)]

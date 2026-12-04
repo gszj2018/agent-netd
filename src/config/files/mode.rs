@@ -1,8 +1,8 @@
 use std::{fs::Metadata, path::Path};
 
 #[cfg(unix)]
-use crate::Error;
-use crate::{FileRole, Result};
+use crate::error::Error;
+use crate::error::{FileRole, Result};
 
 #[derive(Clone, Copy)]
 pub(in crate::config) enum Protection {

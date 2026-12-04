@@ -7,7 +7,7 @@ use std::{
 compile_error!("File identity is only supported on Unix and Windows platforms");
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub(crate) struct FileIdentity {
+pub(super) struct FileIdentity {
     #[cfg(unix)]
     dev: u64,
     #[cfg(unix)]

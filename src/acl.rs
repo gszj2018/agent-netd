@@ -2,7 +2,10 @@ use std::net::IpAddr;
 
 use serde::Deserialize;
 
-use crate::{DomainName, Error, Host, Result};
+use crate::{
+    destination::{DomainName, Host},
+    error::{Error, Result},
+};
 
 #[cfg(test)]
 #[path = "unit_tests/acl_tests.rs"]
@@ -108,7 +111,7 @@ impl HostRule {
         Ok(Self(HostMatcher::Cidr(Cidr::parse(input)?)))
     }
 
-    pub fn matches(&self, host: &Host) -> bool {
+    fn matches(&self, host: &Host) -> bool {
         match (&self.0, host) {
             (HostMatcher::Domain(rule), Host::Domain(name)) => rule.matches(name),
             (HostMatcher::Cidr(rule), Host::Ip(ip)) => rule.matches(*ip),

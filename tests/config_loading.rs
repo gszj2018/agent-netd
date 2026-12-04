@@ -6,7 +6,11 @@ use std::{
 #[cfg(unix)]
 use std::os::unix::fs::{PermissionsExt, symlink};
 
-use agent_netd::{CaStatus, DomainName, Error, FileRole, Host, load_config};
+use agent_netd::{
+    config::{CaStatus, load_config},
+    destination::{DomainName, Host},
+    error::{Error, FileRole},
+};
 
 const EMPTY_CREDENTIALS: &str = "api_keys: {}\nupstream_auths: {}\n";
 

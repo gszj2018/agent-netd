@@ -7,22 +7,22 @@ use std::{
     sync::Arc,
 };
 
-use crate::{AccessPolicy, Destination, DomainName, Error, FileRole, HostRules, Result};
-
-pub use files::OpenedFile;
-pub use schema::{CaConfig, ErrorLogConfig, Limits, LogFormat, LogLevel, LoggingConfig, RequestLogConfig};
-pub use secrets::{ApiKey, SecretValue, UpstreamAuth};
+use crate::{
+    acl::{AccessPolicy, HostRules},
+    destination::{Destination, DomainName},
+    error::{Error, FileRole, Result},
+};
 
 use self::{
-    files::Protection,
-    schema::ConfigFile,
-    secrets::Credentials,
+    files::{OpenedFile, mode::Protection},
+    schema::{CaConfig, ConfigFile, Limits, LoggingConfig},
+    secrets::{ApiKey, Credentials, UpstreamAuth},
     yaml::{parse, parse_credentials},
 };
 
-pub(crate) mod files;
-mod schema;
-mod secrets;
+pub mod files;
+pub mod schema;
+pub mod secrets;
 mod validation;
 mod yaml;
 

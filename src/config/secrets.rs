@@ -2,7 +2,7 @@ use std::{collections::HashMap, fmt};
 
 use serde::Deserialize;
 
-use crate::{Error, Result};
+use crate::error::{Error, Result};
 
 use super::validation::{valid_header_value, valid_reference};
 
@@ -40,7 +40,7 @@ impl ApiKey {
     }
 
     fn validate(&self) -> Result<()> {
-        if !valid_header_value(self.value.expose_secret()) {
+        if !valid_header_value(self.value().expose_secret()) {
             return Err(Error::Config("invalid API key value"));
         }
         Ok(())
@@ -57,8 +57,8 @@ pub struct UpstreamAuth {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Credentials {
-    pub api_keys: HashMap<String, ApiKey>,
-    pub upstream_auths: HashMap<String, UpstreamAuth>,
+    pub(super) api_keys: HashMap<String, ApiKey>,
+    pub(super) upstream_auths: HashMap<String, UpstreamAuth>,
 }
 
 impl Credentials {

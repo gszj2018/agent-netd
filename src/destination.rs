@@ -1,6 +1,6 @@
 use std::{fmt, net::IpAddr, num::NonZeroU16};
 
-use crate::{Error, Result};
+use crate::error::{Error, Result};
 
 #[cfg(test)]
 #[path = "unit_tests/destination_tests.rs"]
