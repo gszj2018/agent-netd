@@ -1,0 +1,92 @@
+use std::{fmt, net::IpAddr, num::NonZeroU16};
+
+use crate::{Error, Result};
+
+#[cfg(test)]
+#[path = "unit_tests/destination_tests.rs"]
+mod tests;
+
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+pub struct DomainName(String);
+
+impl DomainName {
+    pub fn parse(input: &str) -> Result<Self> {
+        let name = input.strip_suffix('.').unwrap_or(input);
+        if name.is_empty() || name.len() > 253 || name.parse::<IpAddr>().is_ok() {
+            return Err(Error::Domain);
+        }
+        // Reject numeric-only names, including legacy IPv4 textual representations.
+        if name.split('.').all(|label| {
+            !label.is_empty()
+                && (label.bytes().all(|b| b.is_ascii_digit())
+                    || label
+                        .strip_prefix("0x")
+                        .or_else(|| label.strip_prefix("0X"))
+                        .is_some_and(|digits| !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_hexdigit())))
+        }) {
+            return Err(Error::Domain);
+        }
+        for label in name.split('.') {
+            if label.is_empty()
+                || label.len() > 63
+                || label.starts_with('-')
+                || label.ends_with('-')
+                || !label.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+            {
+                return Err(Error::Domain);
+            }
+        }
+        Ok(Self(name.to_ascii_lowercase()))
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Display for DomainName {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+pub enum Host {
+    Domain(DomainName),
+    Ip(IpAddr),
+}
+
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+pub struct Destination {
+    pub host: Host,
+    pub port: NonZeroU16,
+}
+
+impl Destination {
+    pub fn new(host: Host, port: u16) -> Result<Self> {
+        Ok(Self {
+            host,
+            port: NonZeroU16::new(port).ok_or(Error::Port)?,
+        })
+    }
+
+    /// Parse a configured endpoint, not a typed SOCKS5 address.
+    pub fn parse_endpoint(input: &str) -> Result<Self> {
+        if let Ok(addr) = input.parse::<std::net::SocketAddr>() {
+            if let std::net::SocketAddr::V6(v6) = addr
+                && v6.scope_id() != 0
+            {
+                return Err(Error::Config("scoped IPv6 upstream address"));
+            }
+            return Self::new(Host::Ip(addr.ip()), addr.port());
+        }
+        let (name, port) = input.rsplit_once(':').ok_or(Error::Config("upstream.socks"))?;
+        if port.is_empty() || !port.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(Error::Port);
+        }
+        Self::new(
+            Host::Domain(DomainName::parse(name)?),
+            port.parse().map_err(|_| Error::Port)?,
+        )
+    }
+}

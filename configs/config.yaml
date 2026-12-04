@@ -1,0 +1,83 @@
+# Example configuration. Copy this file and adapt it for the deployment.
+# All configured file paths must be absolute.
+
+server:
+  listen: "127.0.0.1:1080"
+
+acl:
+  default: "deny"
+  rules: []
+  # Rules are evaluated in order; the first match determines the action.
+  # rules:
+  #   - domain: "api.example.com"
+  #     action: "allow"
+  #   - domain: ".example.com"
+  #     action: "deny"
+  #   - domain: "*.service.example.org"
+  #     action: "allow"
+  #   - cidr: "192.0.2.1"
+  #     action: "deny"
+  #   - cidr: "192.0.2.0/24"
+  #     action: "allow"
+  #   - cidr: "2001:db8::/32"
+  #     action: "allow"
+
+udp:
+  enabled: false
+
+upstream:
+  # Set socks to enable the upstream proxy:
+  # socks: "127.0.0.1:1081"
+  # Optional reference to upstream authentication in the credentials file:
+  # auth: "default_user"
+  exclude: []
+  # exclude:
+  #   - domain: "api.example.com"
+  #   - cidr: "192.0.2.0/28"
+  #   - cidr: "2001:db8::1"
+
+provider_auth:
+  targets: {}
+  # Configure both paths for LLM provider credential injection.
+  # ca_cert_file: "/etc/agent-netd/ca.crt"
+  # ca_key_file: "/etc/agent-netd/ca.key"
+  # Optional additional trust anchor for the upstream API:
+  # upstream_ca_file: "/etc/agent-netd/trusted-upstream-ca.pem"
+  # To enable a target, replace targets: {} above with a domain-keyed mapping:
+  # targets:
+  #   api.example.com:
+  #     port: 443 # Optional, defaults to 443.
+  #     auth:
+  #       kind: "bearer"
+  #     name: "llm_api"
+  #     placeholder: "agent-placeholder"
+  #   api.example.net:
+  #     auth:
+  #       kind: "header"
+  #       header: "x-api-key"
+  #     name: "custom_api"
+  #     placeholder: "agent-placeholder"
+  # Also allow the targets via the ACL and configure the credentials file.
+
+# Required when a credential is referenced. The file must be private.
+# secrets:
+#   file: "/etc/agent-netd/secrets.yaml"
+
+logging:
+  error:
+    level: "info"
+    format: "text"
+  request:
+    file: "/var/log/agent-netd/requests.jsonl"
+
+limits:
+  max_connections: 256
+  max_udp_associations: 64
+  max_udp_peers_per_association: 128
+  max_http_streams_per_connection: 32
+  max_http_header_bytes: 65536
+  handshake_timeout_ms: 10000
+  connect_timeout_ms: 10000
+  idle_timeout_ms: 300000
+  udp_peer_idle_timeout_ms: 60000
+  shutdown_grace_ms: 10000

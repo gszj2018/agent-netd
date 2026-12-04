@@ -1,0 +1,65 @@
+use super::*;
+
+#[test]
+fn normalizes_domain_names() {
+    assert_eq!(
+        DomainName::parse("API.Example.COM.").unwrap().as_str(),
+        "api.example.com"
+    );
+    assert_eq!(
+        DomainName::parse("xn--bcher-kva.example").unwrap().as_str(),
+        "xn--bcher-kva.example"
+    );
+    let label = "a".repeat(63);
+    let name = format!("{label}.{label}.{label}.{}", "b".repeat(61));
+    assert_eq!(DomainName::parse(&format!("{name}.")).unwrap().as_str(), name);
+    assert!(DomainName::parse(&format!("{name}b")).is_err());
+    assert!(DomainName::parse(&"a".repeat(64)).is_err());
+}
+
+#[test]
+fn rejects_invalid_domain_forms() {
+    for invalid in [
+        "",
+        ".",
+        "a..example",
+        "example..",
+        "*.example",
+        ".example",
+        "-example",
+        "example-",
+        "a_b.example",
+        "例.example",
+        "a\0b",
+        "a b",
+        "127.0.0.1",
+        "127.1",
+        "2130706433",
+        "::1",
+        "[::1]",
+    ] {
+        assert!(DomainName::parse(invalid).is_err(), "{invalid:?}");
+    }
+}
+
+#[test]
+fn endpoint_preserves_address_family_and_validates_port() {
+    assert_eq!(
+        Destination::parse_endpoint("Api.Example:443").unwrap().host,
+        Host::Domain(DomainName::parse("api.example").unwrap())
+    );
+    assert_eq!(
+        Destination::parse_endpoint("[::ffff:192.0.2.1]:443").unwrap().host,
+        Host::Ip("::ffff:192.0.2.1".parse().unwrap())
+    );
+    for invalid in [
+        "example",
+        "example:0",
+        "example:65536",
+        "example:-1",
+        "::1:443",
+        "[fe80::1%2]:443",
+    ] {
+        assert!(Destination::parse_endpoint(invalid).is_err(), "{invalid}");
+    }
+}
