@@ -23,6 +23,7 @@ use self::{
 pub(crate) mod files;
 mod schema;
 mod secrets;
+mod validation;
 mod yaml;
 
 #[cfg(test)]
@@ -79,11 +80,11 @@ impl ProviderTarget {
         let auth = match target.auth {
             schema::ProviderAuthMethod::Bearer {} => ProviderAuth::Bearer,
             schema::ProviderAuthMethod::Header { mut header } => {
-                if !secrets::valid_header_name(&header) {
+                if !validation::valid_header_name(&header) {
                     return Err(Error::Config("invalid API key header name"));
                 }
                 header.make_ascii_lowercase();
-                if secrets::forbidden_header(&header) {
+                if validation::forbidden_header(&header) {
                     return Err(Error::Config("reserved API key header name"));
                 }
                 ProviderAuth::Header { header }
@@ -93,7 +94,7 @@ impl ProviderTarget {
             .mapping
             .into_iter()
             .map(|(placeholder, name)| {
-                if !secrets::valid_header_value(&placeholder) {
+                if !validation::valid_header_value(&placeholder) {
                     return Err(Error::Config("invalid provider credential placeholder"));
                 }
                 let key = keys
