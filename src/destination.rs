@@ -13,7 +13,7 @@ impl DomainName {
     pub fn parse(input: &str) -> Result<Self> {
         let name = input.strip_suffix('.').unwrap_or(input);
         if name.is_empty() || name.len() > 253 || name.parse::<IpAddr>().is_ok() {
-            return Err(Error::Domain);
+            return Err(Error::Address("invalid domain name"));
         }
         // Reject numeric-only names, including legacy IPv4 textual representations.
         if name.split('.').all(|label| {
@@ -24,7 +24,7 @@ impl DomainName {
                         .or_else(|| label.strip_prefix("0X"))
                         .is_some_and(|digits| !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_hexdigit())))
         }) {
-            return Err(Error::Domain);
+            return Err(Error::Address("invalid domain name"));
         }
         for label in name.split('.') {
             if label.is_empty()
@@ -33,7 +33,7 @@ impl DomainName {
                 || label.ends_with('-')
                 || !label.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
             {
-                return Err(Error::Domain);
+                return Err(Error::Address("invalid domain name"));
             }
         }
         Ok(Self(name.to_ascii_lowercase()))
@@ -66,27 +66,29 @@ impl Destination {
     pub fn new(host: Host, port: u16) -> Result<Self> {
         Ok(Self {
             host,
-            port: NonZeroU16::new(port).ok_or(Error::Port)?,
+            port: NonZeroU16::new(port).ok_or(Error::Address("invalid destination port"))?,
         })
     }
 
-    /// Parse a configured endpoint, not a typed SOCKS5 address.
+    /// Parse a textual host and port, not a typed SOCKS5 address.
     pub fn parse_endpoint(input: &str) -> Result<Self> {
         if let Ok(addr) = input.parse::<std::net::SocketAddr>() {
             if let std::net::SocketAddr::V6(v6) = addr
                 && v6.scope_id() != 0
             {
-                return Err(Error::Config("scoped IPv6 upstream address"));
+                return Err(Error::Address("scoped IPv6 destination address"));
             }
             return Self::new(Host::Ip(addr.ip()), addr.port());
         }
-        let (name, port) = input.rsplit_once(':').ok_or(Error::Config("upstream.socks"))?;
+        let (name, port) = input
+            .rsplit_once(':')
+            .ok_or(Error::Address("invalid destination endpoint"))?;
         if port.is_empty() || !port.bytes().all(|b| b.is_ascii_digit()) {
-            return Err(Error::Port);
+            return Err(Error::Address("invalid destination port"));
         }
         Self::new(
             Host::Domain(DomainName::parse(name)?),
-            port.parse().map_err(|_| Error::Port)?,
+            port.parse().map_err(|_| Error::Address("invalid destination port"))?,
         )
     }
 }

@@ -32,22 +32,18 @@ impl fmt::Display for FileRole {
 /// Credential diagnostics exclude sensitive values and parser source text.
 #[derive(Debug, Error)]
 pub enum Error {
-    #[error("invalid domain name")]
-    Domain,
-    #[error("invalid domain rule")]
-    DomainRule,
-    #[error("invalid CIDR")]
-    Cidr,
-    #[error("invalid destination port")]
-    Port,
+    #[error("{0}")]
+    Address(&'static str),
+    #[error("{0}")]
+    Rule(&'static str),
     #[error("invalid configuration: {0}")]
     Config(&'static str),
-    #[error("cannot access {role}: {path:?}")]
-    File { role: FileRole, path: PathBuf },
-    #[error("invalid Unix mode for {role}: {path:?}")]
-    FileMode { role: FileRole, path: PathBuf },
-    #[error("cannot identify {role}: {path:?}")]
-    FileIdentity { role: FileRole, path: PathBuf },
+    #[error("{message} {role}: {path:?}")]
+    File {
+        role: FileRole,
+        path: PathBuf,
+        message: &'static str,
+    },
     #[error("invalid YAML in {role}: {source}")]
     Yaml { role: FileRole, source: yaml_serde::Error },
     #[error("invalid YAML in {role}{location}")]

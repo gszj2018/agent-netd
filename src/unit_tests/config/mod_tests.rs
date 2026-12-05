@@ -1,6 +1,9 @@
 use crate::destination::Host;
 
-use super::{schema::LogFormat, *};
+use super::{
+    runtime::{CaConfig, LogFormat},
+    *,
+};
 
 const EMPTY_CREDENTIALS: &str = "api_keys: {}\nupstream_auths: {}\n";
 
@@ -28,9 +31,13 @@ fn sample_compiles_into_deny_policy() {
     assert!(!config.acl.decide(&host).allowed);
     assert!(!config.udp_enabled);
     assert!(config.upstream.socks.is_none());
-    assert!(config.provider_auth.targets.is_empty());
+    assert!(!config.provider_auth.has_targets());
     assert_eq!(config.listen, "127.0.0.1:1080".parse().unwrap());
-    assert!(config.check_stage_support().is_ok());
+    let candidate = ConfigCandidate {
+        config,
+        inputs: Vec::new(),
+    };
+    assert!(candidate.check_ca_required().is_ok());
 }
 
 #[test]
@@ -208,23 +215,28 @@ fn references_and_target_normalization() {
     let sample = sample_config();
     let configured = sample.replace("\n  targets: {}\n", &format!("\n{ca}\n  targets:\n{target}\n"));
     let config = compile_config(&configured, credentials).unwrap();
-    let resolved = &config.provider_auth.targets[&DomainName::parse("api.example.com").unwrap()];
-    assert!(matches!(resolved.auth, ProviderAuth::Bearer));
-    assert_eq!(resolved.auth.header_name(), "authorization");
+    let resolved = config
+        .provider_auth
+        .target(&DomainName::parse("api.example.com").unwrap())
+        .unwrap();
+    assert!(matches!(resolved.auth(), ProviderAuth::Bearer));
+    assert_eq!(resolved.auth().header_name(), "authorization");
     assert_eq!(
-        resolved.mapping["fictional-placeholder"].value().expose_secret(),
+        resolved
+            .api_key("fictional-placeholder")
+            .unwrap()
+            .value()
+            .expose_secret(),
         "fictional-api-key"
     );
     let debug = format!("{config:?}");
     assert!(!debug.contains("fictional-api-key"));
+    let candidate = ConfigCandidate {
+        config,
+        inputs: Vec::new(),
+    };
     assert!(matches!(
-        config.check_ca_required(),
-        Err(Error::Config(
-            "provider credential injection requires an existing CA; run agent-netd ca --config PATH first"
-        ))
-    ));
-    assert!(matches!(
-        config.check_stage_support(),
+        candidate.check_ca_required(),
         Err(Error::Config(
             "provider credential injection requires an existing CA; run agent-netd ca --config PATH first"
         ))
@@ -281,17 +293,17 @@ fn provider_authentication_header_validation() {
     ] {
         let text = format!("auth:\n  kind: header\n  header: '{header}'\nmapping:\n  fictional-placeholder: demo");
         let target = parse::<schema::ProviderTarget>(&text, FileRole::MainConfig).unwrap();
-        assert!(ProviderTarget::resolve(target, &keys).is_err(), "{header}");
+        assert!(resolve_provider_target(target, &keys).is_err(), "{header}");
     }
     let target = parse::<schema::ProviderTarget>(
         "auth:\n  kind: header\n  header: X-API-Key\nmapping:\n  fictional-placeholder: demo",
         FileRole::MainConfig,
     )
     .unwrap();
-    let target = ProviderTarget::resolve(target, &keys).unwrap();
-    assert_eq!(target.auth.header_name(), "x-api-key");
+    let target = resolve_provider_target(target, &keys).unwrap();
+    assert_eq!(target.auth().header_name(), "x-api-key");
     assert_eq!(
-        target.mapping["fictional-placeholder"].value().expose_secret(),
+        target.api_key("fictional-placeholder").unwrap().value().expose_secret(),
         "fictional-key"
     );
     assert!(!format!("{target:?}").contains("fictional-key"));
@@ -325,22 +337,34 @@ fn provider_targets_share_api_keys() {
         "api_keys:\n  demo:\n    value: fictional-key\n  other:\n    value: fictional-other-key\nupstream_auths: {}",
     )
     .unwrap();
-    let bearer = &config.provider_auth.targets[&DomainName::parse("api.example.com").unwrap()];
-    let header = &config.provider_auth.targets[&DomainName::parse("api.example.net").unwrap()];
-    assert!(matches!(bearer.auth, ProviderAuth::Bearer));
-    assert!(matches!(header.auth, ProviderAuth::Header { .. }));
-    let key = &bearer.mapping["fictional-placeholder"];
+    let bearer = config
+        .provider_auth
+        .target(&DomainName::parse("api.example.com").unwrap())
+        .unwrap();
+    let header = config
+        .provider_auth
+        .target(&DomainName::parse("api.example.net").unwrap())
+        .unwrap();
+    assert!(matches!(bearer.auth(), ProviderAuth::Bearer));
+    assert!(matches!(header.auth(), ProviderAuth::Header { .. }));
+    let key = bearer.api_key("fictional-placeholder").unwrap();
     assert_eq!(key.value().expose_secret(), "fictional-key");
-    assert!(Arc::ptr_eq(key, &header.mapping["fictional-placeholder"]));
-    assert!(Arc::ptr_eq(key, &bearer.mapping["another-placeholder"]));
+    assert!(std::ptr::eq(key, header.api_key("fictional-placeholder").unwrap()));
+    assert!(std::ptr::eq(key, bearer.api_key("another-placeholder").unwrap()));
     assert_eq!(
-        bearer.mapping["other-key-placeholder"].value().expose_secret(),
+        bearer.api_key("other-key-placeholder").unwrap().value().expose_secret(),
         "fictional-other-key"
     );
     for missing in ["fictional", "Fictional-placeholder", "unknown-placeholder"] {
-        assert!(!bearer.mapping.contains_key(missing));
+        assert!(bearer.api_key(missing).is_none());
     }
-    assert!(!header.mapping.contains_key("another-placeholder"));
+    assert!(header.api_key("another-placeholder").is_none());
+    assert!(
+        config
+            .provider_auth
+            .target(&DomainName::parse("sub.api.example.com").unwrap())
+            .is_none()
+    );
     let debug = format!("{config:?}");
     for secret in ["fictional-key", "fictional-other-key"] {
         assert!(!debug.contains(secret));
@@ -371,7 +395,7 @@ fn provider_mapping_validates_each_placeholder_and_reference() {
             ]),
         };
         assert!(matches!(
-            ProviderTarget::resolve(target, &keys),
+            resolve_provider_target(target, &keys),
             Err(Error::Config("invalid provider credential placeholder"))
         ));
     }
@@ -381,30 +405,33 @@ fn provider_mapping_validates_each_placeholder_and_reference() {
     )
     .unwrap();
     assert!(matches!(
-        ProviderTarget::resolve(target, &keys),
+        resolve_provider_target(target, &keys),
         Err(Error::Config("unknown API key reference"))
     ));
     let target = parse::<schema::ProviderTarget>("auth:\n  kind: bearer\nmapping: {}", FileRole::MainConfig).unwrap();
-    let resolved = ProviderTarget::resolve(target, &keys).unwrap();
-    assert!(!resolved.mapping.contains_key("any-placeholder"));
+    let resolved = resolve_provider_target(target, &keys).unwrap();
+    assert!(resolved.api_key("any-placeholder").is_none());
 }
 
 #[test]
 fn manual_ca_creation_requires_unused_outputs() {
     let temp = tempfile::tempdir().unwrap();
-    let mut config = compile_config(&sample_config(), EMPTY_CREDENTIALS).unwrap();
+    let mut candidate = ConfigCandidate {
+        config: compile_config(&sample_config(), EMPTY_CREDENTIALS).unwrap(),
+        inputs: Vec::new(),
+    };
     assert!(matches!(
-        config.check_ca_creation(),
+        candidate.check_ca_creation(),
         Err(Error::Config("ca requires provider_auth.ca"))
     ));
-    let provider_auth = &mut Arc::get_mut(&mut config).unwrap().provider_auth;
+    let provider_auth = &mut Arc::get_mut(&mut candidate.config).unwrap().provider_auth;
     let cert = temp.path().join("certs/root.pem");
     let key = temp.path().join("keys/root.key");
     provider_auth.ca = Some(CaConfig {
         cert_file: cert.clone(),
         key_file: key.clone(),
     });
-    assert!(config.check_ca_creation().is_ok());
+    assert!(candidate.check_ca_creation().is_ok());
     assert_eq!(std::fs::read_dir(temp.path()).unwrap().count(), 0);
     for path in [cert, key] {
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -415,7 +442,7 @@ fn manual_ca_creation_requires_unused_outputs() {
             std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
         }
         assert!(matches!(
-            config.check_ca_creation(),
+            candidate.check_ca_creation(),
             Err(Error::Config("CA output already exists; refusing to overwrite"))
         ));
         assert_eq!(

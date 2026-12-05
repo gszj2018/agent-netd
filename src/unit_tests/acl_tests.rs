@@ -37,7 +37,7 @@ fn rejects_malformed_rules() {
         "^example.com$",
         "192.0.2.1",
     ] {
-        assert!(DomainRule::parse(invalid).is_err(), "{invalid}");
+        assert!(matches!(DomainRule::parse(invalid), Err(Error::Rule(_))), "{invalid}");
     }
 }
 
@@ -81,7 +81,7 @@ fn cidr_boundaries_and_address_types() {
         "192.0.2",
         "example.com",
     ] {
-        assert!(Cidr::parse(invalid).is_err(), "{invalid}");
+        assert!(matches!(Cidr::parse(invalid), Err(Error::Rule(_))), "{invalid}");
     }
 }
 
@@ -107,9 +107,9 @@ fn single_address_rules_match_exact_addresses() {
 
 #[test]
 fn first_matching_rule_wins_and_default_is_applied() {
-    let mut policy = AccessPolicy {
-        default: AccessAction::Deny,
-        rules: vec![
+    let mut policy = AccessPolicy::new(
+        AccessAction::Deny,
+        vec![
             AccessRule {
                 matcher: HostRule::domain("api.example.com").unwrap(),
                 action: AccessAction::Allow,
@@ -127,7 +127,7 @@ fn first_matching_rule_wins_and_default_is_applied() {
                 action: AccessAction::Allow,
             },
         ],
-    };
+    );
     for (host, allowed, reason) in [
         (domain("api.example.com"), true, DecisionReason::AllowRule),
         (domain("other.example.com"), false, DecisionReason::DenyRule),

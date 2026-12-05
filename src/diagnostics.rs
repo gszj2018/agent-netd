@@ -1,7 +1,19 @@
 use crate::{
-    config::schema::{ErrorLogConfig, LogFormat},
+    config::runtime::{ErrorLogConfig, LogFormat, LogLevel},
     error::{Error, Result},
 };
+
+impl From<LogLevel> for tracing::Level {
+    fn from(level: LogLevel) -> Self {
+        match level {
+            LogLevel::Error => Self::ERROR,
+            LogLevel::Warn => Self::WARN,
+            LogLevel::Info => Self::INFO,
+            LogLevel::Debug => Self::DEBUG,
+            LogLevel::Trace => Self::TRACE,
+        }
+    }
+}
 
 pub(crate) fn init(config: &ErrorLogConfig) -> Result<()> {
     let builder = tracing_subscriber::fmt()

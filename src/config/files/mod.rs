@@ -15,17 +15,11 @@ pub(super) mod mode;
 
 /// Keep the handle alive while its identity is used for conflict checks.
 #[derive(Debug)]
-pub struct OpenedFile {
+pub(super) struct OpenedFile {
     role: FileRole,
     path: PathBuf,
     identity: FileIdentity,
     file: File,
-}
-
-impl OpenedFile {
-    pub fn file_mut(&mut self) -> &mut File {
-        &mut self.file
-    }
 }
 
 pub(super) fn open_main(path: &Path) -> Result<OpenedFile> {
@@ -35,17 +29,11 @@ pub(super) fn open_main(path: &Path) -> Result<OpenedFile> {
     open_required(FileRole::MainConfig, path, Protection::Trusted)
 }
 
-pub(crate) fn check_absolute_path(path: &Path) -> Result<()> {
-    if !path.is_absolute() {
-        return Err(Error::Config("path must be absolute"));
-    }
-    Ok(())
-}
-
 fn file_error(role: FileRole, path: &Path) -> Error {
     Error::File {
         role,
         path: path.to_path_buf(),
+        message: "cannot access",
     }
 }
 
@@ -55,9 +43,10 @@ fn check_opened(file: File, role: FileRole, path: &Path, protection: Protection)
         return Err(file_error(role, path));
     }
     check_mode(&metadata, protection, role, path)?;
-    let identity = identify(&file, &metadata).map_err(|_| Error::FileIdentity {
+    let identity = identify(&file, &metadata).map_err(|_| Error::File {
         role,
         path: path.to_path_buf(),
+        message: "cannot identify",
     })?;
     Ok(OpenedFile {
         role,
@@ -116,7 +105,7 @@ pub(super) fn check_existing_log(path: &Path, inputs: &[OpenedFile]) -> Result<(
     Ok(())
 }
 
-pub(super) fn open_request_log(path: &Path, inputs: &[OpenedFile]) -> Result<OpenedFile> {
+pub(super) fn open_request_log(path: &Path, inputs: &[OpenedFile]) -> Result<File> {
     let file = OpenOptions::new()
         .read(true)
         .append(true)
@@ -126,5 +115,5 @@ pub(super) fn open_request_log(path: &Path, inputs: &[OpenedFile]) -> Result<Ope
         .map_err(|_| file_error(FileRole::RequestLog, path))?;
     let log = check_opened(file, FileRole::RequestLog, path, Protection::Trusted)?;
     check_log_conflicts(&log, inputs)?;
-    Ok(log)
+    Ok(log.file)
 }

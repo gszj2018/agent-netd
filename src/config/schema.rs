@@ -7,7 +7,16 @@ use crate::{
     error::{Error, Result},
 };
 
-use super::files::check_absolute_path;
+use super::{
+    check_absolute_path,
+    runtime::{CaConfig, Limits, LoggingConfig},
+    secrets::{ApiKey, UpstreamAuth},
+    validation::{valid_header_value, valid_reference},
+};
+
+#[cfg(test)]
+#[path = "../unit_tests/config/schema_tests.rs"]
+mod tests;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -111,13 +120,6 @@ pub(super) struct ProviderAuth {
     pub(super) targets: HashMap<String, ProviderTarget>,
 }
 
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct CaConfig {
-    pub cert_file: PathBuf,
-    pub key_file: PathBuf,
-}
-
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct ProviderTarget {
@@ -138,88 +140,37 @@ pub(super) struct SecretFile {
     pub(super) file: PathBuf,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct LoggingConfig {
-    pub error: ErrorLogConfig,
-    pub request: RequestLogConfig,
+pub(super) struct Credentials {
+    pub(super) api_keys: HashMap<String, ApiKey>,
+    pub(super) upstream_auths: HashMap<String, UpstreamAuth>,
 }
 
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ErrorLogConfig {
-    pub level: LogLevel,
-    pub format: LogFormat,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct RequestLogConfig {
-    pub file: PathBuf,
-}
-
-#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "lowercase")]
-pub enum LogFormat {
-    Text,
-    Json,
-}
-
-#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "lowercase")]
-pub enum LogLevel {
-    Error,
-    Warn,
-    Info,
-    Debug,
-    Trace,
-}
-
-impl From<LogLevel> for tracing::Level {
-    fn from(level: LogLevel) -> Self {
-        match level {
-            LogLevel::Error => Self::ERROR,
-            LogLevel::Warn => Self::WARN,
-            LogLevel::Info => Self::INFO,
-            LogLevel::Debug => Self::DEBUG,
-            LogLevel::Trace => Self::TRACE,
+impl Credentials {
+    pub(super) fn empty() -> Self {
+        Self {
+            api_keys: HashMap::new(),
+            upstream_auths: HashMap::new(),
         }
     }
-}
 
-/// Limits must be positive before a runtime snapshot is created.
-#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
-#[serde(deny_unknown_fields)]
-pub struct Limits {
-    pub max_connections: u32,
-    pub max_udp_associations: u32,
-    pub max_udp_peers_per_association: u32,
-    pub max_http_streams_per_connection: u32,
-    pub max_http_header_bytes: u32,
-    pub handshake_timeout_ms: u64,
-    pub connect_timeout_ms: u64,
-    pub idle_timeout_ms: u64,
-    pub udp_peer_idle_timeout_ms: u64,
-    pub shutdown_grace_ms: u64,
-}
-
-impl Limits {
-    pub(super) fn check(&self) -> Result<()> {
-        let counts = [
-            self.max_connections,
-            self.max_udp_associations,
-            self.max_udp_peers_per_association,
-            self.max_http_streams_per_connection,
-        ];
-        let timeouts = [
-            self.handshake_timeout_ms,
-            self.connect_timeout_ms,
-            self.idle_timeout_ms,
-            self.udp_peer_idle_timeout_ms,
-            self.shutdown_grace_ms,
-        ];
-        if counts.contains(&0) || self.max_http_header_bytes == 0 || timeouts.contains(&0) {
-            return Err(Error::Config("limits must be positive"));
+    pub(super) fn validate(&self) -> Result<()> {
+        for (name, key) in &self.api_keys {
+            if !valid_reference(name) {
+                return Err(Error::Config("invalid credential name"));
+            }
+            if !valid_header_value(key.value().expose_secret()) {
+                return Err(Error::Config("invalid API key value"));
+            }
+        }
+        for (name, auth) in &self.upstream_auths {
+            if !valid_reference(name)
+                || !(1..=255).contains(&auth.username.len())
+                || !(1..=255).contains(&auth.password.expose_secret().len())
+            {
+                return Err(Error::Config("invalid upstream auth"));
+            }
         }
         Ok(())
     }

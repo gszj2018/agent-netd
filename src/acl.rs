@@ -27,7 +27,9 @@ impl DomainRule {
         } else {
             (input, Self::Exact)
         };
-        Ok(constructor(DomainName::parse(name).map_err(|_| Error::DomainRule)?))
+        Ok(constructor(
+            DomainName::parse(name).map_err(|_| Error::Rule("invalid domain rule"))?,
+        ))
     }
 
     fn matches(&self, host: &DomainName) -> bool {
@@ -57,13 +59,16 @@ impl Cidr {
         let (addr, prefix) = match input.split_once('/') {
             Some((addr, prefix)) => {
                 if prefix.is_empty() || !prefix.bytes().all(|b| b.is_ascii_digit()) {
-                    return Err(Error::Cidr);
+                    return Err(Error::Rule("invalid CIDR"));
                 }
-                (addr, Some(prefix.parse::<u32>().map_err(|_| Error::Cidr)?))
+                (
+                    addr,
+                    Some(prefix.parse::<u32>().map_err(|_| Error::Rule("invalid CIDR"))?),
+                )
             }
             None => (input, None),
         };
-        let addr = addr.parse::<IpAddr>().map_err(|_| Error::Cidr)?;
+        let addr = addr.parse::<IpAddr>().map_err(|_| Error::Rule("invalid CIDR"))?;
         let prefix = prefix.unwrap_or(if addr.is_ipv4() { 32 } else { 128 });
         match addr {
             IpAddr::V4(ip) if prefix <= 32 => {
@@ -80,7 +85,7 @@ impl Cidr {
                     mask,
                 })
             }
-            _ => Err(Error::Cidr),
+            _ => Err(Error::Rule("invalid CIDR")),
         }
     }
 
@@ -161,11 +166,15 @@ pub struct AccessDecision {
 
 #[derive(Clone, Debug)]
 pub struct AccessPolicy {
-    pub default: AccessAction,
-    pub rules: Vec<AccessRule>,
+    default: AccessAction,
+    rules: Vec<AccessRule>,
 }
 
 impl AccessPolicy {
+    pub fn new(default: AccessAction, rules: Vec<AccessRule>) -> Self {
+        Self { default, rules }
+    }
+
     pub fn decide(&self, host: &Host) -> AccessDecision {
         if let Some(rule) = self.rules.iter().find(|rule| rule.matcher.matches(host)) {
             return AccessDecision {

@@ -19,9 +19,10 @@ pub(super) fn check_mode(metadata: &Metadata, protection: Protection, role: File
         Protection::Private => 0o077,
     };
     if metadata.mode() & forbidden != 0 {
-        return Err(Error::FileMode {
+        return Err(Error::File {
             role,
             path: path.to_path_buf(),
+            message: "invalid Unix mode for",
         });
     }
     Ok(())

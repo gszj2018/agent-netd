@@ -3,7 +3,7 @@ use std::{net::SocketAddr, path::PathBuf, process::ExitCode};
 use clap::{Args, Parser, Subcommand};
 
 use crate::{
-    config::{files::check_absolute_path, load_config},
+    config::{ConfigCandidate, check_absolute_path, load_config, runtime::CaStatus},
     diagnostics,
     error::{Error, Result},
 };
@@ -105,7 +105,7 @@ impl Cli {
             Command::Check { config } => {
                 let candidate = load_config(&config)?;
                 candidate.check_existing_log()?;
-                candidate.config().check_stage_support()?;
+                check_stage_support(&candidate)?;
                 println!("Configuration passed stage-one static checks; runtime checks are not implemented yet.");
                 Ok(())
             }
@@ -117,12 +117,12 @@ impl Cli {
                 let _endpoint = rpc.endpoint(rpc_systemd)?;
                 let candidate = load_config(&config)?;
                 diagnostics::init(&candidate.config().logging.error)?;
-                candidate.config().check_ca_required()?;
+                candidate.check_ca_required()?;
                 Err(Error::Unsupported("SOCKS5 service"))
             }
             Command::Ca { config } => {
                 let candidate = load_config(&config)?;
-                candidate.config().check_ca_creation()?;
+                candidate.check_ca_creation()?;
                 Err(Error::Unsupported("CA generation"))
             }
             Command::Reload { rpc } => {
@@ -132,6 +132,19 @@ impl Cli {
             }
         }
     }
+}
+
+/// Stage one can validate paths and policy, but cannot validate TLS material.
+fn check_stage_support(candidate: &ConfigCandidate) -> Result<()> {
+    candidate.check_ca_required()?;
+    let provider = &candidate.config().provider_auth;
+    if provider.has_targets()
+        || provider.upstream_ca_file.is_some()
+        || provider.ca_status == CaStatus::PresentUnverified
+    {
+        return Err(Error::Unsupported("CA and TLS configuration checks"));
+    }
+    Ok(())
 }
 
 pub(super) fn run() -> ExitCode {

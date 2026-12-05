@@ -7,7 +7,7 @@ use std::{
 use std::os::unix::fs::{PermissionsExt, symlink};
 
 use agent_netd::{
-    config::{CaStatus, load_config},
+    config::{load_config, runtime::CaStatus},
     destination::{DomainName, Host},
     error::{Error, FileRole},
 };
@@ -142,8 +142,8 @@ fn request_log_path_preserves_filesystem_resolution() {
     let candidate = load_config(&fixture.main).unwrap();
     assert_eq!(candidate.config().logging.request.file.as_os_str(), path.as_os_str());
     let (_, mut log) = candidate.open_request_log().unwrap();
-    log.file_mut().write_all(b"new record\n").unwrap();
-    log.file_mut().flush().unwrap();
+    log.write_all(b"new record\n").unwrap();
+    log.flush().unwrap();
     assert_eq!(fs::read_to_string(actual).unwrap(), "existing record\nnew record\n");
     assert!(!fixture.root.join("requests.jsonl").exists());
 }
@@ -152,7 +152,7 @@ fn request_log_path_preserves_filesystem_resolution() {
 fn missing_configuration_path_is_an_error() {
     let fixture = Fixture::new();
     assert!(
-        matches!(load_config(&fixture.main), Err(Error::File { role: FileRole::MainConfig, path }) if path == fixture.main)
+        matches!(load_config(&fixture.main), Err(Error::File { role: FileRole::MainConfig, path, .. }) if path == fixture.main)
     );
     assert!(!fixture.main.exists());
 }
@@ -246,8 +246,9 @@ fn rejects_invalid_unix_target_modes() {
     set_mode(&fixture.main, 0o666);
     assert!(matches!(
         load_config(&fixture.main),
-        Err(Error::FileMode {
+        Err(Error::File {
             role: FileRole::MainConfig,
+            message: "invalid Unix mode for",
             ..
         })
     ));
@@ -259,8 +260,9 @@ fn rejects_invalid_unix_target_modes() {
     let credentials = fixture.write("credentials.yaml", EMPTY_CREDENTIALS, 0o644);
     assert!(matches!(
         load_config(&fixture.main),
-        Err(Error::FileMode {
+        Err(Error::File {
             role: FileRole::Credentials,
+            message: "invalid Unix mode for",
             ..
         })
     ));
@@ -272,8 +274,9 @@ fn rejects_invalid_unix_target_modes() {
     let key = fixture.write("keys/root.key", "fictional private key", 0o644);
     assert!(matches!(
         load_config(&fixture.main),
-        Err(Error::FileMode {
+        Err(Error::File {
             role: FileRole::CaPrivateKey,
+            message: "invalid Unix mode for",
             ..
         })
     ));
@@ -449,8 +452,8 @@ fn request_log_open_preserves_existing_records() {
     let (config, mut log) = candidate.open_request_log().unwrap();
     assert_eq!(config.logging.request.file, path);
     assert_eq!(fs::read_to_string(&path).unwrap(), "existing record\n");
-    log.file_mut().write_all(b"new record\n").unwrap();
-    log.file_mut().flush().unwrap();
+    log.write_all(b"new record\n").unwrap();
+    log.flush().unwrap();
     assert_eq!(fs::read_to_string(&path).unwrap(), "existing record\nnew record\n");
 }
 
@@ -465,15 +468,17 @@ fn rejects_writable_request_log_modes() {
         let candidate = load_config(&fixture.main).unwrap();
         assert!(matches!(
             candidate.check_existing_log(),
-            Err(Error::FileMode {
+            Err(Error::File {
                 role: FileRole::RequestLog,
+                message: "invalid Unix mode for",
                 ..
             })
         ));
         assert!(matches!(
             candidate.open_request_log(),
-            Err(Error::FileMode {
+            Err(Error::File {
                 role: FileRole::RequestLog,
+                message: "invalid Unix mode for",
                 ..
             })
         ));

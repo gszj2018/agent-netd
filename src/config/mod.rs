@@ -2,7 +2,7 @@
 
 use std::{
     collections::HashMap,
-    net::SocketAddr,
+    fs::File,
     path::{Path, PathBuf},
     sync::Arc,
 };
@@ -15,13 +15,15 @@ use crate::{
 
 use self::{
     files::{OpenedFile, mode::Protection},
-    schema::{CaConfig, ConfigFile, Limits, LoggingConfig},
-    secrets::{ApiKey, Credentials, UpstreamAuth},
+    runtime::{CaStatus, ProviderAuth, ProviderAuthConfig, ProviderTarget, RuntimeConfig, UpstreamConfig},
+    schema::{ConfigFile, Credentials},
+    secrets::ApiKey,
     yaml::{parse, parse_credentials},
 };
 
-pub mod files;
-pub mod schema;
+mod files;
+pub mod runtime;
+mod schema;
 pub mod secrets;
 mod validation;
 mod yaml;
@@ -32,122 +34,11 @@ mod tests;
 
 const MAX_CONFIG_BYTES: usize = 1024 * 1024;
 
-#[derive(Debug)]
-pub struct RuntimeConfig {
-    pub generation: u64,
-    pub config_path: PathBuf,
-    pub listen: SocketAddr,
-    pub acl: AccessPolicy,
-    pub udp_enabled: bool,
-    pub upstream: UpstreamConfig,
-    pub provider_auth: ProviderAuthConfig,
-    pub logging: LoggingConfig,
-    pub limits: Limits,
-}
-
-#[derive(Debug)]
-pub struct UpstreamConfig {
-    pub socks: Option<Destination>,
-    pub auth: Option<Arc<UpstreamAuth>>,
-    pub exclude: HostRules,
-}
-
-#[derive(Debug)]
-pub struct ProviderAuthConfig {
-    pub ca: Option<CaConfig>,
-    pub upstream_ca_file: Option<PathBuf>,
-    pub targets: HashMap<DomainName, ProviderTarget>,
-    pub ca_status: CaStatus,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum CaStatus {
-    Absent,
-    PresentUnverified,
-}
-
-#[derive(Debug)]
-pub struct ProviderTarget {
-    pub auth: ProviderAuth,
-    pub mapping: HashMap<String, Arc<ApiKey>>,
-}
-
-impl ProviderTarget {
-    fn resolve(target: schema::ProviderTarget, keys: &HashMap<String, Arc<ApiKey>>) -> Result<Self> {
-        let auth = match target.auth {
-            schema::ProviderAuthMethod::Bearer {} => ProviderAuth::Bearer,
-            schema::ProviderAuthMethod::Header { mut header } => {
-                if !validation::valid_header_name(&header) {
-                    return Err(Error::Config("invalid API key header name"));
-                }
-                header.make_ascii_lowercase();
-                if validation::forbidden_header(&header) {
-                    return Err(Error::Config("reserved API key header name"));
-                }
-                ProviderAuth::Header { header }
-            }
-        };
-        let mapping = target
-            .mapping
-            .into_iter()
-            .map(|(placeholder, name)| {
-                if !validation::valid_header_value(&placeholder) {
-                    return Err(Error::Config("invalid provider credential placeholder"));
-                }
-                let key = keys
-                    .get(&name)
-                    .cloned()
-                    .ok_or(Error::Config("unknown API key reference"))?;
-                Ok((placeholder, key))
-            })
-            .collect::<Result<_>>()?;
-        Ok(Self { auth, mapping })
+pub(crate) fn check_absolute_path(path: &Path) -> Result<()> {
+    if !path.is_absolute() {
+        return Err(Error::Config("path must be absolute"));
     }
-}
-
-#[derive(Debug)]
-pub enum ProviderAuth {
-    Bearer,
-    Header { header: String },
-}
-
-impl ProviderAuth {
-    pub fn header_name(&self) -> &str {
-        match self {
-            Self::Bearer => "authorization",
-            Self::Header { header } => header,
-        }
-    }
-}
-
-impl RuntimeConfig {
-    pub(crate) fn check_ca_required(&self) -> Result<()> {
-        if !self.provider_auth.targets.is_empty() && self.provider_auth.ca_status == CaStatus::Absent {
-            return Err(Error::Config(
-                "provider credential injection requires an existing CA; run agent-netd ca --config PATH first",
-            ));
-        }
-        Ok(())
-    }
-
-    pub(crate) fn check_ca_creation(&self) -> Result<()> {
-        let Some(ca) = &self.provider_auth.ca else {
-            return Err(Error::Config("ca requires provider_auth.ca"));
-        };
-        files::check_ca_outputs(&ca.cert_file, &ca.key_file)
-    }
-
-    /// Stage one can validate paths and policy, but cannot validate TLS material.
-    pub(crate) fn check_stage_support(&self) -> Result<()> {
-        self.check_ca_required()?;
-        if !self.provider_auth.targets.is_empty()
-            || self.provider_auth.upstream_ca_file.is_some()
-            || self.provider_auth.ca_status == CaStatus::PresentUnverified
-        {
-            return Err(Error::Unsupported("CA and TLS configuration checks"));
-        }
-        Ok(())
-    }
+    Ok(())
 }
 
 /// A configuration candidate holding its input handles until log preparation completes.
@@ -169,9 +60,26 @@ impl ConfigCandidate {
 
     /// Prepare the request log without truncating it or writing any records.
     /// Input handles remain open throughout the identity check.
-    pub fn open_request_log(self) -> Result<(Arc<RuntimeConfig>, OpenedFile)> {
+    pub fn open_request_log(self) -> Result<(Arc<RuntimeConfig>, File)> {
         let log = files::open_request_log(&self.config.logging.request.file, &self.inputs)?;
         Ok((self.config, log))
+    }
+
+    pub(crate) fn check_ca_required(&self) -> Result<()> {
+        let provider = &self.config.provider_auth;
+        if provider.has_targets() && provider.ca_status == CaStatus::Absent {
+            return Err(Error::Config(
+                "provider credential injection requires an existing CA; run agent-netd ca --config PATH first",
+            ));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn check_ca_creation(&self) -> Result<()> {
+        let Some(ca) = &self.config.provider_auth.ca else {
+            return Err(Error::Config("ca requires provider_auth.ca"));
+        };
+        files::check_ca_outputs(&ca.cert_file, &ca.key_file)
     }
 }
 
@@ -217,6 +125,40 @@ pub fn load_config(path: &Path) -> Result<ConfigCandidate> {
     Ok(ConfigCandidate { config, inputs })
 }
 
+fn resolve_provider_target(
+    target: schema::ProviderTarget,
+    keys: &HashMap<String, Arc<ApiKey>>,
+) -> Result<ProviderTarget> {
+    let auth = match target.auth {
+        schema::ProviderAuthMethod::Bearer {} => ProviderAuth::Bearer,
+        schema::ProviderAuthMethod::Header { mut header } => {
+            if !validation::valid_header_name(&header) {
+                return Err(Error::Config("invalid API key header name"));
+            }
+            header.make_ascii_lowercase();
+            if validation::forbidden_header(&header) {
+                return Err(Error::Config("reserved API key header name"));
+            }
+            ProviderAuth::Header { header }
+        }
+    };
+    let mapping = target
+        .mapping
+        .into_iter()
+        .map(|(placeholder, name)| {
+            if !validation::valid_header_value(&placeholder) {
+                return Err(Error::Config("invalid provider credential placeholder"));
+            }
+            let key = keys
+                .get(&name)
+                .cloned()
+                .ok_or(Error::Config("unknown API key reference"))?;
+            Ok((placeholder, key))
+        })
+        .collect::<Result<_>>()?;
+    Ok(ProviderTarget { auth, mapping })
+}
+
 fn build_runtime_config(
     raw: ConfigFile,
     credentials: Credentials,
@@ -227,15 +169,14 @@ fn build_runtime_config(
         return Err(Error::Config("server.listen port must be nonzero"));
     }
     raw.limits.check()?;
-    let acl = AccessPolicy {
-        default: raw.acl.default,
-        rules: raw
-            .acl
+    let acl = AccessPolicy::new(
+        raw.acl.default,
+        raw.acl
             .rules
             .into_iter()
             .map(schema::AclRule::compile)
             .collect::<Result<_>>()?,
-    };
+    );
     let socks = raw
         .upstream
         .socks
@@ -276,7 +217,7 @@ fn build_runtime_config(
     let mut targets = HashMap::new();
     for (domain, target) in raw.provider_auth.targets {
         let domain = DomainName::parse(&domain)?;
-        let target = ProviderTarget::resolve(target, &keys)?;
+        let target = resolve_provider_target(target, &keys)?;
         if targets.insert(domain, target).is_some() {
             return Err(Error::Config("duplicate provider target domain"));
         }

@@ -38,7 +38,10 @@ fn rejects_invalid_domain_forms() {
         "::1",
         "[::1]",
     ] {
-        assert!(DomainName::parse(invalid).is_err(), "{invalid:?}");
+        assert!(
+            matches!(DomainName::parse(invalid), Err(Error::Address(_))),
+            "{invalid:?}"
+        );
     }
 }
 
@@ -60,6 +63,9 @@ fn endpoint_preserves_address_family_and_validates_port() {
         "::1:443",
         "[fe80::1%2]:443",
     ] {
-        assert!(Destination::parse_endpoint(invalid).is_err(), "{invalid}");
+        assert!(
+            matches!(Destination::parse_endpoint(invalid), Err(Error::Address(_))),
+            "{invalid}"
+        );
     }
 }
