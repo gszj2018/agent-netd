@@ -4,7 +4,7 @@ use serde::de::DeserializeOwned;
 
 use crate::error::{Error, FileRole, Result};
 
-use super::schema::Credentials;
+use super::secrets::Credentials;
 
 #[cfg(test)]
 #[path = "../unit_tests/config/yaml_tests.rs"]

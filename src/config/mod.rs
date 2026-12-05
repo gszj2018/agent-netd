@@ -16,8 +16,8 @@ use crate::{
 use self::{
     files::{OpenedFile, mode::Protection},
     runtime::{CaStatus, ProviderAuth, ProviderAuthConfig, ProviderTarget, RuntimeConfig, UpstreamConfig},
-    schema::{ConfigFile, Credentials},
-    secrets::ApiKey,
+    schema::ConfigFile,
+    secrets::{ApiKey, Credentials},
     yaml::{parse, parse_credentials},
 };
 

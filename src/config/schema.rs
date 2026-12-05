@@ -10,13 +10,7 @@ use crate::{
 use super::{
     check_absolute_path,
     runtime::{CaConfig, Limits, LoggingConfig},
-    secrets::{ApiKey, UpstreamAuth},
-    validation::{valid_header_value, valid_reference},
 };
-
-#[cfg(test)]
-#[path = "../unit_tests/config/schema_tests.rs"]
-mod tests;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -138,40 +132,4 @@ pub(super) enum ProviderAuthMethod {
 #[serde(deny_unknown_fields)]
 pub(super) struct SecretFile {
     pub(super) file: PathBuf,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(super) struct Credentials {
-    pub(super) api_keys: HashMap<String, ApiKey>,
-    pub(super) upstream_auths: HashMap<String, UpstreamAuth>,
-}
-
-impl Credentials {
-    pub(super) fn empty() -> Self {
-        Self {
-            api_keys: HashMap::new(),
-            upstream_auths: HashMap::new(),
-        }
-    }
-
-    pub(super) fn validate(&self) -> Result<()> {
-        for (name, key) in &self.api_keys {
-            if !valid_reference(name) {
-                return Err(Error::Config("invalid credential name"));
-            }
-            if !valid_header_value(key.value().expose_secret()) {
-                return Err(Error::Config("invalid API key value"));
-            }
-        }
-        for (name, auth) in &self.upstream_auths {
-            if !valid_reference(name)
-                || !(1..=255).contains(&auth.username.len())
-                || !(1..=255).contains(&auth.password.expose_secret().len())
-            {
-                return Err(Error::Config("invalid upstream auth"));
-            }
-        }
-        Ok(())
-    }
 }
