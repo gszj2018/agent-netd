@@ -1,6 +1,6 @@
 use crate::{
     destination::Host,
-    test_support::support::{config_root, sample_config},
+    unit_test_kit::support::{config_root, sample_config},
 };
 
 use super::{

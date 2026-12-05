@@ -8,7 +8,7 @@ mod diagnostics;
 pub mod error;
 
 #[cfg(test)]
-mod test_support;
+mod unit_test_kit;
 
 pub fn run() -> std::process::ExitCode {
     cli::run()
