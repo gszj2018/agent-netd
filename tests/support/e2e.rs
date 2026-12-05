@@ -1,23 +1,26 @@
 use std::{
+    io::{Read, Seek, SeekFrom},
     path::Path,
-    process::{Command, ExitStatus, Stdio},
+    process::{Command, Output, Stdio},
     thread,
     time::{Duration, Instant},
 };
 
-pub(crate) fn run_cli(cwd: &Path, args: &[&str]) -> ExitStatus {
+pub(crate) fn run_cli(cwd: &Path, args: &[&str]) -> Output {
+    let mut stdout = tempfile::tempfile().expect("create stdout capture");
+    let mut stderr = tempfile::tempfile().expect("create stderr capture");
     let mut child = Command::new(env!("CARGO_BIN_EXE_agent-netd"))
         .current_dir(cwd)
         .args(args)
         .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
+        .stdout(stdout.try_clone().expect("duplicate stdout capture"))
+        .stderr(stderr.try_clone().expect("duplicate stderr capture"))
         .spawn()
         .expect("start agent-netd");
     let deadline = Instant::now() + Duration::from_secs(10);
-    loop {
+    let status = loop {
         match child.try_wait() {
-            Ok(Some(status)) => return status,
+            Ok(Some(status)) => break status,
             Ok(None) if Instant::now() < deadline => thread::sleep(Duration::from_millis(10)),
             result => {
                 let _ = child.kill();
@@ -25,5 +28,15 @@ pub(crate) fn run_cli(cwd: &Path, args: &[&str]) -> ExitStatus {
                 panic!("CLI did not complete successfully within the wait deadline: {result:?}");
             }
         }
-    }
+    };
+    stdout.seek(SeekFrom::Start(0)).unwrap();
+    stderr.seek(SeekFrom::Start(0)).unwrap();
+    let mut output = Output {
+        status,
+        stdout: Vec::new(),
+        stderr: Vec::new(),
+    };
+    stdout.read_to_end(&mut output.stdout).unwrap();
+    stderr.read_to_end(&mut output.stderr).unwrap();
+    output
 }

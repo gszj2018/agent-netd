@@ -12,6 +12,10 @@ use super::{
     runtime::{CaConfig, Limits, LoggingConfig},
 };
 
+#[cfg(test)]
+#[path = "../unit_tests/config/schema_tests.rs"]
+mod tests;
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct ConfigFile {

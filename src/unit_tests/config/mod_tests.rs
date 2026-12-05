@@ -1,4 +1,7 @@
-use crate::destination::Host;
+use crate::{
+    destination::Host,
+    test_support::support::{config_root, sample_config},
+};
 
 use super::{
     runtime::{CaConfig, LogFormat},
@@ -6,14 +9,6 @@ use super::{
 };
 
 const EMPTY_CREDENTIALS: &str = "api_keys: {}\nupstream_auths: {}\n";
-
-fn config_root() -> &'static str {
-    if cfg!(windows) { "C:/agent-netd" } else { "/agent-netd" }
-}
-
-fn sample_config() -> String {
-    include_str!("../../../configs/config.yaml").replace("/var/log/agent-netd", config_root())
-}
 
 fn compile_config(main: &str, secrets: &str) -> Result<Arc<RuntimeConfig>> {
     let raw: ConfigFile = parse(main, FileRole::MainConfig)?;
@@ -38,48 +33,6 @@ fn sample_compiles_into_deny_policy() {
         inputs: Vec::new(),
     };
     assert!(candidate.check_ca_required().is_ok());
-}
-
-#[test]
-fn requires_all_non_optional_config_fields() {
-    let sample = sample_config();
-    // Removing any active field must invalidate the configuration, including
-    // empty arrays, empty maps, and explicitly disabled feature flags.
-    for (index, line) in sample.lines().enumerate() {
-        let trimmed = line.trim();
-        if trimmed.starts_with('#') || trimmed.ends_with(':') || !trimmed.contains(':') {
-            continue;
-        }
-        let missing = sample
-            .lines()
-            .enumerate()
-            .filter_map(|(i, line)| (index != i).then_some(line))
-            .collect::<Vec<_>>()
-            .join("\n");
-        assert!(
-            matches!(
-                parse::<ConfigFile>(&missing, FileRole::MainConfig),
-                Err(Error::Yaml { .. })
-            ),
-            "missing {line}"
-        );
-    }
-    assert!(parse::<ConfigFile>("", FileRole::MainConfig).is_err());
-}
-
-#[test]
-fn rejects_invalid_yaml_documents() {
-    let sample = sample_config();
-    for invalid in [
-        "server: [".to_owned(),
-        format!("{sample}\n---\n{sample}"),
-        sample.replace("server:\n", "server:\n  listen: '127.0.0.1:1081'\n"),
-    ] {
-        assert!(matches!(
-            parse::<ConfigFile>(&invalid, FileRole::MainConfig),
-            Err(Error::Yaml { .. })
-        ));
-    }
 }
 
 #[test]
@@ -195,15 +148,6 @@ fn logging_configuration_accepts_supported_levels_and_formats() {
             assert_eq!(config.logging.error.format, expected_format);
         }
     }
-    for (from, to) in [
-        ("level: \"info\"", "level: invalid"),
-        ("format: \"text\"", "format: invalid"),
-    ] {
-        assert!(matches!(
-            parse::<ConfigFile>(&sample.replace(from, to), FileRole::MainConfig),
-            Err(Error::Yaml { .. })
-        ));
-    }
 }
 
 #[test]
@@ -307,21 +251,6 @@ fn provider_authentication_header_validation() {
         "fictional-key"
     );
     assert!(!format!("{target:?}").contains("fictional-key"));
-    for invalid in [
-        "mapping: {}",
-        "auth:\n  kind: bearer",
-        "auth: {}\nmapping: {}",
-        "auth:\n  kind: header\nmapping: {}",
-        "auth:\n  kind: header\n  header: X-API-Key",
-        "auth:\n  kind: invalid\nmapping: {}",
-        "auth:\n  kind: bearer\n  header: X-API-Key\nmapping: {}",
-        "auth:\n  kind: bearer\nmapping: []",
-    ] {
-        assert!(matches!(
-            parse::<schema::ProviderTarget>(invalid, FileRole::MainConfig),
-            Err(Error::Yaml { .. })
-        ));
-    }
 }
 
 #[test]
@@ -414,16 +343,12 @@ fn provider_mapping_validates_each_placeholder_and_reference() {
 }
 
 #[test]
-fn manual_ca_creation_requires_unused_outputs() {
+fn ca_creation_rechecks_outputs_after_candidate_preparation() {
     let temp = tempfile::tempdir().unwrap();
     let mut candidate = ConfigCandidate {
         config: compile_config(&sample_config(), EMPTY_CREDENTIALS).unwrap(),
         inputs: Vec::new(),
     };
-    assert!(matches!(
-        candidate.check_ca_creation(),
-        Err(Error::Config("ca requires provider_auth.ca"))
-    ));
     let provider_auth = &mut Arc::get_mut(&mut candidate.config).unwrap().provider_auth;
     let cert = temp.path().join("certs/root.pem");
     let key = temp.path().join("keys/root.key");
