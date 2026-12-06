@@ -2,7 +2,7 @@
 
 use std::{io, sync::Arc};
 
-use tokio::{net::TcpListener, runtime, sync::watch, task::JoinSet};
+use tokio::{net::TcpListener, runtime, sync::watch, task::JoinSet, time::Instant};
 
 use crate::{
     audit::{AuditLog, SessionContext},
@@ -10,6 +10,10 @@ use crate::{
     error::{Error, Result},
     socks5,
 };
+
+use self::accept::{ACCEPT_BACKOFF, AcceptErrorAction, classify_accept_error, wait_for_accept_retry};
+
+mod accept;
 
 pub(super) fn serve(candidate: ConfigCandidate) -> Result<()> {
     let runtime = runtime::Builder::new_multi_thread()
@@ -55,6 +59,7 @@ async fn run(
     let (force_stop, stop_receiver) = watch::channel(false);
     let mut sessions = JoinSet::new();
     let mut session_id = 0u64;
+    let mut accept_retry_at = None;
     tracing::info!(listen = %config.listen, generation = config.generation, "SOCKS5 listener ready");
     let result = loop {
         tokio::select! {
@@ -63,7 +68,11 @@ async fn run(
             Some(result) = sessions.join_next(), if !sessions.is_empty() => {
                 report_session_join(result);
             }
-            incoming = listener.accept() => {
+            incoming = async {
+                wait_for_accept_retry(accept_retry_at).await;
+                listener.accept().await
+            } => {
+                accept_retry_at = None;
                 match incoming {
                     Ok((client, peer)) => {
                         if sessions.len() >= max_connections {
@@ -80,8 +89,14 @@ async fn run(
                         let context = SessionContext { session_id, generation: config.generation, client: peer };
                         sessions.spawn(socks5::serve(client, context, config.clone(), audit.clone(), stop_receiver.clone()));
                     }
-                    Err(error) if matches!(error.kind(), io::ErrorKind::Interrupted | io::ErrorKind::ConnectionAborted) => continue,
-                    Err(source) => break Err(Error::Service { operation: "accept SOCKS5 connection", source }),
+                    Err(source) => match classify_accept_error(&source) {
+                        AcceptErrorAction::Retry => continue,
+                        AcceptErrorAction::Backoff => {
+                            accept_retry_at = Some(Instant::now() + ACCEPT_BACKOFF);
+                            tracing::warn!(kind = ?source.kind(), os_error = source.raw_os_error(), backoff_secs = ACCEPT_BACKOFF.as_secs(), "SOCKS5 accept failed; backing off");
+                        }
+                        AcceptErrorAction::Fatal => break Err(Error::Service { operation: "accept SOCKS5 connection", source }),
+                    },
                 }
             }
         }
