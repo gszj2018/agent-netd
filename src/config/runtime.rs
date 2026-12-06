@@ -15,12 +15,19 @@ use super::secrets::{ApiKey, UpstreamAuth};
 #[derive(Debug)]
 pub struct RuntimeConfig {
     pub generation: u64,
-    pub config_path: PathBuf,
-    pub listen: SocketAddr,
+    pub static_config: Arc<StaticConfig>,
     pub acl: AccessPolicy,
     pub udp_enabled: bool,
     pub upstream: UpstreamConfig,
     pub provider_auth: ProviderAuthConfig,
+}
+
+#[derive(Debug)]
+pub struct StaticConfig {
+    pub listen: SocketAddr,
+    pub policy_file: PathBuf,
+    pub secrets_file: Option<PathBuf>,
+    pub provider_tls: ProviderTlsConfig,
     pub logging: LoggingConfig,
     pub limits: Limits,
 }
@@ -33,11 +40,15 @@ pub struct UpstreamConfig {
 }
 
 #[derive(Debug)]
-pub struct ProviderAuthConfig {
+pub struct ProviderTlsConfig {
     pub ca: Option<CaConfig>,
     pub upstream_ca_file: Option<PathBuf>,
-    pub(super) targets: HashMap<DomainName, ProviderTarget>,
     pub ca_status: CaStatus,
+}
+
+#[derive(Debug)]
+pub struct ProviderAuthConfig {
+    pub(super) targets: HashMap<DomainName, ProviderTarget>,
 }
 
 impl ProviderAuthConfig {

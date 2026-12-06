@@ -28,7 +28,7 @@ pub(super) fn serve(candidate: ConfigCandidate) -> Result<()> {
             operation: "register shutdown signals",
             source,
         })?;
-        let listener = TcpListener::bind(candidate.config().listen)
+        let listener = TcpListener::bind(candidate.config().static_config.listen)
             .await
             .map_err(|source| Error::Service {
                 operation: "bind SOCKS5 listener",
@@ -55,12 +55,12 @@ async fn run(
     audit: AuditLog,
     mut signals: ShutdownSignals,
 ) -> Result<()> {
-    let max_connections = config.limits.max_connections as usize;
+    let max_connections = config.static_config.limits.max_connections as usize;
     let (force_stop, stop_receiver) = watch::channel(false);
     let mut sessions = JoinSet::new();
     let mut session_id = 0u64;
     let mut accept_retry_at = None;
-    tracing::info!(listen = %config.listen, generation = config.generation, "SOCKS5 listener ready");
+    tracing::info!(listen = %config.static_config.listen, generation = config.generation, "SOCKS5 listener ready");
     let result = loop {
         tokio::select! {
             biased;

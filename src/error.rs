@@ -7,6 +7,7 @@ pub type Result<T> = std::result::Result<T, Error>;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FileRole {
     MainConfig,
+    Policy,
     Credentials,
     UpstreamCa,
     CaCertificate,
@@ -19,6 +20,7 @@ impl fmt::Display for FileRole {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter.write_str(match self {
             Self::MainConfig => "main configuration",
+            Self::Policy => "policy configuration",
             Self::Credentials => "credentials",
             Self::UpstreamCa => "upstream CA",
             Self::CaCertificate => "CA certificate",

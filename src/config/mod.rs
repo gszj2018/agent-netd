@@ -1,11 +1,6 @@
 //! Compile validated configuration into an immutable, shareable snapshot.
 
-use std::{
-    collections::HashMap,
-    fs::File,
-    path::{Path, PathBuf},
-    sync::Arc,
-};
+use std::{collections::HashMap, fs::File, path::Path, sync::Arc};
 
 use crate::{
     acl::{AccessPolicy, HostRules},
@@ -15,8 +10,11 @@ use crate::{
 
 use self::{
     files::{OpenedFile, mode::Protection},
-    runtime::{CaStatus, ProviderAuth, ProviderAuthConfig, ProviderTarget, RuntimeConfig, UpstreamConfig},
-    schema::ConfigFile,
+    runtime::{
+        CaStatus, ProviderAuth, ProviderAuthConfig, ProviderTarget, ProviderTlsConfig, RuntimeConfig, StaticConfig,
+        UpstreamConfig,
+    },
+    schema::{ConfigFile, PolicyFile},
     secrets::{ApiKey, Credentials},
     yaml::{parse, parse_credentials},
 };
@@ -55,19 +53,20 @@ impl ConfigCandidate {
 
     /// Inspect an existing request log read-only, without creating it.
     pub fn check_existing_log(&self) -> Result<()> {
-        files::check_existing_log(&self.config.logging.request.file, &self.inputs)
+        files::check_existing_log(&self.config.static_config.logging.request.file, &self.inputs)
     }
 
     /// Prepare the request log without truncating it or writing any records.
     /// Input handles remain open throughout the identity check.
     pub fn open_request_log(self) -> Result<(Arc<RuntimeConfig>, File)> {
-        let log = files::open_request_log(&self.config.logging.request.file, &self.inputs)?;
+        let log = files::open_request_log(&self.config.static_config.logging.request.file, &self.inputs)?;
         Ok((self.config, log))
     }
 
     pub(crate) fn check_ca_required(&self) -> Result<()> {
-        let provider = &self.config.provider_auth;
-        if provider.has_targets() && provider.ca_status == CaStatus::Absent {
+        if self.config.provider_auth.has_targets()
+            && self.config.static_config.provider_tls.ca_status == CaStatus::Absent
+        {
             return Err(Error::Config(
                 "provider credential injection requires an existing CA; run agent-netd ca --config PATH first",
             ));
@@ -76,7 +75,7 @@ impl ConfigCandidate {
     }
 
     pub(crate) fn check_ca_creation(&self) -> Result<()> {
-        let Some(ca) = &self.config.provider_auth.ca else {
+        let Some(ca) = &self.config.static_config.provider_tls.ca else {
             return Err(Error::Config("ca requires provider_auth.ca"));
         };
         files::check_ca_outputs(&ca.cert_file, &ca.key_file)
@@ -89,7 +88,9 @@ pub fn load_config(path: &Path) -> Result<ConfigCandidate> {
     let mut main = files::open_main(path)?;
     let raw: ConfigFile = parse(&files::read_text(&mut main, MAX_CONFIG_BYTES)?, FileRole::MainConfig)?;
     raw.check_paths()?;
-    let mut inputs = vec![main];
+    let mut policy_file = files::open_required(FileRole::Policy, &raw.policy.file, Protection::Trusted)?;
+    let policy: PolicyFile = parse(&files::read_text(&mut policy_file, MAX_CONFIG_BYTES)?, FileRole::Policy)?;
+    let mut inputs = vec![main, policy_file];
 
     let credentials = if let Some(reference) = raw.secrets.as_ref() {
         let mut file = files::open_required(FileRole::Credentials, &reference.file, Protection::Private)?;
@@ -121,7 +122,8 @@ pub fn load_config(path: &Path) -> Result<ConfigCandidate> {
     } else {
         CaStatus::Absent
     };
-    let config = build_runtime_config(raw, credentials, path.to_path_buf(), ca_status)?;
+    let static_config = build_static_config(raw, ca_status)?;
+    let config = build_runtime_config(static_config, policy, credentials)?;
     Ok(ConfigCandidate { config, inputs })
 }
 
@@ -159,25 +161,45 @@ fn resolve_provider_target(
     Ok(ProviderTarget { auth, mapping })
 }
 
-fn build_runtime_config(
-    raw: ConfigFile,
-    credentials: Credentials,
-    config_path: PathBuf,
-    ca_status: CaStatus,
-) -> Result<Arc<RuntimeConfig>> {
+fn build_static_config(raw: ConfigFile, ca_status: CaStatus) -> Result<Arc<StaticConfig>> {
     if raw.server.listen.port() == 0 {
         return Err(Error::Config("server.listen port must be nonzero"));
     }
     raw.limits.check()?;
+    Ok(Arc::new(StaticConfig {
+        listen: raw.server.listen,
+        policy_file: raw.policy.file,
+        secrets_file: raw.secrets.map(|reference| reference.file),
+        provider_tls: ProviderTlsConfig {
+            ca: raw.provider_auth.ca,
+            upstream_ca_file: raw.provider_auth.upstream_ca_file,
+            ca_status,
+        },
+        logging: raw.logging,
+        limits: raw.limits,
+    }))
+}
+
+fn build_runtime_config(
+    static_config: Arc<StaticConfig>,
+    policy: PolicyFile,
+    credentials: Credentials,
+) -> Result<Arc<RuntimeConfig>> {
+    if static_config.provider_tls.ca.is_none() && !policy.provider_auth.targets.is_empty() {
+        return Err(Error::Config(
+            "provider_auth.ca is required for provider credential injection",
+        ));
+    }
     let acl = AccessPolicy::new(
-        raw.acl.default,
-        raw.acl
+        policy.acl.default,
+        policy
+            .acl
             .rules
             .into_iter()
             .map(schema::AclRule::compile)
             .collect::<Result<_>>()?,
     );
-    let socks = raw
+    let socks = policy
         .upstream
         .socks
         .as_deref()
@@ -188,7 +210,7 @@ fn build_runtime_config(
         .into_iter()
         .map(|(name, auth)| (name, Arc::new(auth)))
         .collect();
-    let auth = raw
+    let auth = policy
         .upstream
         .auth
         .as_ref()
@@ -202,7 +224,8 @@ fn build_runtime_config(
         socks,
         auth,
         exclude: HostRules::new(
-            raw.upstream
+            policy
+                .upstream
                 .exclude
                 .into_iter()
                 .map(schema::ExcludeRule::compile)
@@ -215,7 +238,7 @@ fn build_runtime_config(
         .map(|(name, key)| (name, Arc::new(key)))
         .collect();
     let mut targets = HashMap::new();
-    for (domain, target) in raw.provider_auth.targets {
+    for (domain, target) in policy.provider_auth.targets {
         let domain = DomainName::parse(&domain)?;
         let target = resolve_provider_target(target, &keys)?;
         if targets.insert(domain, target).is_some() {
@@ -224,18 +247,10 @@ fn build_runtime_config(
     }
     Ok(Arc::new(RuntimeConfig {
         generation: 1,
-        config_path,
-        listen: raw.server.listen,
+        static_config,
         acl,
-        udp_enabled: raw.udp.enabled,
+        udp_enabled: policy.udp.enabled,
         upstream,
-        provider_auth: ProviderAuthConfig {
-            ca: raw.provider_auth.ca,
-            upstream_ca_file: raw.provider_auth.upstream_ca_file,
-            targets,
-            ca_status,
-        },
-        logging: raw.logging,
-        limits: raw.limits,
+        provider_auth: ProviderAuthConfig { targets },
     }))
 }

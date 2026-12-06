@@ -1,0 +1,52 @@
+# Example policy. Copy this file and adapt it for the deployment.
+# Explicit reload applies this policy and the referenced credentials together.
+
+acl:
+  default: "deny"
+  rules: []
+  # Rules are evaluated in order; the first match determines the action.
+  # rules:
+  #   - domain: "api.example.com"
+  #     action: "allow"
+  #   - domain: ".example.com"
+  #     action: "deny"
+  #   - domain: "*.service.example.org"
+  #     action: "allow"
+  #   - cidr: "192.0.2.1"
+  #     action: "deny"
+  #   - cidr: "192.0.2.0/24"
+  #     action: "allow"
+  #   - cidr: "2001:db8::/32"
+  #     action: "allow"
+
+udp:
+  enabled: false
+
+upstream:
+  # Set socks to enable the upstream proxy:
+  # socks: "127.0.0.1:1081"
+  # Optional reference to upstream authentication in the credentials file:
+  # auth: "default_user"
+  exclude: []
+  # exclude:
+  #   - domain: "api.example.com"
+  #   - cidr: "192.0.2.0/28"
+  #   - cidr: "2001:db8::1"
+
+provider_auth:
+  targets: {}
+  # To enable a target, replace targets: {} above with a domain-keyed mapping:
+  # targets:
+  #   api.example.com:
+  #     auth:
+  #       kind: "bearer"
+  #     mapping:
+  #       "agent-placeholder": "llm_api"
+  #       "another-placeholder": "llm_api"
+  #   api.example.net:
+  #     auth:
+  #       kind: "header"
+  #       header: "x-api-key"
+  #     mapping:
+  #       "agent-placeholder": "custom_api"
+  # Also allow the targets via the ACL and configure CA and credentials in config.yaml.

@@ -1,10 +1,13 @@
-use crate::{error::FileRole, unit_test_kit::support::sample_config};
+use serde::de::DeserializeOwned;
+
+use crate::{
+    error::{Error, FileRole},
+    unit_test_kit::support::{sample_config, sample_policy},
+};
 
 use super::{super::yaml::parse, *};
 
-#[test]
-fn requires_all_non_optional_config_fields() {
-    let sample = sample_config();
+fn requires_fields<T: DeserializeOwned>(sample: &str, role: FileRole) {
     // Removing any active field must invalidate the configuration, including
     // empty arrays, empty maps, and explicitly disabled feature flags.
     for (index, line) in sample.lines().enumerate() {
@@ -19,14 +22,17 @@ fn requires_all_non_optional_config_fields() {
             .collect::<Vec<_>>()
             .join("\n");
         assert!(
-            matches!(
-                parse::<ConfigFile>(&missing, FileRole::MainConfig),
-                Err(Error::Yaml { .. })
-            ),
+            matches!(parse::<T>(&missing, role), Err(Error::Yaml { .. })),
             "missing {line}"
         );
     }
-    assert!(parse::<ConfigFile>("", FileRole::MainConfig).is_err());
+    assert!(parse::<T>("", role).is_err());
+}
+
+#[test]
+fn requires_all_non_optional_config_fields() {
+    requires_fields::<ConfigFile>(&sample_config(), FileRole::MainConfig);
+    requires_fields::<PolicyFile>(&sample_policy(), FileRole::Policy);
 }
 
 #[test]
@@ -39,6 +45,17 @@ fn rejects_invalid_yaml_documents() {
     ] {
         assert!(matches!(
             parse::<ConfigFile>(&invalid, FileRole::MainConfig),
+            Err(Error::Yaml { .. })
+        ));
+    }
+    let sample = sample_policy();
+    for invalid in [
+        "acl: [".to_owned(),
+        format!("{sample}\n---\n{sample}"),
+        sample.replace("acl:\n", "acl:\n  default: 'deny'\n"),
+    ] {
+        assert!(matches!(
+            parse::<PolicyFile>(&invalid, FileRole::Policy),
             Err(Error::Yaml { .. })
         ));
     }
@@ -71,7 +88,7 @@ fn rejects_malformed_provider_target_schema() {
         "auth:\n  kind: bearer\nmapping: []",
     ] {
         assert!(matches!(
-            parse::<ProviderTarget>(invalid, FileRole::MainConfig),
+            parse::<ProviderTarget>(invalid, FileRole::Policy),
             Err(Error::Yaml { .. })
         ));
     }

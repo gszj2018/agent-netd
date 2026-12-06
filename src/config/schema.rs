@@ -4,7 +4,7 @@ use serde::Deserialize;
 
 use crate::{
     acl::{AccessAction, AccessRule, HostRule},
-    error::{Error, Result},
+    error::Result,
 };
 
 use super::{
@@ -20,17 +20,16 @@ mod tests;
 #[serde(deny_unknown_fields)]
 pub(super) struct ConfigFile {
     pub(super) server: Server,
-    pub(super) acl: Acl,
-    pub(super) udp: Udp,
-    pub(super) upstream: Upstream,
-    pub(super) provider_auth: ProviderAuth,
-    pub(super) secrets: Option<SecretFile>,
+    pub(super) policy: FileReference,
+    pub(super) provider_auth: ProviderTls,
+    pub(super) secrets: Option<FileReference>,
     pub(super) logging: LoggingConfig,
     pub(super) limits: Limits,
 }
 
 impl ConfigFile {
     pub(super) fn check_paths(&self) -> Result<()> {
+        check_absolute_path(&self.policy.file)?;
         check_absolute_path(&self.logging.request.file)?;
         if let Some(secrets) = &self.secrets {
             check_absolute_path(&secrets.file)?;
@@ -38,10 +37,6 @@ impl ConfigFile {
         if let Some(ca) = &self.provider_auth.ca {
             check_absolute_path(&ca.cert_file)?;
             check_absolute_path(&ca.key_file)?;
-        } else if !self.provider_auth.targets.is_empty() {
-            return Err(Error::Config(
-                "provider_auth.ca is required for provider credential injection",
-            ));
         }
         if let Some(path) = &self.provider_auth.upstream_ca_file {
             check_absolute_path(path)?;
@@ -54,6 +49,15 @@ impl ConfigFile {
 #[serde(deny_unknown_fields)]
 pub(super) struct Server {
     pub(super) listen: SocketAddr,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct PolicyFile {
+    pub(super) acl: Acl,
+    pub(super) udp: Udp,
+    pub(super) upstream: Upstream,
+    pub(super) provider_auth: ProviderAuth,
 }
 
 #[derive(Deserialize)]
@@ -112,9 +116,14 @@ pub(super) struct Upstream {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(super) struct ProviderAuth {
+pub(super) struct ProviderTls {
     pub(super) ca: Option<CaConfig>,
     pub(super) upstream_ca_file: Option<PathBuf>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct ProviderAuth {
     pub(super) targets: HashMap<String, ProviderTarget>,
 }
 
@@ -134,6 +143,6 @@ pub(super) enum ProviderAuthMethod {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(super) struct SecretFile {
+pub(super) struct FileReference {
     pub(super) file: PathBuf,
 }

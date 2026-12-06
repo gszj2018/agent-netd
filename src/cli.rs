@@ -124,7 +124,7 @@ impl Cli {
                     return Err(Error::Unsupported("RPC service"));
                 }
                 let candidate = load_config(&config)?;
-                diagnostics::init(&candidate.config().logging.error)?;
+                diagnostics::init(&candidate.config().static_config.logging.error)?;
                 check_serve_support(&candidate)?;
                 app::serve(candidate)
             }
@@ -145,10 +145,11 @@ impl Cli {
 /// TLS material cannot be validated until the provider authentication stage.
 fn check_stage_support(candidate: &ConfigCandidate) -> Result<()> {
     candidate.check_ca_required()?;
-    let provider = &candidate.config().provider_auth;
-    if provider.has_targets()
-        || provider.upstream_ca_file.is_some()
-        || provider.ca_status == CaStatus::PresentUnverified
+    let config = candidate.config();
+    let tls = &config.static_config.provider_tls;
+    if config.provider_auth.has_targets()
+        || tls.upstream_ca_file.is_some()
+        || tls.ca_status == CaStatus::PresentUnverified
     {
         return Err(Error::Unsupported("CA and TLS configuration checks"));
     }

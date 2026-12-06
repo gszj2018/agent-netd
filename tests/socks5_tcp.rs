@@ -133,18 +133,27 @@ async fn audit_failure_prevents_new_connections_without_interrupting_existing_re
     let root = temp.path().canonicalize().unwrap();
     let config_file = root.join("config.yaml");
     let log_file = root.join("requests.jsonl");
+    let policy_file = root.join("policy.yaml");
     let text = include_str!("../configs/config.yaml")
-        .replace("default: \"deny\"", "default: \"allow\"")
+        .replace(
+            "\"/etc/agent-netd/policy.yaml\"",
+            &format!("{:?}", policy_file.to_str().unwrap()),
+        )
         .replace(
             "\"/var/log/agent-netd/requests.jsonl\"",
             &format!("{:?}", log_file.to_str().unwrap()),
         );
     fs::write(&config_file, text).unwrap();
+    fs::write(
+        &policy_file,
+        include_str!("../configs/policy.yaml").replace("default: \"deny\"", "default: \"allow\""),
+    )
+    .unwrap();
     fs::write(&log_file, []).unwrap();
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        for file in [&config_file, &log_file] {
+        for file in [&config_file, &policy_file, &log_file] {
             fs::set_permissions(file, fs::Permissions::from_mode(0o600)).unwrap();
         }
     }

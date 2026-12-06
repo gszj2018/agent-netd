@@ -1,64 +1,20 @@
-# Example configuration. Copy this file and adapt it for the deployment.
-# All configured file paths must be absolute.
+# Example static configuration. Copy this file and adapt it for the deployment.
+# All configured file paths must be absolute. Changes require a service restart.
 
 server:
   listen: "127.0.0.1:1080"
 
-acl:
-  default: "deny"
-  rules: []
-  # Rules are evaluated in order; the first match determines the action.
-  # rules:
-  #   - domain: "api.example.com"
-  #     action: "allow"
-  #   - domain: ".example.com"
-  #     action: "deny"
-  #   - domain: "*.service.example.org"
-  #     action: "allow"
-  #   - cidr: "192.0.2.1"
-  #     action: "deny"
-  #   - cidr: "192.0.2.0/24"
-  #     action: "allow"
-  #   - cidr: "2001:db8::/32"
-  #     action: "allow"
+policy:
+  file: "/etc/agent-netd/policy.yaml"
 
-udp:
-  enabled: false
-
-upstream:
-  # Set socks to enable the upstream proxy:
-  # socks: "127.0.0.1:1081"
-  # Optional reference to upstream authentication in the credentials file:
-  # auth: "default_user"
-  exclude: []
-  # exclude:
-  #   - domain: "api.example.com"
-  #   - cidr: "192.0.2.0/28"
-  #   - cidr: "2001:db8::1"
-
-provider_auth:
-  targets: {}
-  # Configure both paths for LLM provider credential injection.
-  # ca:
-  #   cert_file: "/etc/agent-netd/ca.crt"
-  #   key_file: "/etc/agent-netd/ca.key"
-  # Optional additional trust anchor for the upstream API:
-  # upstream_ca_file: "/etc/agent-netd/trusted-upstream-ca.pem"
-  # To enable a target, replace targets: {} above with a domain-keyed mapping:
-  # targets:
-  #   api.example.com:
-  #     auth:
-  #       kind: "bearer"
-  #     mapping:
-  #       "agent-placeholder": "llm_api"
-  #       "another-placeholder": "llm_api"
-  #   api.example.net:
-  #     auth:
-  #       kind: "header"
-  #       header: "x-api-key"
-  #     mapping:
-  #       "agent-placeholder": "custom_api"
-  # Also allow the targets via the ACL and configure the credentials file.
+provider_auth: {}
+# Replace the empty mapping above with the following configuration for credential injection:
+# provider_auth:
+#   ca:
+#     cert_file: "/etc/agent-netd/ca.crt"
+#     key_file: "/etc/agent-netd/ca.key"
+#   # Optional additional trust anchor for the upstream API:
+#   upstream_ca_file: "/etc/agent-netd/trusted-upstream-ca.pem"
 
 # Required when a credential is referenced. The file must be private.
 # secrets:

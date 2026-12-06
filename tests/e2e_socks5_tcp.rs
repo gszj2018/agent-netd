@@ -24,26 +24,35 @@ struct Server {
 }
 
 impl Server {
-    async fn start(root: &Path, customize: impl FnOnce(String) -> String) -> Self {
+    async fn start(root: &Path, customize: impl FnOnce(String, String) -> (String, String)) -> Self {
         let reservation = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let address = reservation.local_addr().unwrap();
         let config = root.join("config.yaml");
+        let policy = root.join("policy.yaml");
         let log = root.join("requests.jsonl");
         let stderr = root.join("stderr.txt");
         let text = include_str!("../configs/config.yaml")
             .replace("127.0.0.1:1080", &address.to_string())
-            .replace("  rules: []", "  rules:\n    - cidr: 127.0.0.1\n      action: allow")
+            .replace(
+                "\"/etc/agent-netd/policy.yaml\"",
+                &format!("{:?}", policy.to_str().unwrap()),
+            )
             .replace(
                 "\"/var/log/agent-netd/requests.jsonl\"",
                 &format!("{:?}", log.to_str().unwrap()),
             )
             .replace("max_connections: 256", "max_connections: 2");
-        fs::write(&config, customize(text)).unwrap();
+        let policy_text = include_str!("../configs/policy.yaml")
+            .replace("  rules: []", "  rules:\n    - cidr: 127.0.0.1\n      action: allow");
+        let (text, policy_text) = customize(text, policy_text);
+        fs::write(&config, text).unwrap();
+        fs::write(&policy, policy_text).unwrap();
         fs::write(&log, []).unwrap();
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
             fs::set_permissions(&config, fs::Permissions::from_mode(0o600)).unwrap();
+            fs::set_permissions(&policy, fs::Permissions::from_mode(0o600)).unwrap();
             fs::set_permissions(&log, fs::Permissions::from_mode(0o600)).unwrap();
         }
         let mut command = Command::new(env!("CARGO_BIN_EXE_agent-netd"));
@@ -197,7 +206,7 @@ async fn assert_closed(client: &mut TcpStream) {
 async fn socks5_tcp_service_and_audit() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().canonicalize().unwrap();
-    let server = Server::start(&root, |text| text).await;
+    let server = Server::start(&root, |text, policy| (text, policy)).await;
     #[cfg(unix)]
     let mut server = server;
     timeout(Duration::from_secs(25), async {
@@ -356,24 +365,27 @@ async fn verify_upstream() {
     let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let direct = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let target = direct.local_addr().unwrap();
-    let server = Server::start(&root, |text| {
-        text.replace(
-            "      action: allow\n",
-            "      action: allow\n    - domain: localhost\n      action: allow\n",
-        )
-        .replace(
-            "upstream:\n",
-            &format!(
-                "upstream:\n  socks: '{}'\n  auth: mock\n",
-                upstream.local_addr().unwrap()
-            ),
-        )
-        .replace("  exclude: []", "  exclude:\n    - cidr: 127.0.0.1")
-        .replace(
-            "logging:\n",
-            &format!("secrets:\n  file: {:?}\nlogging:\n", credentials.to_str().unwrap()),
-        )
-        .replace("level: \"info\"", "level: \"debug\"")
+    let server = Server::start(&root, |text, policy| {
+        let policy = policy
+            .replace(
+                "      action: allow\n",
+                "      action: allow\n    - domain: localhost\n      action: allow\n",
+            )
+            .replace(
+                "upstream:\n",
+                &format!(
+                    "upstream:\n  socks: '{}'\n  auth: mock\n",
+                    upstream.local_addr().unwrap()
+                ),
+            )
+            .replace("  exclude: []", "  exclude:\n    - cidr: 127.0.0.1");
+        let text = text
+            .replace(
+                "logging:\n",
+                &format!("secrets:\n  file: {:?}\nlogging:\n", credentials.to_str().unwrap()),
+            )
+            .replace("level: \"info\"", "level: \"debug\"");
+        (text, policy)
     })
     .await;
     timeout(Duration::from_secs(20), async {
