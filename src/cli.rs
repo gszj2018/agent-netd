@@ -3,6 +3,7 @@ use std::{net::SocketAddr, path::PathBuf, process::ExitCode};
 use clap::{Args, Parser, Subcommand};
 
 use crate::{
+    app,
     config::{ConfigCandidate, check_absolute_path, load_config, runtime::CaStatus},
     diagnostics,
     error::{Error, Result},
@@ -106,7 +107,9 @@ impl Cli {
                 let candidate = load_config(&config)?;
                 candidate.check_existing_log()?;
                 check_stage_support(&candidate)?;
-                println!("Configuration passed stage-one static checks; runtime checks are not implemented yet.");
+                println!(
+                    "Configuration passed stage-two static checks; network resources and later-stage features are not checked."
+                );
                 Ok(())
             }
             Command::Serve {
@@ -114,11 +117,16 @@ impl Cli {
                 rpc,
                 rpc_systemd,
             } => {
-                let _endpoint = rpc.endpoint(rpc_systemd)?;
+                let endpoint = rpc.endpoint(rpc_systemd)?;
+                #[cfg(target_os = "linux")]
+                check_inactive_systemd(std::env::var_os("LISTEN_PID"), std::env::var_os("LISTEN_FDS"))?;
+                if endpoint.is_some() {
+                    return Err(Error::Unsupported("RPC service"));
+                }
                 let candidate = load_config(&config)?;
                 diagnostics::init(&candidate.config().logging.error)?;
-                candidate.check_ca_required()?;
-                Err(Error::Unsupported("SOCKS5 service"))
+                check_serve_support(&candidate)?;
+                app::serve(candidate)
             }
             Command::Ca { config } => {
                 let candidate = load_config(&config)?;
@@ -134,7 +142,7 @@ impl Cli {
     }
 }
 
-/// Stage one can validate paths and policy, but cannot validate TLS material.
+/// TLS material cannot be validated until the provider authentication stage.
 fn check_stage_support(candidate: &ConfigCandidate) -> Result<()> {
     candidate.check_ca_required()?;
     let provider = &candidate.config().provider_auth;
@@ -143,6 +151,44 @@ fn check_stage_support(candidate: &ConfigCandidate) -> Result<()> {
         || provider.ca_status == CaStatus::PresentUnverified
     {
         return Err(Error::Unsupported("CA and TLS configuration checks"));
+    }
+    Ok(())
+}
+
+fn check_serve_support(candidate: &ConfigCandidate) -> Result<()> {
+    check_stage_support(candidate)?;
+    let config = candidate.config();
+    if config.upstream.socks.is_some() {
+        return Err(Error::Unsupported("upstream SOCKS5"));
+    }
+    if config.udp_enabled {
+        return Err(Error::Unsupported("UDP ASSOCIATE"));
+    }
+    Ok(())
+}
+
+// Stage two has no activation consumer. Reject activation for this process before
+// starting any service resources. The full descriptor checks belong to stage six.
+#[cfg(target_os = "linux")]
+fn check_inactive_systemd(pid: Option<std::ffi::OsString>, fds: Option<std::ffi::OsString>) -> Result<()> {
+    let Some(pid) = pid else {
+        return Ok(());
+    };
+    let pid = pid
+        .to_str()
+        .and_then(|pid| pid.parse::<u32>().ok())
+        .filter(|pid| *pid != 0)
+        .ok_or(Error::Config("invalid systemd activation PID"))?;
+    if pid != std::process::id() {
+        return Ok(());
+    }
+    let fds = fds
+        .as_deref()
+        .and_then(|fds| fds.to_str())
+        .and_then(|fds| fds.parse::<u32>().ok())
+        .ok_or(Error::Config("invalid systemd activation FD count"))?;
+    if fds != 0 {
+        return Err(Error::Unsupported("systemd socket activation"));
     }
     Ok(())
 }

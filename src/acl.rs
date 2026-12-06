@@ -1,6 +1,6 @@
 use std::net::IpAddr;
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use crate::{
     destination::{DomainName, Host},
@@ -151,14 +151,15 @@ pub struct AccessRule {
     pub action: AccessAction,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum DecisionReason {
     DenyRule,
     AllowRule,
     Default,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
 pub struct AccessDecision {
     pub allowed: bool,
     pub reason: DecisionReason,

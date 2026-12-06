@@ -131,6 +131,26 @@ fn linux_systemd_endpoint() {
     assert_eq!(rpc.endpoint(rpc_systemd).unwrap(), Some(RpcEndpoint::Systemd));
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn stage_two_rejects_current_process_activation() {
+    let pid = std::process::id().to_string();
+    assert!(check_inactive_systemd(None, None).is_ok());
+    assert!(check_inactive_systemd(Some(pid.clone().into()), Some("0".into())).is_ok());
+    assert!(matches!(
+        check_inactive_systemd(Some(pid.clone().into()), Some("1".into())),
+        Err(Error::Unsupported(_))
+    ));
+    assert!(matches!(
+        check_inactive_systemd(Some(pid.clone().into()), None),
+        Err(Error::Config(_))
+    ));
+    assert!(matches!(
+        check_inactive_systemd(Some(pid.into()), Some("invalid".into())),
+        Err(Error::Config(_))
+    ));
+}
+
 #[cfg(windows)]
 #[test]
 fn named_pipe_requires_local_namespace() {

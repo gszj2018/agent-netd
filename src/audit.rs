@@ -1,0 +1,156 @@
+//! Single-writer request audit channel. Only structured, non-secret fields enter the queue.
+
+use std::{
+    io::{self, Write},
+    net::SocketAddr,
+    time::{SystemTime, UNIX_EPOCH},
+};
+
+use serde::Serialize;
+use tokio::{
+    sync::mpsc,
+    task::{self, JoinHandle},
+};
+
+use crate::{
+    acl::AccessDecision,
+    destination::Host,
+    outbound::Route,
+    relay::{RelayMode, TransferStats},
+    socks5::Command,
+};
+
+#[cfg(test)]
+#[path = "unit_tests/audit_tests.rs"]
+mod tests;
+
+const QUEUE_CAPACITY: usize = 256;
+
+#[derive(Clone, Copy, Serialize)]
+pub struct SessionContext {
+    pub session_id: u64,
+    pub generation: u64,
+    pub client: SocketAddr,
+}
+
+#[derive(Clone, Serialize)]
+pub struct Target {
+    #[serde(rename = "type")]
+    kind: &'static str,
+    host: String,
+    port: u16,
+}
+
+impl Target {
+    pub fn new(host: &Host, port: u16) -> Self {
+        let (kind, host) = match host {
+            Host::Domain(name) => ("domain", name.to_string()),
+            Host::Ip(ip) => (if ip.is_ipv4() { "ipv4" } else { "ipv6" }, ip.to_string()),
+        };
+        Self { kind, host, port }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Outcome {
+    Completed,
+    Denied,
+    UnsupportedCommand,
+    InvalidRequest,
+    NoAcceptableMethod,
+    ConnectFailed,
+    AuditUnavailable,
+    IoError,
+    Shutdown,
+}
+
+#[derive(Serialize)]
+#[serde(tag = "event", rename_all = "snake_case")]
+pub enum Event {
+    Decision {
+        command: Command,
+        target: Target,
+        acl: AccessDecision,
+        mode: Option<RelayMode>,
+        route: Option<Route>,
+    },
+    End {
+        command: Option<Command>,
+        target: Option<Target>,
+        result: Outcome,
+        duration_ms: u128,
+        bytes: TransferStats,
+    },
+}
+
+#[derive(Serialize)]
+struct Record {
+    timestamp_unix_ms: u128,
+    #[serde(flatten)]
+    context: SessionContext,
+    #[serde(flatten)]
+    event: Event,
+}
+
+#[derive(Clone)]
+pub struct AuditLog(mpsc::Sender<Record>);
+
+impl AuditLog {
+    pub fn start(writer: impl Write + Send + 'static) -> (Self, JoinHandle<io::Result<()>>) {
+        let (sender, receiver) = mpsc::channel(QUEUE_CAPACITY);
+        let task = task::spawn_blocking(move || write_records(writer, receiver));
+        (Self(sender), task)
+    }
+
+    pub async fn record(&self, context: SessionContext, event: Event) -> bool {
+        let record = Record {
+            timestamp_unix_ms: SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_millis(),
+            context,
+            event,
+        };
+        if self.0.send(record).await.is_err() {
+            tracing::error!(
+                session_id = context.session_id,
+                generation = context.generation,
+                "Request audit record could not be queued"
+            );
+            return false;
+        }
+        true
+    }
+
+    pub fn is_available(&self) -> bool {
+        !self.0.is_closed()
+    }
+}
+
+fn write_records(mut writer: impl Write, mut receiver: mpsc::Receiver<Record>) -> io::Result<()> {
+    let mut line = Vec::new();
+    while let Some(record) = receiver.blocking_recv() {
+        line.clear();
+        let result = serde_json::to_writer(&mut line, &record)
+            .map_err(io::Error::from)
+            .and_then(|()| {
+                line.push(b'\n');
+                writer.write_all(&line)
+            });
+        if let Err(error) = result {
+            receiver.close();
+            let mut lost = 1u64;
+            while receiver.blocking_recv().is_some() {
+                lost = lost.saturating_add(1);
+            }
+            tracing::error!(kind = ?error.kind(), lost_records = lost, "Request audit writer failed");
+            return Err(error);
+        }
+    }
+    if let Err(error) = writer.flush() {
+        tracing::error!(kind = ?error.kind(), "Request audit flush failed");
+        return Err(error);
+    }
+    Ok(())
+}

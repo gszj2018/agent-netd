@@ -1,11 +1,16 @@
-//! Configuration and policy primitives for agent-netd.
+//! Network proxy service and configuration for agent-netd.
 
 pub mod acl;
+mod app;
+pub mod audit;
 mod cli;
 pub mod config;
 pub mod destination;
 mod diagnostics;
 pub mod error;
+pub mod outbound;
+pub mod relay;
+pub mod socks5;
 
 #[cfg(test)]
 mod unit_test_kit;

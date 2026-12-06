@@ -24,11 +24,35 @@ fn check_is_read_only() {
     let config_arg = config.to_str().unwrap();
     let run = |args: &[&str]| run_cli(&root, args).status.code();
     assert_eq!(run(&["check", "--config", config_arg]), Some(0));
-    assert_eq!(run(&["serve", "--config", config_arg]), Some(1));
     assert_eq!(run(&["check", "--config", "project/config.yaml"]), Some(0));
     assert_eq!(run(&["ca", "--config", "project/config.yaml"]), Some(1));
     assert_eq!(fs::read_dir(&project).unwrap().count(), 1);
     assert_eq!(fs::read_to_string(&config).unwrap(), text);
+
+    // Later-stage features must fail before any listener or request-log preparation.
+    let reservation = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let listen = reservation.local_addr().unwrap().to_string();
+    let service_text = text.replace("127.0.0.1:1080", &listen);
+    for (unsupported, diagnostic) in [
+        (service_text.replace("enabled: false", "enabled: true"), "UDP ASSOCIATE"),
+        (
+            service_text.replace("upstream:\n", "upstream:\n  socks: '127.0.0.1:1'\n"),
+            "upstream SOCKS5",
+        ),
+    ] {
+        fs::write(&config, unsupported).unwrap();
+        let output = run_cli(&root, &["serve", "--config", config_arg]);
+        assert_eq!(output.status.code(), Some(1));
+        assert!(String::from_utf8_lossy(&output.stderr).contains(diagnostic));
+        assert!(!project.join("requests.jsonl").exists());
+    }
+    fs::write(&config, &service_text).unwrap();
+    let output = run_cli(&root, &["serve", "--config", config_arg, "--rpc-tcp", &listen]);
+    assert_eq!(output.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("RPC service"));
+    drop(reservation);
+    assert_eq!(fs::read_dir(&project).unwrap().count(), 1);
+
     let conflicting = text.replace(
         &format!("{:?}", project.join("requests.jsonl").to_str().unwrap()),
         &format!("{config_arg:?}"),

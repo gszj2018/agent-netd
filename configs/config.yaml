@@ -74,11 +74,5 @@ logging:
 limits:
   max_connections: 256
   max_udp_associations: 64
-  max_udp_peers_per_association: 128
   max_http_streams_per_connection: 32
   max_http_header_bytes: 65536
-  handshake_timeout_ms: 10000
-  connect_timeout_ms: 10000
-  idle_timeout_ms: 300000
-  udp_peer_idle_timeout_ms: 60000
-  shutdown_grace_ms: 10000

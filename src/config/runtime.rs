@@ -137,14 +137,8 @@ pub enum LogLevel {
 pub struct Limits {
     pub max_connections: u32,
     pub max_udp_associations: u32,
-    pub max_udp_peers_per_association: u32,
     pub max_http_streams_per_connection: u32,
     pub max_http_header_bytes: u32,
-    pub handshake_timeout_ms: u64,
-    pub connect_timeout_ms: u64,
-    pub idle_timeout_ms: u64,
-    pub udp_peer_idle_timeout_ms: u64,
-    pub shutdown_grace_ms: u64,
 }
 
 impl Limits {
@@ -152,17 +146,9 @@ impl Limits {
         let counts = [
             self.max_connections,
             self.max_udp_associations,
-            self.max_udp_peers_per_association,
             self.max_http_streams_per_connection,
         ];
-        let timeouts = [
-            self.handshake_timeout_ms,
-            self.connect_timeout_ms,
-            self.idle_timeout_ms,
-            self.udp_peer_idle_timeout_ms,
-            self.shutdown_grace_ms,
-        ];
-        if counts.contains(&0) || self.max_http_header_bytes == 0 || timeouts.contains(&0) {
+        if counts.contains(&0) || self.max_http_header_bytes == 0 {
             return Err(Error::Config("limits must be positive"));
         }
         Ok(())

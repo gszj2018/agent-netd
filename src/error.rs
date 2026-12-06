@@ -1,4 +1,4 @@
-use std::{fmt, path::PathBuf};
+use std::{fmt, io, path::PathBuf};
 
 use thiserror::Error;
 
@@ -50,6 +50,10 @@ pub enum Error {
     RedactedYaml { role: FileRole, location: String },
     #[error("could not initialize service diagnostics")]
     Diagnostics,
+    #[error("could not {operation}: {source}")]
+    Service { operation: &'static str, source: io::Error },
+    #[error("request audit logging failed")]
+    Audit,
     #[error("not implemented in this development stage: {0}")]
     Unsupported(&'static str),
 }

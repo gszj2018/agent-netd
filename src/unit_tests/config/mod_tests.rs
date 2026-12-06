@@ -46,7 +46,12 @@ fn strict_schema_and_bounds() {
             "  rules:\n    - { domain: api.example.com, action: allow, unknown: true }",
         ),
         ("max_connections: 256", "max_connections: 0"),
-        ("idle_timeout_ms: 300000", "idle_timeout_ms: 0"),
+        ("max_udp_associations: 64", "max_udp_associations: 0"),
+        (
+            "max_http_streams_per_connection: 32",
+            "max_http_streams_per_connection: 0",
+        ),
+        ("max_http_header_bytes: 65536", "max_http_header_bytes: 0"),
         ("listen: \"127.0.0.1:1080\"", "listen: '127.0.0.1:0'"),
         ("upstream:\n", "upstream:\n  socks: 'proxy.example.com'\n"),
         ("upstream:\n", "upstream:\n  socks: '127.0.0.1:0'\n"),
