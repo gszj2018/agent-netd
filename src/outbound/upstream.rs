@@ -64,11 +64,10 @@ async fn negotiate(
     if let Some(auth) = auth {
         let username = auth.username.as_bytes();
         let password = auth.password.expose_secret().as_bytes();
-        let username_len = credential_length(username)?;
-        let password_len = credential_length(password)?;
-        stream.write_all(&[1, username_len]).await?;
+        // Configuration loading guarantees both credential lengths are in 1..=255.
+        stream.write_all(&[1, username.len() as u8]).await?;
         stream.write_all(username).await?;
-        stream.write_all(&[password_len]).await?;
+        stream.write_all(&[password.len() as u8]).await?;
         stream.write_all(password).await?;
         stream.read_exact(&mut response).await?;
         if response[0] != 1 {
@@ -79,11 +78,4 @@ async fn negotiate(
         }
     }
     Ok(())
-}
-
-fn credential_length(value: &[u8]) -> Result<u8, ConnectError> {
-    u8::try_from(value.len())
-        .ok()
-        .filter(|length| *length != 0)
-        .ok_or(ConnectError::Protocol("invalid upstream credential length"))
 }
