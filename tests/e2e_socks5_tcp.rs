@@ -24,7 +24,7 @@ struct Server {
 }
 
 impl Server {
-    async fn start(root: &Path) -> Self {
+    async fn start(root: &Path, customize: impl FnOnce(String) -> String) -> Self {
         let reservation = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let address = reservation.local_addr().unwrap();
         let config = root.join("config.yaml");
@@ -38,7 +38,7 @@ impl Server {
                 &format!("{:?}", log.to_str().unwrap()),
             )
             .replace("max_connections: 256", "max_connections: 2");
-        fs::write(&config, text).unwrap();
+        fs::write(&config, customize(text)).unwrap();
         fs::write(&log, []).unwrap();
         #[cfg(unix)]
         {
@@ -197,7 +197,7 @@ async fn assert_closed(client: &mut TcpStream) {
 async fn socks5_tcp_service_and_audit() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().canonicalize().unwrap();
-    let server = Server::start(&root).await;
+    let server = Server::start(&root, |text| text).await;
     #[cfg(unix)]
     let mut server = server;
     timeout(Duration::from_secs(25), async {
@@ -318,4 +318,152 @@ async fn socks5_tcp_service_and_audit() {
     })
     .await
     .expect("SOCKS5 E2E deadline");
+    drop(server);
+    verify_upstream().await;
+}
+
+async fn mock_authenticated_connect(listener: &TcpListener, request: &[u8]) -> TcpStream {
+    let (mut stream, _) = listener.accept().await.unwrap();
+    let mut greeting = [0; 3];
+    stream.read_exact(&mut greeting).await.unwrap();
+    assert_eq!(greeting, [5, 1, 2]);
+    stream.write_all(&[5, 2]).await.unwrap();
+    let expected = b"\x01\x0bfixtureuser\x0bfixturepass";
+    let mut auth = vec![0; expected.len()];
+    stream.read_exact(&mut auth).await.unwrap();
+    assert_eq!(auth, expected);
+    stream.write_all(&[1, 0]).await.unwrap();
+    let mut packet = vec![0; request.len()];
+    stream.read_exact(&mut packet).await.unwrap();
+    assert_eq!(packet, request);
+    stream
+}
+
+async fn verify_upstream() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let credentials = root.join("credentials.yaml");
+    fs::write(
+        &credentials,
+        "api_keys: {}\nupstream_auths:\n  mock:\n    username: fixtureuser\n    password: fixturepass\n",
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&credentials, fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let direct = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let target = direct.local_addr().unwrap();
+    let server = Server::start(&root, |text| {
+        text.replace(
+            "      action: allow\n",
+            "      action: allow\n    - domain: localhost\n      action: allow\n",
+        )
+        .replace(
+            "upstream:\n",
+            &format!(
+                "upstream:\n  socks: '{}'\n  auth: mock\n",
+                upstream.local_addr().unwrap()
+            ),
+        )
+        .replace("  exclude: []", "  exclude:\n    - cidr: 127.0.0.1")
+        .replace(
+            "logging:\n",
+            &format!("secrets:\n  file: {:?}\nlogging:\n", credentials.to_str().unwrap()),
+        )
+        .replace("level: \"info\"", "level: \"debug\"")
+    })
+    .await;
+    timeout(Duration::from_secs(20), async {
+        // A domain request goes to the upstream, even when its name resolves to a directly excluded IP.
+        let mut client = server.connect().await;
+        negotiate(&mut client).await;
+        let mut request = b"\x05\x01\x00\x03\x0aLOCALHOST.".to_vec();
+        request.extend(target.port().to_be_bytes());
+        request.extend(b"request payload");
+        client.write_all(&request).await.unwrap();
+        let mut normalized = b"\x05\x01\x00\x03\x09localhost".to_vec();
+        normalized.extend(target.port().to_be_bytes());
+        let mut peer = mock_authenticated_connect(&upstream, &normalized).await;
+        let bound = b"\x05\x00\x00\x03\x0bbound.local\x12\x34";
+        peer.write_all(&[bound.as_slice(), b"upstream payload"].concat())
+            .await
+            .unwrap();
+        let mut bound_reply = vec![0; bound.len()];
+        client.read_exact(&mut bound_reply).await.unwrap();
+        assert_eq!(bound_reply, bound);
+        client.shutdown().await.unwrap();
+        let mut payload = Vec::new();
+        peer.read_to_end(&mut payload).await.unwrap();
+        assert_eq!(payload, b"request payload");
+        peer.shutdown().await.unwrap();
+        let mut payload = Vec::new();
+        client.read_to_end(&mut payload).await.unwrap();
+        assert_eq!(payload, b"upstream payload");
+        let completed = server.wait_for_end(client.local_addr().unwrap(), "completed").await;
+        assert_eq!(completed["bytes"]["client_to_target"], 15);
+        assert_eq!(completed["bytes"]["target_to_client"], 16);
+
+        // A failed upstream CONNECT is preserved and must not fall back to reachable localhost.
+        let mut client = server.connect().await;
+        negotiate(&mut client).await;
+        client.write_all(&normalized).await.unwrap();
+        let mut peer = mock_authenticated_connect(&upstream, &normalized).await;
+        peer.write_all(&[5, 5, 0, 1, 0, 0, 0, 0, 0, 0]).await.unwrap();
+        assert_eq!(reply(&mut client).await, 5);
+        assert_closed(&mut client).await;
+        assert_closed(&mut peer).await;
+        let failed = server
+            .wait_for_end(client.local_addr().unwrap(), "connect_failed")
+            .await;
+        assert!(timeout(Duration::from_millis(100), direct.accept()).await.is_err());
+
+        // An IP request matches the exclusion and uses the direct connector.
+        let mut client = server.connect().await;
+        negotiate(&mut client).await;
+        client.write_all(&ipv4_request(1, target)).await.unwrap();
+        assert_eq!(reply(&mut client).await, 0);
+        let (mut peer, _) = direct.accept().await.unwrap();
+        client.shutdown().await.unwrap();
+        peer.shutdown().await.unwrap();
+        assert_closed(&mut client).await;
+        let excluded = server.wait_for_end(client.local_addr().unwrap(), "completed").await;
+
+        // ACL denial precedes upstream dialing as well as direct connection establishment.
+        let mut client = server.connect().await;
+        negotiate(&mut client).await;
+        let mut denied_request = vec![5, 1, 0, 4];
+        denied_request.extend(std::net::Ipv6Addr::LOCALHOST.octets());
+        denied_request.extend(target.port().to_be_bytes());
+        client.write_all(&denied_request).await.unwrap();
+        assert_eq!(reply(&mut client).await, 2);
+        assert_closed(&mut client).await;
+        let denied = server.wait_for_end(client.local_addr().unwrap(), "denied").await;
+        assert!(timeout(Duration::from_millis(100), upstream.accept()).await.is_err());
+        assert!(timeout(Duration::from_millis(100), direct.accept()).await.is_err());
+
+        let records = server.records();
+        for (end, route) in [
+            (completed, Some("upstream")),
+            (failed, Some("upstream")),
+            (excluded, Some("direct")),
+            (denied, None),
+        ] {
+            let decision = records
+                .iter()
+                .find(|record| record["event"] == "decision" && record["session_id"] == end["session_id"])
+                .unwrap();
+            assert_eq!(decision["route"].as_str(), route);
+        }
+        for path in [&server.log, &server.stderr] {
+            let text = fs::read_to_string(path).unwrap();
+            assert!(!text.contains("fixtureuser"));
+            assert!(!text.contains("fixturepass"));
+            assert!(!text.contains("upstream payload"));
+        }
+    })
+    .await
+    .expect("upstream SOCKS5 E2E deadline");
 }

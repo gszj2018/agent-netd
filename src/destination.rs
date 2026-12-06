@@ -56,6 +56,22 @@ pub enum Host {
     Ip(IpAddr),
 }
 
+/// A protocol endpoint whose port may be zero, unlike an outbound destination.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Endpoint {
+    pub host: Host,
+    pub port: u16,
+}
+
+impl From<std::net::SocketAddr> for Endpoint {
+    fn from(address: std::net::SocketAddr) -> Self {
+        Self {
+            host: Host::Ip(address.ip()),
+            port: address.port(),
+        }
+    }
+}
+
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub struct Destination {
     pub host: Host,

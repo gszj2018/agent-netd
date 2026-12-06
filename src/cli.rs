@@ -108,7 +108,7 @@ impl Cli {
                 candidate.check_existing_log()?;
                 check_stage_support(&candidate)?;
                 println!(
-                    "Configuration passed stage-two static checks; network resources and later-stage features are not checked."
+                    "Configuration passed stage-three static checks; network resources and later-stage features are not checked."
                 );
                 Ok(())
             }
@@ -157,17 +157,13 @@ fn check_stage_support(candidate: &ConfigCandidate) -> Result<()> {
 
 fn check_serve_support(candidate: &ConfigCandidate) -> Result<()> {
     check_stage_support(candidate)?;
-    let config = candidate.config();
-    if config.upstream.socks.is_some() {
-        return Err(Error::Unsupported("upstream SOCKS5"));
-    }
-    if config.udp_enabled {
+    if candidate.config().udp_enabled {
         return Err(Error::Unsupported("UDP ASSOCIATE"));
     }
     Ok(())
 }
 
-// Stage two has no activation consumer. Reject activation for this process before
+// RPC activation is not implemented yet. Reject activation for this process before
 // starting any service resources. The full descriptor checks belong to stage six.
 #[cfg(target_os = "linux")]
 fn check_inactive_systemd(pid: Option<std::ffi::OsString>, fds: Option<std::ffi::OsString>) -> Result<()> {

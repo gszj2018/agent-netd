@@ -1,0 +1,149 @@
+use super::*;
+
+use std::time::Duration;
+
+use tokio::{io::duplex, time::timeout};
+
+use crate::destination::Host;
+
+fn credentials() -> UpstreamAuth {
+    serde_json::from_value(serde_json::json!({"username": "mock-user", "password": "mock-password"})).unwrap()
+}
+
+#[tokio::test]
+async fn connects_with_both_methods_and_all_address_types_without_reading_payload() {
+    let cases = [
+        ("192.0.2.1:443", vec![1, 192, 0, 2, 1]),
+        ("EXAMPLE.NET.:443", [vec![3, 11], b"example.net".to_vec()].concat()),
+        (
+            "[::ffff:192.0.2.1]:443",
+            [
+                vec![4],
+                "::ffff:192.0.2.1"
+                    .parse::<std::net::Ipv6Addr>()
+                    .unwrap()
+                    .octets()
+                    .to_vec(),
+            ]
+            .concat(),
+        ),
+    ];
+    for (target, address) in cases {
+        for authenticated in [false, true] {
+            timeout(Duration::from_secs(2), async {
+                let target = Destination::parse_endpoint(target).unwrap();
+                let auth = credentials();
+                let (mut client, mut server) = duplex(1024);
+                let peer = async {
+                    let method = if authenticated { 2 } else { 0 };
+                    let mut greeting = [0; 3];
+                    server.read_exact(&mut greeting).await.unwrap();
+                    assert_eq!(greeting, [5, 1, method]);
+                    server.write_all(&[5, method]).await.unwrap();
+                    if authenticated {
+                        let expected = b"\x01\x09mock-user\x0dmock-password";
+                        let mut packet = vec![0; expected.len()];
+                        server.read_exact(&mut packet).await.unwrap();
+                        assert_eq!(packet, expected);
+                        server.write_all(&[1, 0]).await.unwrap();
+                    }
+                    let expected = [vec![5, 1, 0], address.clone(), vec![1, 187]].concat();
+                    let mut packet = vec![0; expected.len()];
+                    server.read_exact(&mut packet).await.unwrap();
+                    assert_eq!(packet, expected);
+                    server
+                        .write_all(b"\x05\x00\x00\x03\x0bbound.local\x00\x00payload")
+                        .await
+                        .unwrap();
+                };
+                let (result, ()) = tokio::join!(connect(&mut client, &target, authenticated.then_some(&auth)), peer);
+                let bound = result.unwrap();
+                assert_eq!(
+                    bound.host,
+                    Host::Domain(crate::destination::DomainName::parse("bound.local").unwrap())
+                );
+                assert_eq!(bound.port, 0);
+                let mut payload = [0; 7];
+                client.read_exact(&mut payload).await.unwrap();
+                assert_eq!(&payload, b"payload");
+            })
+            .await
+            .unwrap();
+        }
+    }
+}
+
+#[tokio::test]
+async fn rejects_wrong_method_or_authentication_failure_without_sending_connect() {
+    for (authenticated, selection, auth_response) in [
+        (false, [5, 2], None),
+        (false, [5, 255], None),
+        (true, [5, 0], None),
+        (true, [4, 2], None),
+        (true, [5, 2], Some([1, 1])),
+        (true, [5, 2], Some([5, 0])),
+    ] {
+        timeout(Duration::from_secs(2), async {
+            let (mut client, mut server) = duplex(1024);
+            let target = Destination::parse_endpoint("example.net:80").unwrap();
+            let auth = credentials();
+            let peer = async {
+                let mut greeting = [0; 3];
+                server.read_exact(&mut greeting).await.unwrap();
+                assert_eq!(greeting, [5, 1, if authenticated { 2 } else { 0 }]);
+                server.write_all(&selection).await.unwrap();
+                if let Some(response) = auth_response {
+                    let mut packet = [0; 25];
+                    server.read_exact(&mut packet).await.unwrap();
+                    server.write_all(&response).await.unwrap();
+                }
+            };
+            let (result, ()) = tokio::join!(connect(&mut client, &target, authenticated.then_some(&auth)), peer);
+            let error = result.unwrap_err();
+            assert!(matches!(error, ConnectError::Protocol(_)));
+            assert_eq!(error.reply(), Reply::GeneralFailure);
+            drop(client);
+            let mut remaining = Vec::new();
+            server.read_to_end(&mut remaining).await.unwrap();
+            assert!(remaining.is_empty());
+        })
+        .await
+        .unwrap();
+    }
+}
+
+#[tokio::test]
+async fn validates_complete_connect_responses_and_preserves_known_failure_replies() {
+    let mut cases = vec![
+        (vec![4, 0, 0, 1, 0, 0, 0, 0, 0, 0], Reply::GeneralFailure),
+        (vec![5, 0, 1, 1, 0, 0, 0, 0, 0, 0], Reply::GeneralFailure),
+        (vec![5, 9, 0, 1, 0, 0, 0, 0, 0, 0], Reply::GeneralFailure),
+        (vec![5, 0, 0, 9], Reply::GeneralFailure),
+        (vec![5, 0, 0, 3, 0, 0, 0], Reply::GeneralFailure),
+        (vec![5, 0, 0, 3, 1, 255, 0, 0], Reply::GeneralFailure),
+        (vec![5, 0, 0, 4, 0, 0], Reply::GeneralFailure),
+        (vec![5, 5, 0, 1, 0], Reply::GeneralFailure),
+    ];
+    for reply in 1..=8 {
+        cases.push((vec![5, reply, 0, 1, 0, 0, 0, 0, 0, 0], Reply::from_byte(reply).unwrap()));
+    }
+    for (packet, expected) in cases {
+        timeout(Duration::from_secs(2), async {
+            let (mut client, mut server) = duplex(1024);
+            let target = Destination::parse_endpoint("192.0.2.1:80").unwrap();
+            let peer = async {
+                let mut greeting = [0; 3];
+                server.read_exact(&mut greeting).await.unwrap();
+                server.write_all(&[5, 0]).await.unwrap();
+                let mut request = [0; 10];
+                server.read_exact(&mut request).await.unwrap();
+                server.write_all(&packet).await.unwrap();
+                server.shutdown().await.unwrap();
+            };
+            let (result, ()) = tokio::join!(connect(&mut client, &target, None), peer);
+            assert_eq!(result.unwrap_err().reply(), expected, "response: {packet:?}");
+        })
+        .await
+        .unwrap();
+    }
+}

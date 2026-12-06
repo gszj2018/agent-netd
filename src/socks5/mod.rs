@@ -8,13 +8,18 @@ use crate::{
     audit::{AuditLog, Event, Outcome, SessionContext, Target},
     config::runtime::RuntimeConfig,
     destination::Destination,
-    outbound::{self, Route},
+    outbound::{self, ConnectError, SelectedRoute},
     relay::{self, RelayMode, TransferStats},
 };
 
-use self::protocol::{HandshakeError, Reply, handshake, send_reply};
+use self::{
+    protocol::{HandshakeError, handshake, send_reply},
+    reply::Reply,
+};
 
+pub(crate) mod address;
 mod protocol;
+pub mod reply;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -95,6 +100,9 @@ impl Session {
                 .await;
         };
         let acl = self.config.acl.decide(&target.host);
+        let route = acl
+            .allowed
+            .then(|| outbound::select_route(&self.config.upstream, &target.host));
         let logged = audit
             .record(
                 self.context,
@@ -103,29 +111,33 @@ impl Session {
                     target: Target::new(&target.host, target.port.get()),
                     acl,
                     mode: acl.allowed.then_some(RelayMode::TransparentTcp),
-                    route: acl.allowed.then_some(Route::Direct),
+                    route: route.map(SelectedRoute::kind),
                 },
             )
             .await;
-        if !acl.allowed {
+        let Some(route) = route else {
             return self.reject(client, Reply::NotAllowed, Outcome::Denied).await;
-        }
+        };
         if !logged || !audit.is_available() {
             return self
                 .reject(client, Reply::GeneralFailure, Outcome::AuditUnavailable)
                 .await;
         }
 
-        let mut target_stream = match outbound::connect(&target).await {
-            Ok(stream) => stream,
+        let connected = match outbound::connect(&target, route).await {
+            Ok(connected) => connected,
             Err(error) => {
-                self.diagnose_io("connect", &error);
-                return self
-                    .reject(client, Reply::from_io(&error), Outcome::ConnectFailed)
-                    .await;
+                match &error {
+                    ConnectError::Io(error) => self.diagnose_io("connect", error),
+                    error => {
+                        tracing::debug!(session_id = self.context.session_id, generation = self.context.generation, stage = "connect", result = ?error, "Upstream SOCKS5 connection failed")
+                    }
+                }
+                return self.reject(client, error.reply(), Outcome::ConnectFailed).await;
             }
         };
-        if let Err(error) = send_reply(client, Reply::Succeeded, target_stream.local_addr().ok()).await {
+        let mut target_stream = connected.stream;
+        if let Err(error) = send_reply(client, Reply::Succeeded, connected.bound.as_ref()).await {
             self.diagnose_io("reply", &error);
             return Outcome::IoError;
         }

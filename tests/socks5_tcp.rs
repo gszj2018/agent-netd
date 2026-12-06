@@ -27,12 +27,67 @@ async fn direct_connector_establishes_loopback_tcp() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let target = Destination::new(Host::Ip(address.ip()), address.port()).unwrap();
-        let (stream, accepted) = tokio::join!(outbound::connect(&target), listener.accept());
-        let stream = stream.unwrap();
+        let (connected, accepted) = tokio::join!(
+            outbound::connect(&target, outbound::SelectedRoute::Direct),
+            listener.accept()
+        );
+        let connected = connected.unwrap();
+        let stream = connected.stream;
+        assert_eq!(connected.bound, Some(stream.local_addr().unwrap().into()));
         let (peer, source) = accepted.unwrap();
         assert_eq!(stream.peer_addr().unwrap(), address);
         assert_eq!(stream.local_addr().unwrap(), source);
         assert_eq!(peer.peer_addr().unwrap(), source);
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn no_auth_upstream_connector_preserves_bound_address_and_buffered_payload() {
+    timeout(Duration::from_secs(5), async {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = Destination::new(Host::Ip(address.ip()), address.port()).unwrap();
+        let target = Destination::parse_endpoint("localhost:443").unwrap();
+        let peer = async {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut greeting = [0; 3];
+            stream.read_exact(&mut greeting).await.unwrap();
+            assert_eq!(greeting, [5, 1, 0]);
+            stream.write_all(&[5, 0]).await.unwrap();
+            let expected = b"\x05\x01\x00\x03\x09localhost\x01\xbb";
+            let mut request = vec![0; expected.len()];
+            stream.read_exact(&mut request).await.unwrap();
+            assert_eq!(request, expected);
+            let bound = "2001:db8::42".parse::<std::net::Ipv6Addr>().unwrap();
+            let mut response = vec![5, 0, 0, 4];
+            response.extend(bound.octets());
+            response.extend(8080u16.to_be_bytes());
+            response.extend(b"hello");
+            stream.write_all(&response).await.unwrap();
+            stream.shutdown().await.unwrap();
+        };
+        let (connected, ()) = tokio::join!(
+            outbound::connect(
+                &target,
+                outbound::SelectedRoute::Upstream {
+                    server: &server,
+                    auth: None
+                }
+            ),
+            peer
+        );
+        let connected = connected.unwrap();
+        assert_eq!(
+            connected.bound,
+            Some("[2001:db8::42]:8080".parse::<SocketAddr>().unwrap().into())
+        );
+        let mut stream = connected.stream;
+        assert_eq!(stream.peer_addr().unwrap(), address);
+        let mut data = Vec::new();
+        stream.read_to_end(&mut data).await.unwrap();
+        assert_eq!(data, b"hello");
     })
     .await
     .unwrap();

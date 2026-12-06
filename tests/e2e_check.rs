@@ -33,19 +33,19 @@ fn check_is_read_only() {
     let reservation = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let listen = reservation.local_addr().unwrap().to_string();
     let service_text = text.replace("127.0.0.1:1080", &listen);
-    for (unsupported, diagnostic) in [
-        (service_text.replace("enabled: false", "enabled: true"), "UDP ASSOCIATE"),
-        (
-            service_text.replace("upstream:\n", "upstream:\n  socks: '127.0.0.1:1'\n"),
-            "upstream SOCKS5",
-        ),
-    ] {
-        fs::write(&config, unsupported).unwrap();
-        let output = run_cli(&root, &["serve", "--config", config_arg]);
-        assert_eq!(output.status.code(), Some(1));
-        assert!(String::from_utf8_lossy(&output.stderr).contains(diagnostic));
-        assert!(!project.join("requests.jsonl").exists());
-    }
+    fs::write(&config, service_text.replace("enabled: false", "enabled: true")).unwrap();
+    let output = run_cli(&root, &["serve", "--config", config_arg]);
+    assert_eq!(output.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("UDP ASSOCIATE"));
+    assert!(!project.join("requests.jsonl").exists());
+
+    // A configured upstream is accepted by static checks without connecting to it.
+    let with_upstream = service_text.replace("upstream:\n", &format!("upstream:\n  socks: '{listen}'\n"));
+    fs::write(&config, with_upstream).unwrap();
+    assert_eq!(run(&["check", "--config", config_arg]), Some(0));
+    reservation.set_nonblocking(true).unwrap();
+    assert_eq!(reservation.accept().unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
+    assert!(!project.join("requests.jsonl").exists());
     fs::write(&config, &service_text).unwrap();
     let output = run_cli(&root, &["serve", "--config", config_arg, "--rpc-tcp", &listen]);
     assert_eq!(output.status.code(), Some(1));

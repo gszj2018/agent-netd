@@ -1,15 +1,16 @@
 //! Downstream SOCKS5 framing. Never read beyond the current protocol message.
 
-use std::{
-    io,
-    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
-};
+use std::{io, net::Ipv4Addr};
 
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
-use crate::destination::{DomainName, Host};
+use crate::destination::{Endpoint, Host};
 
-use super::Command;
+use super::{
+    Command,
+    address::{AddressError, MAX_ADDRESS_LEN, encode_address, read_address},
+    reply::Reply,
+};
 
 #[cfg(test)]
 #[path = "../unit_tests/socks5/protocol_tests.rs"]
@@ -19,30 +20,6 @@ pub(super) struct Request {
     pub command: Command,
     pub host: Host,
     pub port: u16,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[repr(u8)]
-pub(super) enum Reply {
-    Succeeded = 0,
-    GeneralFailure = 1,
-    NotAllowed = 2,
-    NetworkUnreachable = 3,
-    HostUnreachable = 4,
-    ConnectionRefused = 5,
-    CommandNotSupported = 7,
-    AddressNotSupported = 8,
-}
-
-impl Reply {
-    pub(super) fn from_io(error: &io::Error) -> Self {
-        match error.kind() {
-            io::ErrorKind::NetworkUnreachable => Self::NetworkUnreachable,
-            io::ErrorKind::HostUnreachable => Self::HostUnreachable,
-            io::ErrorKind::ConnectionRefused => Self::ConnectionRefused,
-            _ => Self::GeneralFailure,
-        }
-    }
 }
 
 #[derive(Debug)]
@@ -85,66 +62,30 @@ pub(super) async fn handshake(stream: &mut (impl AsyncRead + AsyncWrite + Unpin)
         3 => Command::UdpAssociate,
         _ => Command::Unknown,
     };
-    let host = match header[3] {
-        1 => {
-            let mut address = [0; 4];
-            stream.read_exact(&mut address).await?;
-            Host::Ip(Ipv4Addr::from(address).into())
-        }
-        4 => {
-            let mut address = [0; 16];
-            stream.read_exact(&mut address).await?;
-            Host::Ip(Ipv6Addr::from(address).into())
-        }
-        3 => {
-            let length = usize::from(stream.read_u8().await?);
-            let mut address = [0; 255];
-            stream.read_exact(&mut address[..length]).await?;
-            // Consume the port even if the domain is invalid, so a complete request can receive a reply.
-            let port = stream.read_u16().await?;
-            let domain = std::str::from_utf8(&address[..length])
-                .ok()
-                .and_then(|name| DomainName::parse(name).ok());
-            let Some(domain) = domain else {
-                send_reply(stream, Reply::AddressNotSupported, None).await?;
-                return Err(HandshakeError::InvalidMessage);
-            };
-            return Ok(Request {
-                command,
-                host: Host::Domain(domain),
-                port,
-            });
-        }
-        _ => {
+    let Endpoint { host, port } = match read_address(stream, header[3]).await {
+        Ok(address) => address,
+        Err(AddressError::Io(error)) => return Err(HandshakeError::Io(error)),
+        Err(AddressError::Invalid) => {
             send_reply(stream, Reply::AddressNotSupported, None).await?;
             return Err(HandshakeError::InvalidMessage);
         }
     };
-    let port = stream.read_u16().await?;
     Ok(Request { command, host, port })
 }
 
 pub(super) async fn send_reply(
     stream: &mut (impl AsyncWrite + Unpin),
     reply: Reply,
-    bound: Option<SocketAddr>,
+    bound: Option<&Endpoint>,
 ) -> io::Result<()> {
-    let bound = bound.unwrap_or_else(|| SocketAddr::from(([0, 0, 0, 0], 0)));
-    let mut bytes = [0; 22];
+    let unspecified = Endpoint {
+        host: Host::Ip(Ipv4Addr::UNSPECIFIED.into()),
+        port: 0,
+    };
+    let bound = bound.unwrap_or(&unspecified);
+    let mut bytes = [0; 3 + MAX_ADDRESS_LEN];
     bytes[0] = 5;
     bytes[1] = reply as u8;
-    let end = match bound.ip() {
-        IpAddr::V4(ip) => {
-            bytes[3] = 1;
-            bytes[4..8].copy_from_slice(&ip.octets());
-            8
-        }
-        IpAddr::V6(ip) => {
-            bytes[3] = 4;
-            bytes[4..20].copy_from_slice(&ip.octets());
-            20
-        }
-    };
-    bytes[end..end + 2].copy_from_slice(&bound.port().to_be_bytes());
-    stream.write_all(&bytes[..end + 2]).await
+    let length = encode_address(&bound.host, bound.port, &mut bytes[3..]);
+    stream.write_all(&bytes[..3 + length]).await
 }

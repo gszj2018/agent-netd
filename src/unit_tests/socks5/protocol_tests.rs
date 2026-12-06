@@ -1,8 +1,13 @@
 use super::*;
 
-use std::time::Duration;
+use std::{
+    net::{Ipv6Addr, SocketAddr},
+    time::Duration,
+};
 
 use tokio::{io::duplex, time::timeout};
+
+use crate::destination::DomainName;
 
 #[tokio::test]
 async fn parses_typed_requests_without_consuming_application_bytes() {
@@ -86,9 +91,9 @@ async fn negotiation_rejects_invalid_and_incomplete_messages() {
 #[tokio::test]
 async fn ipv6_success_reply_contains_bound_address() {
     let (mut client, mut server) = duplex(32);
-    let bound = "[2001:db8::42]:8080".parse().unwrap();
+    let bound = Endpoint::from("[2001:db8::42]:8080".parse::<SocketAddr>().unwrap());
     timeout(Duration::from_secs(2), async {
-        send_reply(&mut server, Reply::Succeeded, Some(bound)).await.unwrap();
+        send_reply(&mut server, Reply::Succeeded, Some(&bound)).await.unwrap();
         let mut packet = [0; 22];
         client.read_exact(&mut packet).await.unwrap();
         assert_eq!(&packet[..4], &[5, 0, 0, 4]);
@@ -97,16 +102,4 @@ async fn ipv6_success_reply_contains_bound_address() {
     })
     .await
     .unwrap();
-}
-
-#[test]
-fn maps_structured_connect_errors_to_replies() {
-    for (kind, reply) in [
-        (io::ErrorKind::ConnectionRefused, Reply::ConnectionRefused),
-        (io::ErrorKind::HostUnreachable, Reply::HostUnreachable),
-        (io::ErrorKind::NetworkUnreachable, Reply::NetworkUnreachable),
-        (io::ErrorKind::Other, Reply::GeneralFailure),
-    ] {
-        assert_eq!(Reply::from_io(&io::Error::from(kind)), reply);
-    }
 }

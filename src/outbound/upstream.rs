@@ -1,0 +1,89 @@
+//! Upstream SOCKS5 client state machine (RFC 1928 and RFC 1929).
+
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+
+use crate::{
+    config::secrets::UpstreamAuth,
+    destination::{Destination, Endpoint},
+    socks5::{
+        address::{AddressError, MAX_ADDRESS_LEN, encode_address, read_address},
+        reply::Reply,
+    },
+};
+
+use super::ConnectError;
+
+#[cfg(test)]
+#[path = "../unit_tests/outbound/upstream_tests.rs"]
+mod tests;
+
+pub(super) async fn connect(
+    stream: &mut (impl AsyncRead + AsyncWrite + Unpin),
+    target: &Destination,
+    auth: Option<&UpstreamAuth>,
+) -> Result<Endpoint, ConnectError> {
+    negotiate(stream, auth).await?;
+    let mut request = [0; 3 + MAX_ADDRESS_LEN];
+    request[..3].copy_from_slice(&[5, 1, 0]);
+    let length = encode_address(&target.host, target.port.get(), &mut request[3..]);
+    stream.write_all(&request[..3 + length]).await?;
+
+    let mut header = [0; 4];
+    stream.read_exact(&mut header).await?;
+    if header[0] != 5 || header[2] != 0 {
+        return Err(ConnectError::Protocol("invalid upstream CONNECT response header"));
+    }
+    let reply = Reply::from_byte(header[1]).ok_or(ConnectError::Protocol("invalid upstream reply code"))?;
+    let bound = read_address(stream, header[3]).await.map_err(|error| match error {
+        AddressError::Io(error) => ConnectError::Io(error),
+        AddressError::Invalid => ConnectError::Protocol("invalid upstream bound address"),
+    })?;
+    if reply != Reply::Succeeded {
+        return Err(ConnectError::Rejected(reply));
+    }
+    Ok(bound)
+}
+
+async fn negotiate(
+    stream: &mut (impl AsyncRead + AsyncWrite + Unpin),
+    auth: Option<&UpstreamAuth>,
+) -> Result<(), ConnectError> {
+    // Only offer the configured method; never downgrade authenticated connections.
+    let method = if auth.is_some() { 2 } else { 0 };
+    stream.write_all(&[5, 1, method]).await?;
+    let mut response = [0; 2];
+    stream.read_exact(&mut response).await?;
+    if response[0] != 5 {
+        return Err(ConnectError::Protocol("invalid upstream method response"));
+    }
+    if response[1] != method {
+        return Err(ConnectError::Protocol(
+            "configured upstream authentication method not accepted",
+        ));
+    }
+    if let Some(auth) = auth {
+        let username = auth.username.as_bytes();
+        let password = auth.password.expose_secret().as_bytes();
+        let username_len = credential_length(username)?;
+        let password_len = credential_length(password)?;
+        stream.write_all(&[1, username_len]).await?;
+        stream.write_all(username).await?;
+        stream.write_all(&[password_len]).await?;
+        stream.write_all(password).await?;
+        stream.read_exact(&mut response).await?;
+        if response[0] != 1 {
+            return Err(ConnectError::Protocol("invalid upstream authentication response"));
+        }
+        if response[1] != 0 {
+            return Err(ConnectError::Protocol("upstream authentication failed"));
+        }
+    }
+    Ok(())
+}
+
+fn credential_length(value: &[u8]) -> Result<u8, ConnectError> {
+    u8::try_from(value.len())
+        .ok()
+        .filter(|length| *length != 0)
+        .ok_or(ConnectError::Protocol("invalid upstream credential length"))
+}
