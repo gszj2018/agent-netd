@@ -3,7 +3,10 @@ use std::fs;
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 
-use support::e2e::run_cli;
+use support::{
+    config::{path_value, sample_config, sample_policy, yaml_text},
+    e2e::run_cli,
+};
 
 mod support;
 
@@ -15,18 +18,12 @@ fn check_is_read_only() {
     fs::create_dir(&project).unwrap();
     let config = project.join("config.yaml");
     let policy = project.join("policy.yaml");
-    let policy_text = include_str!("../configs/policy.yaml");
-    let text = include_str!("../configs/config.yaml")
-        .replace(
-            "\"/var/log/agent-netd/requests.jsonl\"",
-            &format!("{:?}", project.join("requests.jsonl").to_str().unwrap()),
-        )
-        .replace(
-            "\"/etc/agent-netd/policy.yaml\"",
-            &format!("{:?}", policy.to_str().unwrap()),
-        );
+    let initial_policy = sample_policy();
+    let policy_text = yaml_text(&initial_policy);
+    let main = sample_config(&policy, &project.join("requests.jsonl"));
+    let text = yaml_text(&main);
     fs::write(&config, &text).unwrap();
-    fs::write(&policy, policy_text).unwrap();
+    fs::write(&policy, &policy_text).unwrap();
     #[cfg(unix)]
     for path in [&config, &policy] {
         fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap();
@@ -43,61 +40,58 @@ fn check_is_read_only() {
     // Later-stage features must fail before any listener or request-log preparation.
     let reservation = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let listen = reservation.local_addr().unwrap().to_string();
-    let service_text = text.replace("127.0.0.1:1080", &listen);
-    fs::write(&config, &service_text).unwrap();
-    fs::write(&policy, policy_text.replace("enabled: false", "enabled: true")).unwrap();
+    let mut service_config = main.clone();
+    service_config["server"]["listen"] = listen.clone().into();
+    fs::write(&config, yaml_text(&service_config)).unwrap();
+    let mut udp_policy = initial_policy.clone();
+    udp_policy["udp"]["enabled"] = true.into();
+    fs::write(&policy, yaml_text(&udp_policy)).unwrap();
     let output = run_cli(&root, &["serve", "--config", config_arg]);
     assert_eq!(output.status.code(), Some(1));
     assert!(String::from_utf8_lossy(&output.stderr).contains("UDP ASSOCIATE"));
     assert!(!project.join("requests.jsonl").exists());
 
     // A configured upstream is accepted by static checks without connecting to it.
-    let with_upstream = policy_text.replace("upstream:\n", &format!("upstream:\n  socks: '{listen}'\n"));
-    fs::write(&policy, with_upstream).unwrap();
+    let mut with_upstream = initial_policy.clone();
+    with_upstream["upstream"]["socks"] = listen.clone().into();
+    fs::write(&policy, yaml_text(&with_upstream)).unwrap();
     assert_eq!(run(&["check", "--config", config_arg]), Some(0));
     reservation.set_nonblocking(true).unwrap();
     assert_eq!(reservation.accept().unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
     assert!(!project.join("requests.jsonl").exists());
-    fs::write(&policy, policy_text).unwrap();
+    fs::write(&policy, &policy_text).unwrap();
     let output = run_cli(&root, &["serve", "--config", config_arg, "--rpc-tcp", &listen]);
     assert_eq!(output.status.code(), Some(1));
     assert!(String::from_utf8_lossy(&output.stderr).contains("RPC service"));
     drop(reservation);
     assert_eq!(fs::read_dir(&project).unwrap().count(), 2);
 
-    let conflicting = text.replace(
-        &format!("{:?}", project.join("requests.jsonl").to_str().unwrap()),
-        &format!("{config_arg:?}"),
-    );
+    let mut conflicting = main.clone();
+    conflicting["logging"]["request"]["file"] = path_value(&config);
+    let conflicting = yaml_text(&conflicting);
     fs::write(&config, &conflicting).unwrap();
     assert_eq!(run(&["check", "--config", config_arg]), Some(1));
     assert_eq!(fs::read_to_string(&config).unwrap(), conflicting);
     fs::write(&config, &text).unwrap();
-    fs::write(
-        &policy,
-        policy_text.replace("default: \"deny\"", "default: \"invalid\""),
-    )
-    .unwrap();
+    let mut invalid_policy = initial_policy.clone();
+    invalid_policy["acl"]["default"] = "invalid".into();
+    fs::write(&policy, yaml_text(&invalid_policy)).unwrap();
     assert_eq!(run(&["check", "--config", config_arg]), Some(1));
     assert_eq!(fs::read_dir(&project).unwrap().count(), 2);
-    fs::write(&policy, policy_text).unwrap();
+    fs::write(&policy, &policy_text).unwrap();
 
     let cert = project.join("ca.crt");
     let key = project.join("ca.key");
-    let with_ca = text.replace(
-        "provider_auth: {}\n",
-        &format!(
-            "provider_auth:\n  ca:\n    cert_file: {:?}\n    key_file: {:?}\n",
-            cert.to_str().unwrap(),
-            key.to_str().unwrap()
-        ),
-    );
+    let mut with_ca = main;
+    with_ca["provider_auth"]["ca"]["cert_file"] = path_value(&cert);
+    with_ca["provider_auth"]["ca"]["key_file"] = path_value(&key);
+    let with_ca = yaml_text(&with_ca);
     fs::write(&config, &with_ca).unwrap();
     assert_eq!(run(&["check", "--config", config_arg]), Some(0));
-    let with_target = policy_text.replace(
-        "  targets: {}",
-        "  targets:\n    api.example.com:\n      auth:\n        kind: bearer\n      mapping: {}",
-    );
+    let mut with_target = initial_policy;
+    with_target["provider_auth"]["targets"]["api.example.com"] =
+        yaml_serde::from_str("auth: { kind: bearer }\nmapping: {}").unwrap();
+    let with_target = yaml_text(&with_target);
     fs::write(&policy, &with_target).unwrap();
     assert_eq!(run(&["check", "--config", config_arg]), Some(1));
     assert!(!cert.exists());
@@ -110,11 +104,11 @@ fn check_is_read_only() {
         fs::set_permissions(&cert, fs::Permissions::from_mode(0o600)).unwrap();
         fs::set_permissions(&key, fs::Permissions::from_mode(0o600)).unwrap();
     }
-    for configured in [policy_text, &with_target] {
+    for configured in [&policy_text, &with_target] {
         fs::write(&policy, configured).unwrap();
         assert_eq!(run(&["check", "--config", config_arg]), Some(1));
         assert_eq!(fs::read_to_string(&config).unwrap(), with_ca);
-        assert_eq!(fs::read_to_string(&policy).unwrap(), configured);
+        assert_eq!(fs::read_to_string(&policy).unwrap(), *configured);
     }
     assert_eq!(fs::read_to_string(&cert).unwrap(), "fictional certificate");
     assert_eq!(fs::read_to_string(&key).unwrap(), "fictional key");

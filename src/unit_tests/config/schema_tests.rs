@@ -1,4 +1,5 @@
 use serde::de::DeserializeOwned;
+use yaml_serde::Value;
 
 use crate::{
     error::{Error, FileRole},
@@ -7,23 +8,20 @@ use crate::{
 
 use super::{super::yaml::parse, *};
 
-fn requires_fields<T: DeserializeOwned>(sample: &str, role: FileRole) {
-    // Removing any active field must invalidate the configuration, including
-    // empty arrays, empty maps, and explicitly disabled feature flags.
-    for (index, line) in sample.lines().enumerate() {
-        let trimmed = line.trim();
-        if trimmed.starts_with('#') || trimmed.ends_with(':') || !trimmed.contains(':') {
-            continue;
-        }
-        let missing = sample
-            .lines()
-            .enumerate()
-            .filter_map(|(i, line)| (index != i).then_some(line))
-            .collect::<Vec<_>>()
-            .join("\n");
+fn requires_fields<T: DeserializeOwned>(sample: &Value, role: FileRole, paths: &[&[&str]]) {
+    for path in paths {
+        let (field, parents) = path.split_last().unwrap();
+        let mut missing = sample.clone();
+        let parent = parents
+            .iter()
+            .fold(&mut missing, |value, key| value.get_mut(*key).unwrap());
+        assert!(parent.as_mapping_mut().unwrap().remove(*field).is_some());
         assert!(
-            matches!(parse::<T>(&missing, role), Err(Error::Yaml { .. })),
-            "missing {line}"
+            matches!(
+                parse::<T>(&yaml_serde::to_string(&missing).unwrap(), role),
+                Err(Error::Yaml { .. })
+            ),
+            "missing {path:?}"
         );
     }
     assert!(parse::<T>("", role).is_err());
@@ -31,45 +29,83 @@ fn requires_fields<T: DeserializeOwned>(sample: &str, role: FileRole) {
 
 #[test]
 fn requires_all_non_optional_config_fields() {
-    requires_fields::<ConfigFile>(&sample_config(), FileRole::MainConfig);
-    requires_fields::<PolicyFile>(&sample_policy(), FileRole::Policy);
+    requires_fields::<ConfigFile>(
+        &sample_config(),
+        FileRole::MainConfig,
+        &[
+            &["server"],
+            &["server", "listen"],
+            &["policy"],
+            &["policy", "file"],
+            &["provider_auth"],
+            &["logging"],
+            &["logging", "error"],
+            &["logging", "error", "level"],
+            &["logging", "error", "format"],
+            &["logging", "request"],
+            &["logging", "request", "file"],
+            &["limits"],
+            &["limits", "max_connections"],
+            &["limits", "max_udp_associations"],
+            &["limits", "max_http_streams_per_connection"],
+            &["limits", "max_http_header_bytes"],
+        ],
+    );
+    requires_fields::<PolicyFile>(
+        &sample_policy(),
+        FileRole::Policy,
+        &[
+            &["acl"],
+            &["acl", "default"],
+            &["acl", "rules"],
+            &["udp"],
+            &["udp", "enabled"],
+            &["upstream"],
+            &["upstream", "exclude"],
+            &["provider_auth"],
+            &["provider_auth", "targets"],
+        ],
+    );
 }
 
 #[test]
 fn rejects_invalid_yaml_documents() {
-    let sample = sample_config();
-    for invalid in [
-        "server: [".to_owned(),
-        format!("{sample}\n---\n{sample}"),
-        sample.replace("server:\n", "server:\n  listen: '127.0.0.1:1081'\n"),
-    ] {
+    let sample = include_str!("../../../configs/config.yaml");
+    assert!(parse::<ConfigFile>(sample, FileRole::MainConfig).is_ok());
+    for invalid in ["server: [".to_owned(), format!("{sample}\n---\n{sample}")] {
         assert!(matches!(
             parse::<ConfigFile>(&invalid, FileRole::MainConfig),
             Err(Error::Yaml { .. })
         ));
     }
-    let sample = sample_policy();
-    for invalid in [
-        "acl: [".to_owned(),
-        format!("{sample}\n---\n{sample}"),
-        sample.replace("acl:\n", "acl:\n  default: 'deny'\n"),
-    ] {
+    assert!(matches!(
+        parse::<Server>(
+            "listen: '127.0.0.1:1080'\nlisten: '127.0.0.1:1081'",
+            FileRole::MainConfig
+        ),
+        Err(Error::Yaml { .. })
+    ));
+    let sample = include_str!("../../../configs/policy.yaml");
+    assert!(parse::<PolicyFile>(sample, FileRole::Policy).is_ok());
+    for invalid in ["acl: [".to_owned(), format!("{sample}\n---\n{sample}")] {
         assert!(matches!(
             parse::<PolicyFile>(&invalid, FileRole::Policy),
             Err(Error::Yaml { .. })
         ));
     }
+    assert!(matches!(
+        parse::<Acl>("default: deny\ndefault: deny\nrules: []", FileRole::Policy),
+        Err(Error::Yaml { .. })
+    ));
 }
 
 #[test]
 fn rejects_invalid_logging_enums() {
-    let sample = sample_config();
-    for (from, to) in [
-        ("level: \"info\"", "level: invalid"),
-        ("format: \"text\"", "format: invalid"),
-    ] {
+    for field in ["level", "format"] {
+        let mut sample = sample_config();
+        sample["logging"]["error"][field] = "invalid".into();
         assert!(matches!(
-            parse::<ConfigFile>(&sample.replace(from, to), FileRole::MainConfig),
+            parse::<ConfigFile>(&yaml_serde::to_string(&sample).unwrap(), FileRole::MainConfig),
             Err(Error::Yaml { .. })
         ));
     }

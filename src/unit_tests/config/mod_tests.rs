@@ -1,3 +1,5 @@
+use yaml_serde::Value;
+
 use crate::{
     destination::Host,
     unit_test_kit::support::{config_root, sample_config, sample_policy},
@@ -10,10 +12,10 @@ use super::{
 
 const EMPTY_CREDENTIALS: &str = "api_keys: {}\nupstream_auths: {}\n";
 
-fn compile_config(main: &str, policy: &str, secrets: &str) -> Result<Arc<RuntimeConfig>> {
-    let raw: ConfigFile = parse(main, FileRole::MainConfig)?;
+fn compile_config(main: &Value, policy: &Value, secrets: &str) -> Result<Arc<RuntimeConfig>> {
+    let raw: ConfigFile = parse(&yaml_serde::to_string(main).unwrap(), FileRole::MainConfig)?;
     raw.check_paths()?;
-    let policy: PolicyFile = parse(policy, FileRole::Policy)?;
+    let policy: PolicyFile = parse(&yaml_serde::to_string(policy).unwrap(), FileRole::Policy)?;
     let credentials = parse_credentials(secrets)?;
     credentials.validate()?;
     let static_config = build_static_config(raw, CaStatus::Absent)?;
@@ -45,37 +47,41 @@ fn sample_compiles_into_deny_policy() {
 fn strict_schema_and_bounds() {
     let main = sample_config();
     let policy = sample_policy();
-    for (from, to) in [
-        ("server:\n", "server:\n  unknown: 1\n"),
-        ("max_connections: 256", "max_connections: 0"),
-        ("max_udp_associations: 64", "max_udp_associations: 0"),
-        (
-            "max_http_streams_per_connection: 32",
-            "max_http_streams_per_connection: 0",
-        ),
-        ("max_http_header_bytes: 65536", "max_http_header_bytes: 0"),
-        ("listen: \"127.0.0.1:1080\"", "listen: '127.0.0.1:0'"),
+    for (section, field, value) in [
+        ("server", "unknown", 1.into()),
+        ("limits", "max_connections", 0.into()),
+        ("limits", "max_udp_associations", 0.into()),
+        ("limits", "max_http_streams_per_connection", 0.into()),
+        ("limits", "max_http_header_bytes", 0.into()),
+        ("server", "listen", "127.0.0.1:0".into()),
     ] {
+        let mut invalid = main.clone();
+        invalid[section][field] = value;
         assert!(
-            compile_config(&main.replace(from, to), &policy, EMPTY_CREDENTIALS).is_err(),
-            "{to}"
+            compile_config(&invalid, &policy, EMPTY_CREDENTIALS).is_err(),
+            "{section}.{field}"
         );
     }
-    for (from, to) in [
-        ("default: \"deny\"", "default: 'maybe'"),
+    for (section, field, value) in [
+        ("acl", "default", "maybe".into()),
         (
-            "  rules: []",
-            "  rules:\n    - { domain: api.example.com, action: allow, unknown: true }",
+            "acl",
+            "rules",
+            yaml_serde::from_str("[{ domain: api.example.com, action: allow, unknown: true }]").unwrap(),
         ),
-        ("upstream:\n", "upstream:\n  socks: 'proxy.example.com'\n"),
-        ("upstream:\n", "upstream:\n  socks: '127.0.0.1:0'\n"),
+        ("upstream", "socks", "proxy.example.com".into()),
+        ("upstream", "socks", "127.0.0.1:0".into()),
     ] {
+        let mut invalid = policy.clone();
+        invalid[section][field] = value;
         assert!(
-            compile_config(&main, &policy.replace(from, to), EMPTY_CREDENTIALS).is_err(),
-            "{to}"
+            compile_config(&main, &invalid, EMPTY_CREDENTIALS).is_err(),
+            "{section}.{field}"
         );
     }
-    assert!(compile_config(&format!("{main}\nrpc:\n  enabled: true"), &policy, EMPTY_CREDENTIALS).is_err());
+    let mut invalid = main.clone();
+    invalid["rpc"]["enabled"] = true.into();
+    assert!(compile_config(&invalid, &policy, EMPTY_CREDENTIALS).is_err());
     assert!(
         compile_config(
             &main,
@@ -88,9 +94,11 @@ fn strict_schema_and_bounds() {
 
 #[test]
 fn ordered_acl_and_exclusion_rules_are_compiled() {
-    let sample = sample_policy()
-        .replace("  rules: []", "  rules:\n    - { domain: api.example.com, action: allow }\n    - { domain: .example.com, action: deny }\n    - { cidr: '192.0.2.1', action: deny }\n    - { cidr: '192.0.2.0/24', action: allow }\n    - { cidr: '2001:db8::1', action: allow }")
-        .replace("  exclude: []", "  exclude:\n    - { domain: api.example.com }\n    - { cidr: '192.0.2.1' }\n    - { cidr: '2001:db8::1' }");
+    let mut sample = sample_policy();
+    sample["acl"]["rules"] = yaml_serde::from_str("- { domain: api.example.com, action: allow }\n- { domain: .example.com, action: deny }\n- { cidr: '192.0.2.1', action: deny }\n- { cidr: '192.0.2.0/24', action: allow }\n- { cidr: '2001:db8::1', action: allow }").unwrap();
+    sample["upstream"]["exclude"] =
+        yaml_serde::from_str("- { domain: api.example.com }\n- { cidr: '192.0.2.1' }\n- { cidr: '2001:db8::1' }")
+            .unwrap();
     let config = compile_config(&sample_config(), &sample, EMPTY_CREDENTIALS).unwrap();
     for (host, allowed, excluded) in [
         (Host::Domain(DomainName::parse("api.example.com").unwrap()), true, true),
@@ -120,8 +128,9 @@ fn rejects_malformed_rule_entries() {
         "{ domain: api.example.com, action: invalid }",
         "{ cidr: '192.0.2.1/33', action: allow }",
     ] {
-        let text = sample.replace("  rules: []", &format!("  rules:\n    - {rule}"));
-        assert!(compile_config(&main, &text, EMPTY_CREDENTIALS).is_err(), "{rule}");
+        let mut invalid = sample.clone();
+        invalid["acl"]["rules"] = Value::Sequence(vec![yaml_serde::from_str(rule).unwrap()]);
+        assert!(compile_config(&main, &invalid, EMPTY_CREDENTIALS).is_err(), "{rule}");
     }
     for rule in [
         "{}",
@@ -129,8 +138,9 @@ fn rejects_malformed_rule_entries() {
         "{ domain: api.example.com, action: allow }",
         "{ cidr: '2001:db8::1/129' }",
     ] {
-        let text = sample.replace("  exclude: []", &format!("  exclude:\n    - {rule}"));
-        assert!(compile_config(&main, &text, EMPTY_CREDENTIALS).is_err(), "{rule}");
+        let mut invalid = sample.clone();
+        invalid["upstream"]["exclude"] = Value::Sequence(vec![yaml_serde::from_str(rule).unwrap()]);
+        assert!(compile_config(&main, &invalid, EMPTY_CREDENTIALS).is_err(), "{rule}");
     }
 }
 
@@ -141,8 +151,9 @@ fn upstream_socks_endpoint_is_optional() {
     let config = compile_config(&main, &sample, EMPTY_CREDENTIALS).unwrap();
     assert!(config.upstream.socks.is_none());
     for endpoint in ["127.0.0.1:1081", "[::1]:1081", "proxy.example.com:1081"] {
-        let text = sample.replace("upstream:\n", &format!("upstream:\n  socks: '{endpoint}'\n"));
-        let config = compile_config(&main, &text, EMPTY_CREDENTIALS).unwrap();
+        let mut policy = sample.clone();
+        policy["upstream"]["socks"] = endpoint.into();
+        let config = compile_config(&main, &policy, EMPTY_CREDENTIALS).unwrap();
         assert_eq!(
             config.upstream.socks,
             Some(Destination::parse_endpoint(endpoint).unwrap())
@@ -162,10 +173,10 @@ fn logging_configuration_accepts_supported_levels_and_formats() {
         ("trace", tracing::Level::TRACE),
     ] {
         for (format, expected_format) in [("text", LogFormat::Text), ("json", LogFormat::Json)] {
-            let text = sample
-                .replace("level: \"info\"", &format!("level: {level}"))
-                .replace("format: \"text\"", &format!("format: {format}"));
-            let config = compile_config(&text, &sample_policy(), EMPTY_CREDENTIALS).unwrap();
+            let mut main = sample.clone();
+            main["logging"]["error"]["level"] = level.into();
+            main["logging"]["error"]["format"] = format.into();
+            let config = compile_config(&main, &sample_policy(), EMPTY_CREDENTIALS).unwrap();
             assert_eq!(tracing::Level::from(config.static_config.logging.error.level), expected);
             assert_eq!(config.static_config.logging.error.format, expected_format);
         }
@@ -176,12 +187,14 @@ fn logging_configuration_accepts_supported_levels_and_formats() {
 fn references_and_target_normalization() {
     let credentials = "api_keys:\n  demo:\n    value: fictional-api-key\nupstream_auths:\n  proxy:\n    username: fictional-user\n    password: fictional-password";
     let root = config_root();
-    let ca = format!("  ca:\n    cert_file: '{root}/ca.crt'\n    key_file: '{root}/ca.key'");
-    let target = "    'API.Example.COM.':\n      auth:\n        kind: bearer\n      mapping:\n        'fictional-placeholder': 'demo'";
     let main = sample_config();
-    let with_ca = main.replace("provider_auth: {}", &format!("provider_auth:\n{ca}"));
+    let mut with_ca = main.clone();
+    with_ca["provider_auth"]["ca"]["cert_file"] = format!("{root}/ca.crt").into();
+    with_ca["provider_auth"]["ca"]["key_file"] = format!("{root}/ca.key").into();
     let sample = sample_policy();
-    let configured = sample.replace("\n  targets: {}\n", &format!("\n  targets:\n{target}\n"));
+    let mut configured = sample.clone();
+    configured["provider_auth"]["targets"]["API.Example.COM."] =
+        yaml_serde::from_str("auth: { kind: bearer }\nmapping: { fictional-placeholder: demo }").unwrap();
     let config = compile_config(&with_ca, &configured, credentials).unwrap();
     let resolved = config
         .provider_auth
@@ -211,34 +224,26 @@ fn references_and_target_normalization() {
     ));
     assert!(compile_config(&main, &configured, credentials).is_err());
     assert!(compile_config(&with_ca, &configured, EMPTY_CREDENTIALS).is_err());
-    assert!(compile_config(&with_ca, &configured.replace("'demo'", "'proxy'"), credentials).is_err());
-    let duplicate = configured.replace(
-        target,
-        &format!("{target}\n{}", target.replace("API.Example.COM.", "api.example.com")),
-    );
+    let mut wrong_reference = configured.clone();
+    wrong_reference["provider_auth"]["targets"]["API.Example.COM."]["mapping"]["fictional-placeholder"] =
+        "proxy".into();
+    assert!(compile_config(&with_ca, &wrong_reference, credentials).is_err());
+    let mut duplicate = configured.clone();
+    duplicate["provider_auth"]["targets"]["api.example.com"] =
+        configured["provider_auth"]["targets"]["API.Example.COM."].clone();
     assert!(matches!(
         compile_config(&with_ca, &duplicate, credentials),
         Err(Error::Config("duplicate provider target domain"))
     ));
-    assert!(
-        compile_config(
-            &with_ca,
-            &configured.replace("API.Example.COM.", "*.example.com"),
-            credentials
-        )
-        .is_err()
-    );
-    assert!(
-        compile_config(
-            &main,
-            &sample.replace(
-                "upstream:\n",
-                "upstream:\n  socks: 'proxy.example.com:1081'\n  auth: 'demo'\n"
-            ),
-            credentials
-        )
-        .is_err()
-    );
+    let mut wildcard = configured.clone();
+    let targets = wildcard["provider_auth"]["targets"].as_mapping_mut().unwrap();
+    let target = targets.remove("API.Example.COM.").unwrap();
+    targets.insert("*.example.com".into(), target);
+    assert!(compile_config(&with_ca, &wildcard, credentials).is_err());
+    let mut wrong_upstream = sample;
+    wrong_upstream["upstream"]["socks"] = "proxy.example.com:1081".into();
+    wrong_upstream["upstream"]["auth"] = "demo".into();
+    assert!(compile_config(&main, &wrong_upstream, credentials).is_err());
 }
 
 #[test]
@@ -261,8 +266,11 @@ fn provider_authentication_header_validation() {
         "bad name",
         ":authority",
     ] {
-        let text = format!("auth:\n  kind: header\n  header: '{header}'\nmapping:\n  fictional-placeholder: demo");
-        let target = parse::<schema::ProviderTarget>(&text, FileRole::Policy).unwrap();
+        let mut target: Value =
+            yaml_serde::from_str("auth: { kind: header }\nmapping: { fictional-placeholder: demo }").unwrap();
+        target["auth"]["header"] = header.into();
+        let target =
+            parse::<schema::ProviderTarget>(&yaml_serde::to_string(&target).unwrap(), FileRole::Policy).unwrap();
         assert!(resolve_provider_target(target, &keys).is_err(), "{header}");
     }
     let target = parse::<schema::ProviderTarget>(
@@ -282,14 +290,11 @@ fn provider_authentication_header_validation() {
 #[test]
 fn provider_targets_share_api_keys() {
     let root = config_root();
-    let main = sample_config().replace(
-        "provider_auth: {}",
-        &format!("provider_auth:\n  ca:\n    cert_file: '{root}/ca.crt'\n    key_file: '{root}/ca.key'"),
-    );
-    let configured = sample_policy().replace(
-        "  targets: {}\n",
-        "  targets:\n    api.example.com:\n      auth:\n        kind: bearer\n      mapping:\n        fictional-placeholder: demo\n        another-placeholder: demo\n        other-key-placeholder: other\n    api.example.net:\n      auth:\n        kind: header\n        header: X-API-Key\n      mapping:\n        fictional-placeholder: demo\n",
-    );
+    let mut main = sample_config();
+    main["provider_auth"]["ca"]["cert_file"] = format!("{root}/ca.crt").into();
+    main["provider_auth"]["ca"]["key_file"] = format!("{root}/ca.key").into();
+    let mut configured = sample_policy();
+    configured["provider_auth"]["targets"] = yaml_serde::from_str("api.example.com:\n  auth: { kind: bearer }\n  mapping: { fictional-placeholder: demo, another-placeholder: demo, other-key-placeholder: other }\napi.example.net:\n  auth: { kind: header, header: X-API-Key }\n  mapping: { fictional-placeholder: demo }").unwrap();
     let config = compile_config(
         &main,
         &configured,

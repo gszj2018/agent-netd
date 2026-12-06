@@ -14,6 +14,11 @@ use tokio::{
     time::{sleep, timeout},
 };
 
+use support::config::{path_value, sample_config, sample_policy, yaml_text};
+use yaml_serde::Value as YamlValue;
+
+mod support;
+
 // The production CLI requires a nonzero listen port. Obtain a candidate from the OS,
 // then release it immediately before starting our child. A bind race must fail the test.
 struct Server {
@@ -24,29 +29,21 @@ struct Server {
 }
 
 impl Server {
-    async fn start(root: &Path, customize: impl FnOnce(String, String) -> (String, String)) -> Self {
+    async fn start(root: &Path, customize: impl FnOnce(&mut YamlValue, &mut YamlValue)) -> Self {
         let reservation = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let address = reservation.local_addr().unwrap();
         let config = root.join("config.yaml");
         let policy = root.join("policy.yaml");
         let log = root.join("requests.jsonl");
         let stderr = root.join("stderr.txt");
-        let text = include_str!("../configs/config.yaml")
-            .replace("127.0.0.1:1080", &address.to_string())
-            .replace(
-                "\"/etc/agent-netd/policy.yaml\"",
-                &format!("{:?}", policy.to_str().unwrap()),
-            )
-            .replace(
-                "\"/var/log/agent-netd/requests.jsonl\"",
-                &format!("{:?}", log.to_str().unwrap()),
-            )
-            .replace("max_connections: 256", "max_connections: 2");
-        let policy_text = include_str!("../configs/policy.yaml")
-            .replace("  rules: []", "  rules:\n    - cidr: 127.0.0.1\n      action: allow");
-        let (text, policy_text) = customize(text, policy_text);
-        fs::write(&config, text).unwrap();
-        fs::write(&policy, policy_text).unwrap();
+        let mut main = sample_config(&policy, &log);
+        main["server"]["listen"] = address.to_string().into();
+        main["limits"]["max_connections"] = 2.into();
+        let mut policy_config = sample_policy();
+        policy_config["acl"]["rules"] = yaml_serde::from_str("[{ cidr: 127.0.0.1, action: allow }]").unwrap();
+        customize(&mut main, &mut policy_config);
+        fs::write(&config, yaml_text(&main)).unwrap();
+        fs::write(&policy, yaml_text(&policy_config)).unwrap();
         fs::write(&log, []).unwrap();
         #[cfg(unix)]
         {
@@ -206,7 +203,7 @@ async fn assert_closed(client: &mut TcpStream) {
 async fn socks5_tcp_service_and_audit() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().canonicalize().unwrap();
-    let server = Server::start(&root, |text, policy| (text, policy)).await;
+    let server = Server::start(&root, |_, _| {}).await;
     #[cfg(unix)]
     let mut server = server;
     timeout(Duration::from_secs(25), async {
@@ -365,27 +362,16 @@ async fn verify_upstream() {
     let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let direct = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let target = direct.local_addr().unwrap();
-    let server = Server::start(&root, |text, policy| {
-        let policy = policy
-            .replace(
-                "      action: allow\n",
-                "      action: allow\n    - domain: localhost\n      action: allow\n",
-            )
-            .replace(
-                "upstream:\n",
-                &format!(
-                    "upstream:\n  socks: '{}'\n  auth: mock\n",
-                    upstream.local_addr().unwrap()
-                ),
-            )
-            .replace("  exclude: []", "  exclude:\n    - cidr: 127.0.0.1");
-        let text = text
-            .replace(
-                "logging:\n",
-                &format!("secrets:\n  file: {:?}\nlogging:\n", credentials.to_str().unwrap()),
-            )
-            .replace("level: \"info\"", "level: \"debug\"");
-        (text, policy)
+    let server = Server::start(&root, |main, policy| {
+        policy["acl"]["rules"]
+            .as_sequence_mut()
+            .unwrap()
+            .push(yaml_serde::from_str("{ domain: localhost, action: allow }").unwrap());
+        policy["upstream"]["socks"] = upstream.local_addr().unwrap().to_string().into();
+        policy["upstream"]["auth"] = "mock".into();
+        policy["upstream"]["exclude"] = yaml_serde::from_str("[{ cidr: 127.0.0.1 }]").unwrap();
+        main["secrets"]["file"] = path_value(&credentials);
+        main["logging"]["error"]["level"] = "debug".into();
     })
     .await;
     timeout(Duration::from_secs(20), async {

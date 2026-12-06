@@ -3,7 +3,10 @@ use std::{fs, path::Path};
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 
-use support::e2e::run_cli;
+use support::{
+    config::{path_value, sample_config, sample_policy, yaml_text},
+    e2e::run_cli,
+};
 
 mod support;
 
@@ -19,27 +22,16 @@ fn ca_requires_unused_outputs() {
     let root = temp.path().canonicalize().unwrap();
     let config = root.join("config.yaml");
     let policy = root.join("policy.yaml");
-    write_file(&policy, include_str!("../configs/policy.yaml"));
+    write_file(&policy, &yaml_text(&sample_policy()));
     let cert = root.join("ca.crt");
     let key = root.join("ca.key");
     let log = root.join("requests.jsonl");
-    let text = include_str!("../configs/config.yaml")
-        .replace(
-            "\"/var/log/agent-netd/requests.jsonl\"",
-            &format!("{:?}", log.to_str().unwrap()),
-        )
-        .replace(
-            "\"/etc/agent-netd/policy.yaml\"",
-            &format!("{:?}", policy.to_str().unwrap()),
-        );
-    let with_ca = text.replace(
-        "provider_auth: {}\n",
-        &format!(
-            "provider_auth:\n  ca:\n    cert_file: {:?}\n    key_file: {:?}\n",
-            cert.to_str().unwrap(),
-            key.to_str().unwrap()
-        ),
-    );
+    let main = sample_config(&policy, &log);
+    let text = yaml_text(&main);
+    let mut with_ca = main;
+    with_ca["provider_auth"]["ca"]["cert_file"] = path_value(&cert);
+    with_ca["provider_auth"]["ca"]["key_file"] = path_value(&key);
+    let with_ca = yaml_text(&with_ca);
     let assert_failure = |expected: &str, config_text: &str| {
         let output = run_cli(&root, &["ca", "--config", "config.yaml"]);
         let stderr = String::from_utf8(output.stderr).unwrap();

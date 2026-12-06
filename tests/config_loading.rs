@@ -12,15 +12,16 @@ use agent_netd::{
     error::{Error, FileRole},
 };
 
+use support::config::{path_value, sample_config, sample_policy, yaml_text};
+use yaml_serde::Value;
+
+mod support;
+
 const EMPTY_CREDENTIALS: &str = "api_keys: {}\nupstream_auths: {}\n";
 
 fn set_mode(_path: &Path, _mode: u32) {
     #[cfg(unix)]
     fs::set_permissions(_path, fs::Permissions::from_mode(_mode)).unwrap();
-}
-
-fn path_value(path: &Path) -> String {
-    format!("{:?}", path.to_str().unwrap())
 }
 
 struct Fixture {
@@ -53,41 +54,35 @@ impl Fixture {
         path
     }
 
-    fn main(&self, text: &str) {
-        self.write("config.yaml", text, 0o600);
+    fn main(&self, config: &Value) {
+        self.write("config.yaml", &yaml_text(config), 0o600);
     }
 
-    fn config_text(&self, requests: &Path) -> String {
-        include_str!("../configs/config.yaml")
-            .replace("\"/var/log/agent-netd/requests.jsonl\"", &path_value(requests))
-            .replace("\"/etc/agent-netd/policy.yaml\"", &path_value(&self.policy))
+    fn config_for_log(&self, requests: &Path) -> Value {
+        sample_config(&self.policy, requests)
     }
 
-    fn config_with_log(&self, requests: &str) -> String {
-        self.config_text(&self.root.join(requests))
+    fn config_with_log(&self, requests: &str) -> Value {
+        self.config_for_log(&self.root.join(requests))
     }
 
-    fn config(&self) -> String {
+    fn config(&self) -> Value {
         self.config_with_log("logs/requests.jsonl")
     }
 
-    fn policy(&self, text: &str) {
-        self.write("policy.yaml", text, 0o600);
+    fn policy(&self, policy: &Value) {
+        self.write("policy.yaml", &yaml_text(policy), 0o600);
     }
 
-    fn with_ca(&self, config: &str) -> String {
-        config.replace(
-            "provider_auth: {}\n",
-            &format!(
-                "provider_auth:\n  ca:\n    cert_file: {}\n    key_file: {}\n",
-                path_value(&self.root.join("certs/root.pem")),
-                path_value(&self.root.join("keys/root.key"))
-            ),
-        )
+    fn with_ca(&self, mut config: Value) -> Value {
+        config["provider_auth"]["ca"]["cert_file"] = path_value(&self.root.join("certs/root.pem"));
+        config["provider_auth"]["ca"]["key_file"] = path_value(&self.root.join("keys/root.key"));
+        config
     }
 
-    fn secrets_reference(&self, filename: &str) -> String {
-        format!("\nsecrets:\n  file: {}\n", path_value(&self.root.join(filename)))
+    fn with_secrets(&self, mut config: Value, filename: &str) -> Value {
+        config["secrets"]["file"] = path_value(&self.root.join(filename));
+        config
     }
 }
 
@@ -95,10 +90,9 @@ impl Fixture {
 fn read_only_configuration_and_absolute_paths() {
     let fixture = Fixture::new();
     fixture.main(&fixture.config_with_log("audit/requests.jsonl"));
-    fixture.policy(&include_str!("../configs/policy.yaml").replace(
-        "  rules: []",
-        "  rules:\n    - { domain: '.Example.com', action: allow }",
-    ));
+    let mut policy = sample_policy();
+    policy["acl"]["rules"] = yaml_serde::from_str("[{ domain: '.Example.com', action: allow }]").unwrap();
+    fixture.policy(&policy);
     let candidate = load_config(&fixture.main).unwrap();
     candidate.check_existing_log().unwrap();
     let config = candidate.config();
@@ -123,21 +117,17 @@ fn policy_path_follows_current_symlink_target() {
     let fixture = Fixture::new();
     let link = fixture.root.join("linked.yaml");
     symlink(&fixture.policy, &link).unwrap();
-    fixture.main(
-        &fixture
-            .config()
-            .replace(&path_value(&fixture.policy), &path_value(&link)),
-    );
+    let mut main = fixture.config();
+    main["policy"]["file"] = path_value(&link);
+    fixture.main(&main);
     let original = load_config(&fixture.main).unwrap();
     let config = original.config();
     assert_eq!(config.static_config.policy_file, link);
     assert!(!config.udp_enabled);
 
-    let replacement = fixture.write(
-        "replacement.yaml",
-        &include_str!("../configs/policy.yaml").replace("udp:\n  enabled: false", "udp:\n  enabled: true"),
-        0o600,
-    );
+    let mut policy = sample_policy();
+    policy["udp"]["enabled"] = true.into();
+    let replacement = fixture.write("replacement.yaml", &yaml_text(&policy), 0o600);
     fs::remove_file(&link).unwrap();
     symlink(replacement, &link).unwrap();
     let candidate = load_config(&fixture.main).unwrap();
@@ -155,7 +145,7 @@ fn request_log_path_preserves_filesystem_resolution() {
     symlink(fixture.root.join("logs/nested"), fixture.root.join("alias")).unwrap();
     let path = fixture.root.join("alias/../requests.jsonl");
     let actual = fixture.write("logs/requests.jsonl", "existing record\n", 0o600);
-    fixture.main(&fixture.config_text(&path));
+    fixture.main(&fixture.config_for_log(&path));
     let candidate = load_config(&fixture.main).unwrap();
     assert_eq!(
         candidate.config().static_config.logging.request.file.as_os_str(),
@@ -181,13 +171,16 @@ fn missing_configuration_path_is_an_error() {
 fn requires_explicit_logging_fields() {
     let fixture = Fixture::new();
     let config = fixture.config();
-    for field in ["    file: ", "    level: ", "    format: "] {
-        let text = config
-            .lines()
-            .filter(|line| !line.starts_with(field))
-            .collect::<Vec<_>>()
-            .join("\n");
-        fixture.main(&text);
+    for (section, field) in [("request", "file"), ("error", "level"), ("error", "format")] {
+        let mut missing = config.clone();
+        assert!(
+            missing["logging"][section]
+                .as_mapping_mut()
+                .unwrap()
+                .remove(field)
+                .is_some()
+        );
+        fixture.main(&missing);
         assert!(matches!(load_config(&fixture.main), Err(Error::Yaml { .. })));
     }
 }
@@ -196,29 +189,21 @@ fn requires_explicit_logging_fields() {
 fn rejects_relative_or_empty_path_fields() {
     let fixture = Fixture::new();
     let requests = fixture.root.join("requests.jsonl");
-    let cert = path_value(&fixture.root.join("certs/root.pem"));
-    let key = path_value(&fixture.root.join("keys/root.key"));
     for invalid in [Path::new("relative"), Path::new("")] {
         let invalid_value = path_value(invalid);
-        let config = fixture.config_text(&requests);
-        for text in [
-            fixture.config_text(invalid),
-            config.replace(&path_value(&fixture.policy), &invalid_value),
-            format!("{config}\nsecrets:\n  file: {invalid_value}"),
-            config.replace(
-                "provider_auth: {}\n",
-                &format!("provider_auth:\n  upstream_ca_file: {invalid_value}\n"),
-            ),
-            config.replace(
-                "provider_auth: {}\n",
-                &format!("provider_auth:\n  ca:\n    cert_file: {invalid_value}\n    key_file: {key}\n"),
-            ),
-            config.replace(
-                "provider_auth: {}\n",
-                &format!("provider_auth:\n  ca:\n    cert_file: {cert}\n    key_file: {invalid_value}\n"),
-            ),
-        ] {
-            fixture.main(&text);
+        let config = fixture.config_for_log(&requests);
+        let mut policy = config.clone();
+        policy["policy"]["file"] = invalid_value.clone();
+        let mut secrets = config.clone();
+        secrets["secrets"]["file"] = invalid_value.clone();
+        let mut upstream_ca = config.clone();
+        upstream_ca["provider_auth"]["upstream_ca_file"] = invalid_value.clone();
+        let mut cert = fixture.with_ca(config.clone());
+        cert["provider_auth"]["ca"]["cert_file"] = invalid_value.clone();
+        let mut key = fixture.with_ca(config.clone());
+        key["provider_auth"]["ca"]["key_file"] = invalid_value;
+        for config in [fixture.config_for_log(invalid), policy, secrets, upstream_ca, cert, key] {
+            fixture.main(&config);
             assert!(matches!(
                 load_config(&fixture.main),
                 Err(Error::Config("path must be absolute"))
@@ -232,7 +217,7 @@ fn rejects_relative_or_empty_path_fields() {
 fn rejects_windows_partially_qualified_paths() {
     let fixture = Fixture::new();
     for invalid in [r"C:requests.jsonl", r"\requests.jsonl"] {
-        fixture.main(&fixture.config_text(Path::new(invalid)));
+        fixture.main(&fixture.config_for_log(Path::new(invalid)));
         assert!(matches!(
             load_config(&fixture.main),
             Err(Error::Config("path must be absolute"))
@@ -243,20 +228,16 @@ fn rejects_windows_partially_qualified_paths() {
 #[test]
 fn loads_referenced_credentials() {
     let fixture = Fixture::new();
-    fixture.policy(&include_str!("../configs/policy.yaml").replace(
-        "upstream:\n",
-        "upstream:\n  socks: 'proxy.example.com:1080'\n  auth: demo\n",
-    ));
+    let mut policy = sample_policy();
+    policy["upstream"]["socks"] = "proxy.example.com:1080".into();
+    policy["upstream"]["auth"] = "demo".into();
+    fixture.policy(&policy);
     fixture.main(&fixture.config());
     assert!(matches!(
         load_config(&fixture.main),
         Err(Error::Config("unknown upstream auth reference"))
     ));
-    fixture.main(&format!(
-        "{}{}",
-        fixture.config(),
-        fixture.secrets_reference("credentials.yaml")
-    ));
+    fixture.main(&fixture.with_secrets(fixture.config(), "credentials.yaml"));
     fixture.write(
         "credentials.yaml",
         "api_keys: {}\nupstream_auths:\n  demo:\n    username: fictional-user\n    password: fictional-password",
@@ -286,11 +267,7 @@ fn rejects_invalid_unix_target_modes() {
             ..
         })
     ));
-    fixture.main(&format!(
-        "{}{}",
-        fixture.config(),
-        fixture.secrets_reference("credentials.yaml")
-    ));
+    fixture.main(&fixture.with_secrets(fixture.config(), "credentials.yaml"));
     set_mode(&fixture.policy, 0o666);
     assert!(matches!(
         load_config(&fixture.main),
@@ -311,7 +288,7 @@ fn rejects_invalid_unix_target_modes() {
         })
     ));
     set_mode(&credentials, 0o600);
-    fixture.main(&fixture.with_ca(&fixture.config()));
+    fixture.main(&fixture.with_ca(fixture.config()));
     fs::create_dir(fixture.root.join("certs")).unwrap();
     fs::create_dir(fixture.root.join("keys")).unwrap();
     fixture.write("certs/root.pem", "fictional certificate", 0o644);
@@ -332,11 +309,7 @@ fn rejects_invalid_unix_target_modes() {
 fn rejects_non_file_configuration() {
     let fixture = Fixture::new();
     assert!(load_config(&fixture.root).is_err());
-    fixture.main(&format!(
-        "{}{}",
-        fixture.config(),
-        fixture.secrets_reference("credentials.yaml")
-    ));
+    fixture.main(&fixture.with_secrets(fixture.config(), "credentials.yaml"));
     fs::create_dir(fixture.root.join("credentials.yaml")).unwrap();
     assert!(load_config(&fixture.main).is_err());
 }
@@ -362,11 +335,9 @@ fn rejects_log_file_identity_conflicts() {
         #[cfg(unix)]
         "logs/../config.yaml",
     ] {
-        let config = fixture.with_ca(&fixture.config_with_log(requests)).replace(
-            "\nprovider_auth:\n",
-            &format!("\nprovider_auth:\n  upstream_ca_file: {}\n", path_value(&upstream_ca)),
-        );
-        fixture.main(&format!("{config}{}", fixture.secrets_reference("credentials.yaml")));
+        let mut config = fixture.with_ca(fixture.config_with_log(requests));
+        config["provider_auth"]["upstream_ca_file"] = path_value(&upstream_ca);
+        fixture.main(&fixture.with_secrets(config, "credentials.yaml"));
         let candidate = load_config(&fixture.main).unwrap();
         assert!(
             matches!(
@@ -396,16 +367,14 @@ fn ca_configuration_is_optional_with_required_paths() {
     drop(candidate);
     let cert = fixture.root.join("certs/root.pem");
     let key = fixture.root.join("keys/root.key");
-    for ca in [
-        "  ca: {}\n".to_owned(),
-        format!("  ca:\n    cert_file: {}\n", path_value(&cert)),
-        format!("  ca:\n    key_file: {}\n", path_value(&key)),
-    ] {
-        fixture.main(
-            &fixture
-                .config()
-                .replace("provider_auth: {}\n", &format!("provider_auth:\n{ca}")),
-        );
+    let mut cert_only = Value::Mapping(yaml_serde::Mapping::new());
+    cert_only["cert_file"] = path_value(&cert);
+    let mut key_only = Value::Mapping(yaml_serde::Mapping::new());
+    key_only["key_file"] = path_value(&key);
+    for ca in [Value::Mapping(yaml_serde::Mapping::new()), cert_only, key_only] {
+        let mut config = fixture.config();
+        config["provider_auth"]["ca"] = ca;
+        fixture.main(&config);
         assert!(matches!(
             load_config(&fixture.main),
             Err(Error::Yaml {
@@ -414,7 +383,7 @@ fn ca_configuration_is_optional_with_required_paths() {
             })
         ));
     }
-    fixture.main(&fixture.with_ca(&fixture.config()));
+    fixture.main(&fixture.with_ca(fixture.config()));
     let candidate = load_config(&fixture.main).unwrap();
     let config = candidate.config();
     let ca = config.static_config.provider_tls.ca.as_ref().unwrap();
@@ -428,7 +397,7 @@ fn ca_configuration_is_optional_with_required_paths() {
 #[test]
 fn rejects_incomplete_ca() {
     let fixture = Fixture::new();
-    fixture.main(&fixture.with_ca(&fixture.config()));
+    fixture.main(&fixture.with_ca(fixture.config()));
     fs::create_dir(fixture.root.join("certs")).unwrap();
     let ca = fixture.write("certs/root.pem", "not-a-real-certificate", 0o644);
     assert!(matches!(
@@ -477,10 +446,8 @@ fn readonly_inputs_can_share_an_identity() {
     fs::create_dir(fixture.root.join("keys")).unwrap();
     let cert = fixture.write("certs/root.pem", "fictional CA certificate", 0o600);
     fixture.write("keys/root.key", "fictional CA key", 0o600);
-    let config = fixture.with_ca(&fixture.config()).replace(
-        "\nprovider_auth:\n",
-        &format!("\nprovider_auth:\n  upstream_ca_file: {}\n", path_value(&cert)),
-    );
+    let mut config = fixture.with_ca(fixture.config());
+    config["provider_auth"]["upstream_ca_file"] = path_value(&cert);
     fixture.main(&config);
     assert!(load_config(&fixture.main).is_ok());
 }
@@ -534,11 +501,7 @@ fn rejects_writable_request_log_modes() {
 #[test]
 fn bounded_input_and_redacted_parse_failure() {
     let fixture = Fixture::new();
-    fixture.main(&format!(
-        "{}{}",
-        fixture.config(),
-        fixture.secrets_reference("credentials.yaml")
-    ));
+    fixture.main(&fixture.with_secrets(fixture.config(), "credentials.yaml"));
     fixture.write(
         "credentials.yaml",
         "upstream_auths: {}\napi_keys:\n  demo:\n    unknown: fictional-invalid-field\n    value: fictional-api-key",
@@ -555,7 +518,9 @@ fn bounded_input_and_redacted_parse_failure() {
             ..
         }
     ));
-    fixture.main(&fixture.config().replace("level: \"info\"", "level: invalid-log-level"));
+    let mut invalid = fixture.config();
+    invalid["logging"]["error"]["level"] = "invalid-log-level".into();
+    fixture.main(&invalid);
     let error = load_config(&fixture.main).unwrap_err();
     assert!(error.to_string().contains("invalid-log-level"));
     assert!(matches!(
@@ -565,10 +530,10 @@ fn bounded_input_and_redacted_parse_failure() {
             ..
         }
     ));
-    fixture.main(&"#".repeat(1024 * 1024 + 1));
+    fixture.write("config.yaml", &"#".repeat(1024 * 1024 + 1), 0o600);
     assert!(load_config(&fixture.main).is_err());
     fixture.main(&fixture.config());
-    fixture.policy("acl: [");
+    fixture.write("policy.yaml", "acl: [", 0o600);
     assert!(matches!(
         load_config(&fixture.main),
         Err(Error::Yaml {
@@ -576,7 +541,7 @@ fn bounded_input_and_redacted_parse_failure() {
             ..
         })
     ));
-    fixture.policy(&"#".repeat(1024 * 1024 + 1));
+    fixture.write("policy.yaml", &"#".repeat(1024 * 1024 + 1), 0o600);
     assert!(matches!(
         load_config(&fixture.main),
         Err(Error::Config("configuration or credential file exceeds size limit"))
@@ -605,11 +570,7 @@ fn policy_must_be_an_existing_regular_file() {
 #[test]
 fn missing_paths_are_not_created() {
     let fixture = Fixture::new();
-    fixture.main(&format!(
-        "{}{}",
-        fixture.config(),
-        fixture.secrets_reference("missing.yaml")
-    ));
+    fixture.main(&fixture.with_secrets(fixture.config(), "missing.yaml"));
     assert!(load_config(&fixture.main).is_err());
     for path in ["missing.yaml", "logs"] {
         assert!(!fixture.root.join(path).exists());

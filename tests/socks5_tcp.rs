@@ -21,6 +21,10 @@ use agent_netd::{
     socks5::serve,
 };
 
+use support::config::{sample_config, sample_policy, yaml_text};
+
+mod support;
+
 #[tokio::test]
 async fn direct_connector_establishes_loopback_tcp() {
     timeout(Duration::from_secs(5), async {
@@ -134,21 +138,11 @@ async fn audit_failure_prevents_new_connections_without_interrupting_existing_re
     let config_file = root.join("config.yaml");
     let log_file = root.join("requests.jsonl");
     let policy_file = root.join("policy.yaml");
-    let text = include_str!("../configs/config.yaml")
-        .replace(
-            "\"/etc/agent-netd/policy.yaml\"",
-            &format!("{:?}", policy_file.to_str().unwrap()),
-        )
-        .replace(
-            "\"/var/log/agent-netd/requests.jsonl\"",
-            &format!("{:?}", log_file.to_str().unwrap()),
-        );
-    fs::write(&config_file, text).unwrap();
-    fs::write(
-        &policy_file,
-        include_str!("../configs/policy.yaml").replace("default: \"deny\"", "default: \"allow\""),
-    )
-    .unwrap();
+    let config = sample_config(&policy_file, &log_file);
+    let mut policy = sample_policy();
+    policy["acl"]["default"] = "allow".into();
+    fs::write(&config_file, yaml_text(&config)).unwrap();
+    fs::write(&policy_file, yaml_text(&policy)).unwrap();
     fs::write(&log_file, []).unwrap();
     #[cfg(unix)]
     {
