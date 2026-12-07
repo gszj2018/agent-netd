@@ -14,7 +14,7 @@ use hyper::{
     server::conn::{http1, http2},
     service::service_fn,
 };
-use hyper_util::rt::TokioIo;
+use hyper_util::rt::{TokioIo, TokioTimer};
 use rustls::ServerConfig;
 use tokio::{
     net::TcpStream,
@@ -117,7 +117,7 @@ impl ProviderSession {
                     .await
             } else {
                 http1::Builder::new()
-                    .header_read_timeout(None)
+                    .timer(TokioTimer::new())
                     .max_header_size(limits.max_http_header_bytes as usize)
                     .serve_connection(io, service)
                     .await

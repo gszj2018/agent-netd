@@ -10,7 +10,10 @@ use std::{
 
 use hyper::Uri;
 use hyper_rustls::{HttpsConnector, HttpsConnectorBuilder};
-use hyper_util::{client::legacy::Client, rt::TokioIo};
+use hyper_util::{
+    client::legacy::Client,
+    rt::{TokioIo, TokioTimer},
+};
 use tokio::net::TcpStream;
 use tower_service::Service;
 
@@ -77,7 +80,7 @@ pub(super) fn client(config: Arc<RuntimeConfig>, target: Destination, executor: 
             config: config.clone(),
         });
     Client::builder(executor)
-        .pool_idle_timeout(None)
+        .pool_timer(TokioTimer::new())
         .retry_canceled_requests(false)
         .http1_max_buf_size((limits.max_http_header_bytes as usize).max(8192))
         .http2_max_header_list_size(limits.max_http_header_bytes)
