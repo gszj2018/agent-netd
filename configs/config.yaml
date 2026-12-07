@@ -24,6 +24,8 @@ logging:
   error:
     level: "info"
     format: "text"
+    # Disabling source filtering may expose sensitive dependency diagnostics.
+    filter_source: true
   access:
     enabled: true
 

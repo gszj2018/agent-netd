@@ -171,12 +171,17 @@ fn logging_configuration_accepts_supported_levels_and_formats() {
         ("trace", tracing::Level::TRACE),
     ] {
         for (format, expected_format) in [("text", LogFormat::Text), ("json", LogFormat::Json)] {
-            let mut main = sample.clone();
-            main["logging"]["error"]["level"] = level.into();
-            main["logging"]["error"]["format"] = format.into();
-            let config = compile_config(&main, &sample_policy(), EMPTY_CREDENTIALS).unwrap();
-            assert_eq!(tracing::Level::from(config.static_config.logging.error.level), expected);
-            assert_eq!(config.static_config.logging.error.format, expected_format);
+            for filter_source in [true, false] {
+                let mut main = sample.clone();
+                main["logging"]["error"]["level"] = level.into();
+                main["logging"]["error"]["format"] = format.into();
+                main["logging"]["error"]["filter_source"] = filter_source.into();
+                let config = compile_config(&main, &sample_policy(), EMPTY_CREDENTIALS).unwrap();
+                let error = &config.static_config.logging.error;
+                assert_eq!(tracing::Level::from(error.level), expected);
+                assert_eq!(error.format, expected_format);
+                assert_eq!(error.filter_source, filter_source);
+            }
         }
     }
 }

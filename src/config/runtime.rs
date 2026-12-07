@@ -113,6 +113,7 @@ pub struct LoggingConfig {
 pub struct ErrorLogConfig {
     pub level: LogLevel,
     pub format: LogFormat,
+    pub filter_source: bool,
 }
 
 #[derive(Debug, Deserialize)]

@@ -42,6 +42,7 @@ fn requires_all_non_optional_config_fields() {
             &["logging", "error"],
             &["logging", "error", "level"],
             &["logging", "error", "format"],
+            &["logging", "error", "filter_source"],
             &["logging", "access"],
             &["logging", "access", "enabled"],
             &["limits"],
@@ -101,7 +102,7 @@ fn rejects_invalid_yaml_documents() {
 
 #[test]
 fn rejects_invalid_logging_values() {
-    for field in ["level", "format"] {
+    for field in ["level", "format", "filter_source"] {
         let mut sample = sample_config();
         sample["logging"]["error"][field] = "invalid".into();
         assert!(matches!(

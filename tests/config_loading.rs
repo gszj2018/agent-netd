@@ -136,7 +136,12 @@ fn missing_configuration_path_is_an_error() {
 fn requires_explicit_logging_fields() {
     let fixture = Fixture::new();
     let config = fixture.config();
-    for (section, field) in [("access", "enabled"), ("error", "level"), ("error", "format")] {
+    for (section, field) in [
+        ("access", "enabled"),
+        ("error", "level"),
+        ("error", "format"),
+        ("error", "filter_source"),
+    ] {
         let mut missing = config.clone();
         assert!(
             missing["logging"][section]
