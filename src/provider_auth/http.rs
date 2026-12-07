@@ -94,11 +94,8 @@ pub(super) fn prepare_request<B>(
     if let Some(value) = credential_value {
         headers.insert(credential, value);
     }
+    headers.remove(header::HOST);
     let authority = target_authority(target);
-    headers.insert(
-        header::HOST,
-        HeaderValue::from_str(authority.as_str()).map_err(|_| bad)?,
-    );
     let path = request.uri().path_and_query().ok_or(bad)?.clone();
     *request.uri_mut() = Uri::builder()
         .scheme("https")

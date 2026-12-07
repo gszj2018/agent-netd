@@ -176,6 +176,13 @@ async fn provider_https_service() {
                             let stream_receiver = stream_receiver.clone();
                             async move {
                                 let path = request.uri().path().to_owned();
+                                let authority = format!("{domain}:{port}");
+                                if upstream_h2 {
+                                    assert_eq!(request.uri().authority().unwrap().as_str(), authority);
+                                    assert!(!request.headers().contains_key(header::HOST));
+                                } else {
+                                    assert_eq!(request.headers()[header::HOST], authority);
+                                }
                                 let credential = request
                                     .headers()
                                     .get(if via_socks { "x-api-key" } else { "authorization" })
@@ -233,14 +240,14 @@ async fn provider_https_service() {
             let mut client_tasks = JoinSet::new();
             let authority = format!("{domain}:{port}");
             let request = |path: &str, credential: Option<&str>| {
-                let mut builder = Request::builder()
-                    .method(Method::POST)
-                    .uri(if downstream_h2 {
-                        format!("https://{authority}{path}")
-                    } else {
-                        path.to_owned()
-                    })
-                    .header(header::HOST, &authority);
+                let mut builder = Request::builder().method(Method::POST).uri(if downstream_h2 {
+                    format!("https://{authority}{path}")
+                } else {
+                    path.to_owned()
+                });
+                if !downstream_h2 {
+                    builder = builder.header(header::HOST, format!("{}.:{port}", domain.to_ascii_uppercase()));
+                }
                 if let Some(value) = credential {
                     builder = builder.header(if via_socks { "x-api-key" } else { "authorization" }, value);
                 }

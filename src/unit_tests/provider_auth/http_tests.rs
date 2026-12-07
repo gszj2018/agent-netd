@@ -51,9 +51,10 @@ fn binds_target_and_maps_only_configured_credential() {
             .provider_auth
             .target(&DomainName::parse(domain).unwrap())
             .unwrap();
+        let host = format!("{}.:8443", domain.to_ascii_uppercase());
         let mut request = Request::builder()
             .uri("/v1/messages?x=1")
-            .header("host", format!("{domain}:8443"))
+            .header("host", &host)
             .header(header, placeholder)
             .header("connection", "x-local")
             .header("x-local", "ignored")
@@ -65,6 +66,7 @@ fn binds_target_and_maps_only_configured_credential() {
             request.uri().to_string(),
             format!("https://{domain}:8443/v1/messages?x=1")
         );
+        assert!(!request.headers().contains_key(header::HOST));
         assert_eq!(request.headers()[header], expected);
         assert!(request.headers()[header].is_sensitive());
         assert!(!request.headers().contains_key("x-local"));
@@ -143,5 +145,6 @@ fn rejects_wrong_authority_protocol_and_credentials() {
         .body(())
         .unwrap();
     prepare_request(&mut h2, &target, provider, 65536).unwrap();
-    assert_eq!(h2.headers()["host"], "api.example.com");
+    assert_eq!(h2.uri(), "https://api.example.com/v1");
+    assert!(!h2.headers().contains_key(header::HOST));
 }
