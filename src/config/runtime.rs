@@ -8,6 +8,7 @@ use crate::{
     acl::{AccessPolicy, HostRules},
     destination::{Destination, DomainName},
     error::{Error, Result},
+    provider_auth::ca::Authority,
 };
 
 use super::secrets::{ApiKey, UpstreamAuth};
@@ -43,7 +44,8 @@ pub struct UpstreamConfig {
 pub struct ProviderTlsConfig {
     pub ca: Option<CaConfig>,
     pub upstream_ca_file: Option<PathBuf>,
-    pub ca_status: CaStatus,
+    pub authority: Option<Authority>,
+    pub upstream_client: Option<Arc<rustls::ClientConfig>>,
 }
 
 #[derive(Debug)]
@@ -59,12 +61,6 @@ impl ProviderAuthConfig {
     pub fn target(&self, domain: &DomainName) -> Option<&ProviderTarget> {
         self.targets.get(domain)
     }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum CaStatus {
-    Absent,
-    PresentUnverified,
 }
 
 #[derive(Debug)]

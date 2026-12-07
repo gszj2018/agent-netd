@@ -54,6 +54,8 @@ pub enum Error {
     Service { operation: &'static str, source: io::Error },
     #[error("audit logging failed")]
     Audit,
+    #[error("TLS: {0}")]
+    Tls(&'static str),
     #[error("not implemented in this development stage: {0}")]
     Unsupported(&'static str),
 }

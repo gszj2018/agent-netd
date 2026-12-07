@@ -1,4 +1,7 @@
-use std::{fs::Metadata, path::Path};
+use std::{
+    fs::{Metadata, OpenOptions},
+    path::Path,
+};
 
 #[cfg(unix)]
 use crate::error::Error;
@@ -32,3 +35,16 @@ pub(super) fn check_mode(metadata: &Metadata, protection: Protection, role: File
 pub(super) fn check_mode(_metadata: &Metadata, _protection: Protection, _role: FileRole, _path: &Path) -> Result<()> {
     Ok(())
 }
+
+#[cfg(unix)]
+pub(super) fn set_create_mode(options: &mut OpenOptions, protection: Protection) {
+    use std::os::unix::fs::OpenOptionsExt;
+
+    options.mode(match protection {
+        Protection::Private => 0o600,
+        Protection::Trusted => 0o644,
+    });
+}
+
+#[cfg(not(unix))]
+pub(super) fn set_create_mode(_options: &mut OpenOptions, _protection: Protection) {}

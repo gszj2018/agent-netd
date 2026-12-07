@@ -9,6 +9,7 @@ pub mod destination;
 mod diagnostics;
 pub mod error;
 pub mod outbound;
+pub mod provider_auth;
 pub mod relay;
 pub mod socks5;
 

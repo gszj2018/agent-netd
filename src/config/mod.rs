@@ -6,12 +6,13 @@ use crate::{
     acl::{AccessPolicy, HostRules},
     destination::{Destination, DomainName},
     error::{Error, FileRole, Result},
+    provider_auth::{self, ca},
 };
 
 use self::{
     files::mode::Protection,
     runtime::{
-        CaStatus, ProviderAuth, ProviderAuthConfig, ProviderTarget, ProviderTlsConfig, RuntimeConfig, StaticConfig,
+        ProviderAuth, ProviderAuthConfig, ProviderTarget, ProviderTlsConfig, RuntimeConfig, StaticConfig,
         UpstreamConfig,
     },
     schema::{ConfigFile, PolicyFile},
@@ -55,9 +56,7 @@ impl ConfigCandidate {
     }
 
     pub(crate) fn check_ca_required(&self) -> Result<()> {
-        if self.config.provider_auth.has_targets()
-            && self.config.static_config.provider_tls.ca_status == CaStatus::Absent
-        {
+        if self.config.provider_auth.has_targets() && self.config.static_config.provider_tls.authority.is_none() {
             return Err(Error::Config(
                 "provider credential injection requires an existing CA; run agent-netd ca --config PATH first",
             ));
@@ -71,10 +70,19 @@ impl ConfigCandidate {
         };
         files::check_ca_outputs(&ca.cert_file, &ca.key_file)
     }
+
+    pub(crate) fn create_ca(&self) -> Result<()> {
+        self.check_ca_creation()?;
+        let paths = self.config.static_config.provider_tls.ca.as_ref().unwrap();
+        let (certificate, key) = ca::generate()?;
+        // The exclusive private-key creation is the initialization lock. Only
+        // after writing the key successfully may the certificate be overwritten.
+        files::write_ca_output(&paths.key_file, key.as_bytes(), Protection::Private, false)?;
+        files::write_ca_output(&paths.cert_file, certificate.as_bytes(), Protection::Trusted, true)
+    }
 }
 
-/// Load a configuration candidate without writing files.
-/// TLS checks are deferred.
+/// Load a configuration candidate and static TLS resources without writing files.
 pub fn load_config(path: &Path) -> Result<ConfigCandidate> {
     let mut main = files::open_main(path)?;
     let raw: ConfigFile = parse(&files::read_text(&mut main, MAX_CONFIG_BYTES)?, FileRole::MainConfig)?;
@@ -84,26 +92,38 @@ pub fn load_config(path: &Path) -> Result<ConfigCandidate> {
 
     let credentials = if let Some(reference) = raw.secrets.as_ref() {
         let mut file = files::open_required(FileRole::Credentials, &reference.file, Protection::Private)?;
-        parse_credentials(&files::read_text(&mut file, MAX_CONFIG_BYTES)?)?
+        parse_credentials(&files::read_sensitive_text(&mut file, MAX_CONFIG_BYTES)?)?
     } else {
         Credentials::empty()
     };
     credentials.validate()?;
-    if let Some(ca_file) = &raw.provider_auth.upstream_ca_file {
-        files::open_required(FileRole::UpstreamCa, ca_file, Protection::Trusted)?;
-    }
-    let ca_status = if let Some(ca) = &raw.provider_auth.ca {
-        let cert = files::open_optional(FileRole::CaCertificate, &ca.cert_file, Protection::Trusted)?;
-        let key = files::open_optional(FileRole::CaPrivateKey, &ca.key_file, Protection::Private)?;
+    let authority = if let Some(paths) = &raw.provider_auth.ca {
+        let cert = files::open_optional(FileRole::CaCertificate, &paths.cert_file, Protection::Trusted)?;
+        let key = files::open_optional(FileRole::CaPrivateKey, &paths.key_file, Protection::Private)?;
         match (cert, key) {
-            (None, None) => CaStatus::Absent,
-            (Some(_), Some(_)) => CaStatus::PresentUnverified,
+            (None, None) => None,
+            (Some(mut cert), Some(mut key)) => {
+                let cert = files::read_text(&mut cert, MAX_CONFIG_BYTES)?;
+                let key = files::read_sensitive_text(&mut key, MAX_CONFIG_BYTES)?;
+                Some(ca::Authority::load(cert.as_bytes(), key.as_bytes())?)
+            }
             _ => return Err(Error::Config("incomplete CA certificate/key pair")),
         }
     } else {
-        CaStatus::Absent
+        None
     };
-    let static_config = build_static_config(raw, ca_status)?;
+    let upstream_client = if authority.is_some() || raw.provider_auth.upstream_ca_file.is_some() {
+        let roots = if let Some(path) = &raw.provider_auth.upstream_ca_file {
+            let mut file = files::open_required(FileRole::UpstreamCa, path, Protection::Trusted)?;
+            ca::certificates(files::read_text(&mut file, MAX_CONFIG_BYTES)?.as_bytes())?
+        } else {
+            Vec::new()
+        };
+        Some(provider_auth::upstream_config(roots)?)
+    } else {
+        None
+    };
+    let static_config = build_static_config(raw, authority, upstream_client)?;
     let config = build_runtime_config(static_config, policy, credentials)?;
     Ok(ConfigCandidate { config })
 }
@@ -142,7 +162,11 @@ fn resolve_provider_target(
     Ok(ProviderTarget { auth, mapping })
 }
 
-fn build_static_config(raw: ConfigFile, ca_status: CaStatus) -> Result<Arc<StaticConfig>> {
+fn build_static_config(
+    raw: ConfigFile,
+    authority: Option<ca::Authority>,
+    upstream_client: Option<Arc<rustls::ClientConfig>>,
+) -> Result<Arc<StaticConfig>> {
     if raw.server.listen.port() == 0 {
         return Err(Error::Config("server.listen port must be nonzero"));
     }
@@ -154,7 +178,8 @@ fn build_static_config(raw: ConfigFile, ca_status: CaStatus) -> Result<Arc<Stati
         provider_tls: ProviderTlsConfig {
             ca: raw.provider_auth.ca,
             upstream_ca_file: raw.provider_auth.upstream_ca_file,
-            ca_status,
+            authority,
+            upstream_client,
         },
         logging: raw.logging,
         limits: raw.limits,

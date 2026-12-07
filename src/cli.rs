@@ -4,7 +4,7 @@ use clap::{Args, Parser, Subcommand};
 
 use crate::{
     app,
-    config::{ConfigCandidate, check_absolute_path, load_config, runtime::CaStatus},
+    config::{check_absolute_path, load_config},
     diagnostics,
     error::{Error, Result},
 };
@@ -105,10 +105,8 @@ impl Cli {
         match self.command {
             Command::Check { config } => {
                 let candidate = load_config(&config)?;
-                check_stage_support(&candidate)?;
-                println!(
-                    "Configuration passed stage-four static checks; network resources and later-stage features are not checked."
-                );
+                candidate.check_ca_required()?;
+                println!("Configuration passed static checks; network resources are not checked.");
                 Ok(())
             }
             Command::Serve {
@@ -124,13 +122,15 @@ impl Cli {
                 }
                 let candidate = load_config(&config)?;
                 diagnostics::init(&candidate.config().static_config.logging.error)?;
-                check_stage_support(&candidate)?;
+                candidate.check_ca_required()?;
+                if candidate.config().provider_auth.has_targets() {
+                    return Err(Error::Unsupported("Provider HTTPS forwarding"));
+                }
                 app::serve(candidate)
             }
             Command::Ca { config } => {
                 let candidate = load_config(&config)?;
-                candidate.check_ca_creation()?;
-                Err(Error::Unsupported("CA generation"))
+                candidate.create_ca()
             }
             Command::Reload { rpc } => {
                 rpc.endpoint(false)?
@@ -139,20 +139,6 @@ impl Cli {
             }
         }
     }
-}
-
-/// TLS material cannot be validated until the provider authentication stage.
-fn check_stage_support(candidate: &ConfigCandidate) -> Result<()> {
-    candidate.check_ca_required()?;
-    let config = candidate.config();
-    let tls = &config.static_config.provider_tls;
-    if config.provider_auth.has_targets()
-        || tls.upstream_ca_file.is_some()
-        || tls.ca_status == CaStatus::PresentUnverified
-    {
-        return Err(Error::Unsupported("CA and TLS configuration checks"));
-    }
-    Ok(())
 }
 
 // RPC activation is not implemented yet. Reject activation for this process before

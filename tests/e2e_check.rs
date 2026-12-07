@@ -111,4 +111,17 @@ fn check_is_read_only() {
     assert_eq!(fs::read_to_string(&cert).unwrap(), "fictional certificate");
     assert_eq!(fs::read_to_string(&key).unwrap(), "fictional key");
     assert_eq!(fs::read_dir(&project).unwrap().count(), 4);
+
+    fs::remove_file(&cert).unwrap();
+    fs::remove_file(&key).unwrap();
+    assert_eq!(run(&["ca", "--config", config_arg]), Some(0));
+    let original_cert = fs::read(&cert).unwrap();
+    let original_key = fs::read(&key).unwrap();
+    for configured in [&policy_text, &with_target] {
+        fs::write(&policy, configured).unwrap();
+        assert_eq!(run(&["check", "--config", config_arg]), Some(0));
+        assert_eq!(fs::read(&cert).unwrap(), original_cert);
+        assert_eq!(fs::read(&key).unwrap(), original_key);
+    }
+    assert_eq!(fs::read_dir(&project).unwrap().count(), 4);
 }

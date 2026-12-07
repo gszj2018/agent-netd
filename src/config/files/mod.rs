@@ -1,15 +1,21 @@
 //! Read-only file handling and validation for configuration inputs.
 
 use std::{
-    fs::File,
-    io::{self, Read},
+    fs::{self, File, OpenOptions},
+    io::{self, Read, Write},
     path::{Path, PathBuf},
 };
 
-use self::mode::{Protection, check_mode};
+use zeroize::Zeroizing;
+
+use self::mode::{Protection, check_mode, set_create_mode};
 use crate::error::{Error, FileRole, Result};
 
 pub(super) mod mode;
+
+#[cfg(test)]
+#[path = "../../unit_tests/config/files/mod_tests.rs"]
+mod tests;
 
 #[derive(Debug)]
 pub(super) struct OpenedFile {
@@ -72,11 +78,56 @@ pub(super) fn read_text(opened: &mut OpenedFile, limit: usize) -> Result<String>
     String::from_utf8(bytes).map_err(|_| error())
 }
 
+pub(super) fn read_sensitive_text(opened: &mut OpenedFile, limit: usize) -> Result<Zeroizing<String>> {
+    let mut bytes = Zeroizing::new(Vec::new());
+    (&mut opened.file)
+        .take(limit as u64 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| file_error(opened.role, &opened.path))?;
+    if bytes.len() > limit {
+        return Err(Error::Config("configuration or credential file exceeds size limit"));
+    }
+    match String::from_utf8(std::mem::take(&mut *bytes)) {
+        Ok(text) => Ok(Zeroizing::new(text)),
+        Err(error) => {
+            let _invalid_bytes = Zeroizing::new(error.into_bytes());
+            Err(file_error(opened.role, &opened.path))
+        }
+    }
+}
+
 pub(super) fn check_ca_outputs(cert: &Path, key: &Path) -> Result<()> {
-    for (path, protection) in [(cert, Protection::Trusted), (key, Protection::Private)] {
-        if open_optional(FileRole::CaOutput, path, protection)?.is_some() {
-            return Err(Error::Config("CA output already exists; refusing to overwrite"));
+    for path in [cert, key] {
+        match fs::symlink_metadata(path) {
+            Ok(_) => return Err(Error::Config("CA output already exists; refusing to overwrite")),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(_) => return Err(file_error(FileRole::CaOutput, path)),
         }
     }
     Ok(())
+}
+
+pub(super) fn write_ca_output(path: &Path, content: &[u8], protection: Protection, overwrite: bool) -> Result<()> {
+    let mut options = OpenOptions::new();
+    options.write(true);
+    if overwrite {
+        options.create(true).truncate(true);
+    } else {
+        options.create_new(true);
+    }
+    set_create_mode(&mut options, protection);
+    let mut file = options.open(path).map_err(|error| {
+        if error.kind() == io::ErrorKind::AlreadyExists {
+            Error::Config("CA output already exists; refusing to overwrite")
+        } else {
+            file_error(FileRole::CaOutput, path)
+        }
+    })?;
+    file.write_all(content)
+        .and_then(|()| file.sync_all())
+        .map_err(|_| Error::File {
+            role: FileRole::CaOutput,
+            path: path.to_owned(),
+            message: "cannot write",
+        })
 }

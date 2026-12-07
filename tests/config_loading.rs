@@ -7,7 +7,7 @@ use std::{
 use std::os::unix::fs::{PermissionsExt, symlink};
 
 use agent_netd::{
-    config::{load_config, runtime::CaStatus},
+    config::load_config,
     destination::{DomainName, Host},
     error::{Error, FileRole},
 };
@@ -281,7 +281,7 @@ fn rejects_invalid_unix_target_modes() {
         })
     ));
     set_mode(&key, 0o600);
-    assert!(load_config(&fixture.main).is_ok());
+    assert!(matches!(load_config(&fixture.main), Err(Error::Tls(_))));
 }
 
 #[test]
@@ -300,7 +300,7 @@ fn ca_configuration_is_optional_with_required_paths() {
     let candidate = load_config(&fixture.main).unwrap();
     let config = candidate.config();
     assert!(config.static_config.provider_tls.ca.is_none());
-    assert_eq!(config.static_config.provider_tls.ca_status, CaStatus::Absent);
+    assert!(config.static_config.provider_tls.authority.is_none());
     drop(candidate);
     let cert = fixture.root.join("certs/root.pem");
     let key = fixture.root.join("keys/root.key");
@@ -326,7 +326,7 @@ fn ca_configuration_is_optional_with_required_paths() {
     let ca = config.static_config.provider_tls.ca.as_ref().unwrap();
     assert_eq!(ca.cert_file, cert);
     assert_eq!(ca.key_file, key);
-    assert_eq!(config.static_config.provider_tls.ca_status, CaStatus::Absent);
+    assert!(config.static_config.provider_tls.authority.is_none());
     assert!(!cert.parent().unwrap().exists());
     assert!(!key.parent().unwrap().exists());
 }
@@ -350,8 +350,13 @@ fn readonly_inputs_can_share_a_file() {
     let fixture = Fixture::new();
     fs::create_dir(fixture.root.join("certs")).unwrap();
     fs::create_dir(fixture.root.join("keys")).unwrap();
-    let cert = fixture.write("certs/root.pem", "fictional CA certificate", 0o600);
-    fixture.write("keys/root.key", "fictional CA key", 0o600);
+    let key = rcgen::KeyPair::generate().unwrap();
+    let mut params = rcgen::CertificateParams::default();
+    params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Constrained(0));
+    params.key_usages = vec![rcgen::KeyUsagePurpose::KeyCertSign];
+    let certificate = params.self_signed(&key).unwrap();
+    let cert = fixture.write("certs/root.pem", &certificate.pem(), 0o600);
+    fixture.write("keys/root.key", &key.serialize_pem(), 0o600);
     let mut config = fixture.with_ca(fixture.config());
     config["provider_auth"]["upstream_ca_file"] = path_value(&cert);
     fixture.main(&config);

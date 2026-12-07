@@ -44,9 +44,29 @@ fn ca_requires_unused_outputs() {
     assert_eq!(fs::read_dir(&root).unwrap().count(), 2);
 
     write_file(&config, &with_ca);
-    assert_failure("not implemented in this development stage: CA generation", &with_ca);
-    assert!(!cert.exists());
-    assert!(!key.exists());
+    let output = run_cli(&root, &["ca", "--config", "config.yaml"]);
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let created_cert = fs::read_to_string(&cert).unwrap();
+    let created_key = fs::read_to_string(&key).unwrap();
+    #[cfg(unix)]
+    {
+        assert_eq!(fs::metadata(&key).unwrap().permissions().mode() & 0o077, 0);
+        assert_eq!(fs::metadata(&cert).unwrap().permissions().mode() & 0o022, 0);
+    }
+    assert_eq!(
+        run_cli(&root, &["check", "--config", "config.yaml"]).status.code(),
+        Some(0)
+    );
+    assert_failure("CA output already exists; refusing to overwrite", &with_ca);
+    assert_eq!(fs::read_to_string(&cert).unwrap(), created_cert);
+    assert_eq!(fs::read_to_string(&key).unwrap(), created_key);
+    fs::remove_file(&cert).unwrap();
+    fs::remove_file(&key).unwrap();
     assert_eq!(fs::read_dir(&root).unwrap().count(), 2);
 
     for (existing, missing) in [(&cert, &key), (&key, &cert)] {
@@ -60,7 +80,7 @@ fn ca_requires_unused_outputs() {
 
     write_file(&cert, "fictional CA certificate");
     write_file(&key, "fictional CA key");
-    assert_failure("CA output already exists; refusing to overwrite", &with_ca);
+    assert_failure("TLS:", &with_ca);
     assert_eq!(fs::read_to_string(&cert).unwrap(), "fictional CA certificate");
     assert_eq!(fs::read_to_string(&key).unwrap(), "fictional CA key");
     assert_eq!(fs::read_dir(&root).unwrap().count(), 4);
