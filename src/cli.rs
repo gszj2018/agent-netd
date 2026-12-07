@@ -123,9 +123,6 @@ impl Cli {
                 let candidate = load_config(&config)?;
                 diagnostics::init(&candidate.config().static_config.logging.error)?;
                 candidate.check_ca_required()?;
-                if candidate.config().provider_auth.has_targets() {
-                    return Err(Error::Unsupported("Provider HTTPS forwarding"));
-                }
                 app::serve(candidate)
             }
             Command::Ca { config } => {

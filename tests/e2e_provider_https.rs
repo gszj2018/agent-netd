@@ -1,0 +1,343 @@
+use std::{
+    convert::Infallible,
+    fs,
+    path::Path,
+    pin::Pin,
+    sync::Arc,
+    task::{Context, Poll},
+    time::Duration,
+};
+
+use http_body_util::{BodyExt, Full, combinators::UnsyncBoxBody};
+use hyper::{
+    Method, Request, Response, StatusCode,
+    body::{Body, Bytes, Frame, Incoming},
+    header,
+    server::conn::{http1, http2},
+    service::service_fn,
+};
+use hyper_util::rt::{TokioExecutor, TokioIo};
+use rcgen::{BasicConstraints, CertificateParams, CertifiedIssuer, IsCa, KeyPair, KeyUsagePurpose};
+use rustls::{
+    ClientConfig, RootCertStore, ServerConfig,
+    crypto::aws_lc_rs,
+    pki_types::{CertificateDer, PrivatePkcs8KeyDer, ServerName, pem::PemObject},
+};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::TcpListener,
+    sync::mpsc,
+    task::JoinSet,
+    time::timeout,
+};
+use tokio_rustls::{TlsAcceptor, TlsConnector, client::TlsStream};
+
+use support::{config::path_value, socks5::Server};
+
+mod support;
+
+type TestBody = UnsyncBoxBody<Bytes, Infallible>;
+
+struct StreamingBody(mpsc::Receiver<Bytes>);
+
+impl Body for StreamingBody {
+    type Data = Bytes;
+    type Error = Infallible;
+
+    fn poll_frame(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Result<Frame<Bytes>, Infallible>>> {
+        self.0
+            .poll_recv(cx)
+            .map(|item| item.map(|bytes| Ok(Frame::data(bytes))))
+    }
+}
+
+fn full(value: &'static str) -> TestBody {
+    Full::new(Bytes::from_static(value.as_bytes())).boxed_unsync()
+}
+
+fn root_ca() -> CertifiedIssuer<'static, KeyPair> {
+    let mut params = CertificateParams::default();
+    params.is_ca = IsCa::Ca(BasicConstraints::Constrained(0));
+    params.key_usages = vec![KeyUsagePurpose::KeyCertSign];
+    CertifiedIssuer::self_signed(params, KeyPair::generate().unwrap()).unwrap()
+}
+
+fn write_file(root: &Path, name: &str, content: &str) {
+    let path = root.join(name);
+    fs::write(&path, content).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+    }
+}
+
+async fn connect(
+    server: &Server,
+    domain: &'static str,
+    port: u16,
+    root: &Path,
+    h2: bool,
+) -> TlsStream<tokio::net::TcpStream> {
+    let mut stream = server.connect().await;
+    let mut request = vec![5, 1, 0, 5, 1, 0, 3, domain.len() as u8];
+    request.extend(domain.as_bytes());
+    request.extend(port.to_be_bytes());
+    stream.write_all(&request).await.unwrap();
+    let mut reply = [0; 12];
+    stream.read_exact(&mut reply).await.unwrap();
+    assert_eq!(reply, [5, 0, 5, 0, 0, 1, 0, 0, 0, 0, 0, 0]);
+    let mut roots = RootCertStore::empty();
+    roots
+        .add(CertificateDer::from_pem_file(root.join("downstream.crt")).unwrap())
+        .unwrap();
+    let mut config = ClientConfig::builder_with_provider(Arc::new(aws_lc_rs::default_provider()))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    config.alpn_protocols = vec![if h2 { b"h2".to_vec() } else { b"http/1.1".to_vec() }];
+    TlsConnector::from(Arc::new(config))
+        .connect(ServerName::try_from(domain).unwrap(), stream)
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn provider_https_service() {
+    timeout(Duration::from_secs(30), async {
+        for (downstream_h2, upstream_h2, via_socks) in [(false, true, false), (true, false, true)] {
+            let temp = tempfile::tempdir().unwrap();
+            let root = temp.path().canonicalize().unwrap();
+            let downstream = root_ca();
+            let upstream = root_ca();
+            write_file(&root, "downstream.crt", &downstream.pem());
+            write_file(&root, "downstream.key", &downstream.key().serialize_pem());
+            write_file(&root, "upstream.crt", &upstream.pem());
+            write_file(
+                &root,
+                "secrets.yaml",
+                "api_keys: {demo: {value: fictional-api-key}}\nupstream_auths: {}\n",
+            );
+            let domain = if via_socks { "api.example.com" } else { "localhost" };
+            let key = KeyPair::generate().unwrap();
+            let cert = CertificateParams::new(vec![domain.to_owned()])
+                .unwrap()
+                .signed_by(&key, &upstream)
+                .unwrap();
+            let mut tls = ServerConfig::builder_with_provider(Arc::new(aws_lc_rs::default_provider()))
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .with_no_client_auth()
+                .with_single_cert(
+                    vec![cert.der().clone()],
+                    PrivatePkcs8KeyDer::from(key.serialize_der()).into(),
+                )
+                .unwrap();
+            tls.alpn_protocols = vec![if upstream_h2 {
+                b"h2".to_vec()
+            } else {
+                b"http/1.1".to_vec()
+            }];
+            let acceptor = TlsAcceptor::from(Arc::new(tls));
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let socks_port = if via_socks { Some(port) } else { None };
+            let (seen, mut requests) = mpsc::channel(16);
+            let (send_stream, stream_receiver) = mpsc::channel(2);
+            let stream_receiver = Arc::new(tokio::sync::Mutex::new(Some(stream_receiver)));
+            let mut upstream_tasks = JoinSet::new();
+            upstream_tasks.spawn(async move {
+                let mut connections = JoinSet::new();
+                loop {
+                    let (mut tcp, _) = listener.accept().await.unwrap();
+                    let acceptor = acceptor.clone();
+                    let seen = seen.clone();
+                    let stream_receiver = stream_receiver.clone();
+                    connections.spawn(async move {
+                        if via_socks {
+                            let mut greeting = [0; 3];
+                            tcp.read_exact(&mut greeting).await.unwrap();
+                            assert_eq!(greeting, [5, 1, 0]);
+                            tcp.write_all(&[5, 0]).await.unwrap();
+                            let mut request = vec![0; 7 + domain.len()];
+                            tcp.read_exact(&mut request).await.unwrap();
+                            assert_eq!(&request[..5], &[5, 1, 0, 3, domain.len() as u8]);
+                            assert_eq!(&request[5..5 + domain.len()], domain.as_bytes());
+                            assert_eq!(&request[5 + domain.len()..], &port.to_be_bytes());
+                            tcp.write_all(&[5, 0, 0, 1, 127, 0, 0, 1, 0, 0]).await.unwrap();
+                        }
+                        let tls = acceptor.accept(tcp).await.unwrap();
+                        let service = service_fn(move |request: Request<Incoming>| {
+                            let seen = seen.clone();
+                            let stream_receiver = stream_receiver.clone();
+                            async move {
+                                let path = request.uri().path().to_owned();
+                                let credential = request
+                                    .headers()
+                                    .get(if via_socks { "x-api-key" } else { "authorization" })
+                                    .map(|value| value.to_str().unwrap().to_owned());
+                                assert!(!request.headers().contains_key(header::PROXY_AUTHORIZATION));
+                                let bytes = request.into_body().collect().await.unwrap().to_bytes();
+                                seen.send((path.clone(), credential, bytes)).await.unwrap();
+                                let response = if path == "/stream" {
+                                    Response::builder()
+                                        .header(header::CONTENT_TYPE, "text/event-stream")
+                                        .body(
+                                            StreamingBody(stream_receiver.lock().await.take().unwrap()).boxed_unsync(),
+                                        )
+                                        .unwrap()
+                                } else {
+                                    Response::builder()
+                                        .status(StatusCode::ACCEPTED)
+                                        .body(full("response"))
+                                        .unwrap()
+                                };
+                                Ok::<_, Infallible>(response)
+                            }
+                        });
+                        if upstream_h2 {
+                            let _ = http2::Builder::new(TokioExecutor::new())
+                                .serve_connection(TokioIo::new(tls), service)
+                                .await;
+                        } else {
+                            let _ = http1::Builder::new().serve_connection(TokioIo::new(tls), service).await;
+                        }
+                    });
+                }
+            });
+            let server = Server::start(&root, |main, policy| {
+                main["provider_auth"]["ca"]["cert_file"] = path_value(&root.join("downstream.crt"));
+                main["provider_auth"]["ca"]["key_file"] = path_value(&root.join("downstream.key"));
+                main["provider_auth"]["upstream_ca_file"] = path_value(&root.join("upstream.crt"));
+                main["secrets"]["file"] = path_value(&root.join("secrets.yaml"));
+                main["logging"]["error"]["level"] = "trace".into();
+                policy["acl"]["default"] = "allow".into();
+                if let Some(port) = socks_port {
+                    policy["upstream"]["socks"] = format!("127.0.0.1:{port}").into();
+                }
+                policy["provider_auth"]["targets"][domain] = yaml_serde::from_str(if via_socks {
+                    "auth: {kind: header, header: x-api-key}\nmapping: {placeholder: demo}"
+                } else {
+                    "auth: {kind: bearer}\nmapping: {placeholder: demo}"
+                })
+                .unwrap();
+            })
+            .await;
+            let tls = connect(&server, domain, port, &root, downstream_h2).await;
+            let mut client_tasks = JoinSet::new();
+            let authority = format!("{domain}:{port}");
+            let request = |path: &str, credential: Option<&str>| {
+                let mut builder = Request::builder()
+                    .method(Method::POST)
+                    .uri(if downstream_h2 {
+                        format!("https://{authority}{path}")
+                    } else {
+                        path.to_owned()
+                    })
+                    .header(header::HOST, &authority);
+                if let Some(value) = credential {
+                    builder = builder.header(if via_socks { "x-api-key" } else { "authorization" }, value);
+                }
+                builder.body(Full::new(Bytes::from_static(b"payload"))).unwrap()
+            };
+            if downstream_h2 {
+                let (mut sender, connection) =
+                    hyper::client::conn::http2::handshake(TokioExecutor::new(), TokioIo::new(tls))
+                        .await
+                        .unwrap();
+                client_tasks.spawn(async move {
+                    let _ = connection.await;
+                });
+                send_stream.send(Bytes::from_static(b"data: first\n\n")).await.unwrap();
+                let response = sender
+                    .send_request(request("/stream", Some("placeholder")))
+                    .await
+                    .unwrap();
+                assert_eq!(response.status(), StatusCode::OK);
+                let mut body = response.into_body();
+                assert_eq!(
+                    body.frame().await.unwrap().unwrap().into_data().unwrap(),
+                    b"data: first\n\n".as_slice()
+                );
+                let response = sender.send_request(request("/plain", None)).await.unwrap();
+                assert_eq!(response.status(), StatusCode::ACCEPTED);
+                assert_eq!(
+                    response.into_body().collect().await.unwrap().to_bytes(),
+                    b"response".as_slice()
+                );
+                send_stream.send(Bytes::from_static(b"data: last\n\n")).await.unwrap();
+                drop(send_stream);
+                assert_eq!(body.collect().await.unwrap().to_bytes(), b"data: last\n\n".as_slice());
+                let response = sender.send_request(request("/denied", Some("unknown"))).await.unwrap();
+                assert_eq!(response.status(), StatusCode::FORBIDDEN);
+                assert_eq!(
+                    requests.recv().await.unwrap(),
+                    (
+                        "/stream".into(),
+                        Some("fictional-api-key".into()),
+                        Bytes::from_static(b"payload")
+                    )
+                );
+                assert_eq!(
+                    requests.recv().await.unwrap(),
+                    ("/plain".into(), None, Bytes::from_static(b"payload"))
+                );
+            } else {
+                let (mut sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(tls)).await.unwrap();
+                client_tasks.spawn(async move {
+                    let _ = connection.await;
+                });
+                for (value, expected) in [
+                    (Some("Bearer placeholder"), Some("Bearer fictional-api-key")),
+                    (None, None),
+                ] {
+                    sender.ready().await.unwrap();
+                    let response = sender.send_request(request("/plain", value)).await.unwrap();
+                    assert_eq!(response.status(), StatusCode::ACCEPTED);
+                    assert_eq!(
+                        response.into_body().collect().await.unwrap().to_bytes(),
+                        b"response".as_slice()
+                    );
+                    assert_eq!(
+                        requests.recv().await.unwrap(),
+                        (
+                            "/plain".into(),
+                            expected.map(str::to_owned),
+                            Bytes::from_static(b"payload")
+                        )
+                    );
+                }
+                sender.ready().await.unwrap();
+                let response = sender
+                    .send_request(request("/denied", Some("Bearer unknown")))
+                    .await
+                    .unwrap();
+                assert_eq!(response.status(), StatusCode::FORBIDDEN);
+            }
+            assert!(requests.try_recv().is_err());
+            client_tasks.shutdown().await;
+            timeout(Duration::from_secs(5), async {
+                loop {
+                    let records = server.records();
+                    if records.iter().any(|record| record["event"] == "end") {
+                        assert_eq!(records.iter().filter(|r| r["event"] == "http_decision").count(), 3);
+                        assert_eq!(records.iter().filter(|r| r["event"] == "http_end").count(), 3);
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .unwrap();
+            for path in [&server.stdout, &server.stderr] {
+                let text = fs::read_to_string(path).unwrap();
+                assert!(!text.contains("fictional-api-key"));
+                assert!(!text.contains("placeholder"));
+            }
+            upstream_tasks.shutdown().await;
+        }
+    })
+    .await
+    .unwrap();
+}

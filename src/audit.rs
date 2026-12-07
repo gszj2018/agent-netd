@@ -64,6 +64,9 @@ pub enum Outcome {
     IoError,
     Shutdown,
     ResourceLimit,
+    TlsError,
+    HttpError,
+    Cancelled,
 }
 
 #[derive(Clone, Copy, Serialize)]
@@ -99,6 +102,24 @@ pub enum Event {
         route: Option<Route>,
         result: Outcome,
         bytes: usize,
+    },
+    HttpDecision {
+        request_id: u64,
+        target: Target,
+        route: Route,
+        allowed: bool,
+        result: Option<Outcome>,
+    },
+    HttpResponse {
+        request_id: u64,
+        status: u16,
+        result: Outcome,
+    },
+    HttpEnd {
+        request_id: u64,
+        status: Option<u16>,
+        result: Outcome,
+        duration_ms: u128,
     },
     End {
         command: Option<Command>,

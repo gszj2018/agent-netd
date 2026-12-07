@@ -161,6 +161,9 @@ impl Limits {
         if self.max_udp_associations as usize > tokio::sync::Semaphore::MAX_PERMITS {
             return Err(Error::Config("UDP association limit exceeds semaphore capacity"));
         }
+        if self.max_http_streams_per_connection as usize > tokio::sync::Semaphore::MAX_PERMITS {
+            return Err(Error::Config("HTTP concurrency limit exceeds semaphore capacity"));
+        }
         Ok(())
     }
 }

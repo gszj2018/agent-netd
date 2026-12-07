@@ -18,6 +18,7 @@ mod tests;
 #[serde(rename_all = "snake_case")]
 pub enum RelayMode {
     TransparentTcp,
+    ProviderHttps,
 }
 
 #[derive(Default, Debug, serde::Serialize)]

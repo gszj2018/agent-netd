@@ -1,0 +1,277 @@
+//! A single authorized Provider HTTP session and its upstream client.
+
+use std::{
+    convert::Infallible,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
+};
+
+use hyper::{
+    Request, Response, StatusCode, Version,
+    body::Incoming,
+    server::conn::{http1, http2},
+    service::service_fn,
+};
+use hyper_util::rt::TokioIo;
+use rustls::ServerConfig;
+use tokio::{
+    net::TcpStream,
+    sync::{Semaphore, mpsc},
+};
+use tokio_rustls::TlsAcceptor;
+
+use crate::{
+    audit::{AuditLog, Event, Outcome, SessionContext, Target},
+    config::runtime::RuntimeConfig,
+    destination::{Destination, Host},
+    outbound,
+    relay::TransferStats,
+};
+
+use super::{
+    body::{Completion, ProxyBody, RequestGuard},
+    connector::{self, HttpsClient},
+    executor::Tasks,
+    http::{prepare_request, prepare_response},
+};
+
+pub(crate) struct ProviderSession {
+    tasks: Tasks,
+    completed: mpsc::UnboundedReceiver<Completion>,
+    pending_completion: Option<Completion>,
+    state: Arc<State>,
+}
+
+struct State {
+    context: SessionContext,
+    config: Arc<RuntimeConfig>,
+    target: Destination,
+    audit: AuditLog,
+    client: HttpsClient,
+    next_id: AtomicU64,
+    slots: Arc<Semaphore>,
+    completed: mpsc::UnboundedSender<Completion>,
+    sent: Arc<AtomicU64>,
+    received: Arc<AtomicU64>,
+}
+
+impl ProviderSession {
+    pub(crate) fn new(
+        config: Arc<RuntimeConfig>,
+        target: Destination,
+        context: SessionContext,
+        audit: AuditLog,
+    ) -> Self {
+        let tasks = Tasks::new();
+        let client = connector::client(config.clone(), target.clone(), tasks.executor());
+        let slots = Arc::new(Semaphore::new(
+            config.static_config.limits.max_http_streams_per_connection as usize,
+        ));
+        let (sender, completed) = mpsc::unbounded_channel();
+        Self {
+            tasks,
+            completed,
+            pending_completion: None,
+            state: Arc::new(State {
+                context,
+                config,
+                target,
+                audit,
+                client,
+                next_id: AtomicU64::new(0),
+                slots,
+                completed: sender,
+                sent: Arc::new(AtomicU64::new(0)),
+                received: Arc::new(AtomicU64::new(0)),
+            }),
+        }
+    }
+
+    pub(crate) async fn run(&mut self, client: &mut TcpStream, server: Arc<ServerConfig>) -> Outcome {
+        let tls = match TlsAcceptor::from(server).accept(client).await {
+            Ok(tls) => tls,
+            Err(_) => {
+                tracing::debug!(
+                    session_id = self.state.context.session_id,
+                    "Provider TLS handshake failed"
+                );
+                return Outcome::TlsError;
+            }
+        };
+        let h2 = tls.get_ref().1.alpn_protocol() == Some(b"h2");
+        let io = TokioIo::new(tls);
+        let state = self.state.clone();
+        let service = service_fn(move |request| {
+            let state = state.clone();
+            async move { Ok::<_, Infallible>(state.handle(request).await) }
+        });
+        let limits = &self.state.config.static_config.limits;
+        let connection = async {
+            if h2 {
+                http2::Builder::new(self.tasks.executor())
+                    .max_concurrent_streams(limits.max_http_streams_per_connection)
+                    .max_header_list_size(limits.max_http_header_bytes)
+                    .serve_connection(io, service)
+                    .await
+            } else {
+                http1::Builder::new()
+                    .header_read_timeout(None)
+                    .max_header_size(limits.max_http_header_bytes as usize)
+                    .serve_connection(io, service)
+                    .await
+            }
+        };
+        tokio::pin!(connection);
+        loop {
+            tokio::select! {
+                result = &mut connection => return if result.is_ok() { Outcome::Completed } else {
+                    tracing::debug!(session_id = self.state.context.session_id, "Provider HTTP connection failed");
+                    Outcome::HttpError
+                },
+                Some(completion) = self.completed.recv() => {
+                    let pending = self.pending_completion.insert(completion);
+                    self.state.audit.record(self.state.context, pending.event(false)).await;
+                    self.pending_completion = None;
+                }
+            }
+        }
+    }
+
+    pub(crate) async fn finish(mut self, stats: &mut TransferStats, outcome: Outcome) {
+        self.tasks.shutdown().await;
+        let shutdown = matches!(outcome, Outcome::Shutdown);
+        if let Some(completion) = self.pending_completion.take() {
+            self.state
+                .audit
+                .record(self.state.context, completion.event(shutdown))
+                .await;
+        }
+        while let Ok(completion) = self.completed.try_recv() {
+            self.state
+                .audit
+                .record(self.state.context, completion.event(shutdown))
+                .await;
+        }
+        stats.client_to_target = self.state.sent.load(Ordering::Relaxed);
+        stats.target_to_client = self.state.received.load(Ordering::Relaxed);
+    }
+}
+
+impl State {
+    async fn handle(&self, mut request: Request<Incoming>) -> Response<ProxyBody> {
+        let version = request.version();
+        // Completed records retain their permits until the session drains them,
+        // bounding the completion queue even during audit backpressure.
+        let permit = self
+            .slots
+            .clone()
+            .acquire_owned()
+            .await
+            .expect("session semaphore is never closed");
+        let Ok(previous) = self
+            .next_id
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
+        else {
+            return error_response(StatusCode::SERVICE_UNAVAILABLE, version);
+        };
+        let mut guard = RequestGuard::new(previous + 1, self.completed.clone(), permit);
+        let Host::Domain(domain) = &self.target.host else {
+            unreachable!()
+        };
+        let provider = self
+            .config
+            .provider_auth
+            .target(domain)
+            .expect("authorized Provider destination");
+        let max_header_bytes = self.config.static_config.limits.max_http_header_bytes;
+        let validation = prepare_request(&mut request, &self.target, provider, max_header_bytes);
+        let rejection = validation.err().map(|status| {
+            let outcome = if status == StatusCode::FORBIDDEN {
+                Outcome::Denied
+            } else {
+                Outcome::InvalidRequest
+            };
+            (status, outcome)
+        });
+        let logged = self
+            .audit
+            .record(
+                self.context,
+                Event::HttpDecision {
+                    request_id: guard.id,
+                    target: Target::new(&self.target.host, self.target.port.get()),
+                    route: outbound::select_route(&self.config.upstream, &self.target.host).kind(),
+                    allowed: rejection.is_none(),
+                    result: rejection.map(|(_, result)| result),
+                },
+            )
+            .await;
+        if let Some((status, result)) = rejection {
+            return self.fail(guard, status, version, result).await;
+        }
+        if !logged || !self.audit.is_available() {
+            return self
+                .fail(
+                    guard,
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    version,
+                    Outcome::AuditUnavailable,
+                )
+                .await;
+        }
+        let request = request.map(|body| ProxyBody::incoming(body, self.sent.clone(), None));
+        let mut response = match self.client.request(request).await {
+            Ok(response) => response,
+            Err(error) => {
+                let outcome = if error.is_connect() {
+                    Outcome::ConnectFailed
+                } else {
+                    Outcome::HttpError
+                };
+                tracing::debug!(session_id = self.context.session_id, request_id = guard.id, result = ?outcome, "Provider upstream request failed");
+                return self.fail(guard, StatusCode::BAD_GATEWAY, version, outcome).await;
+            }
+        };
+        if let Err(status) = prepare_response(&mut response, version, max_header_bytes) {
+            return self.fail(guard, status, version, Outcome::HttpError).await;
+        }
+        guard.status = Some(response.status().as_u16());
+        self.response_event(&guard, Outcome::Completed).await;
+        response.map(|body| ProxyBody::incoming(body, self.received.clone(), Some(guard)))
+    }
+
+    async fn response_event(&self, guard: &RequestGuard, result: Outcome) {
+        self.audit
+            .record(
+                self.context,
+                Event::HttpResponse {
+                    request_id: guard.id,
+                    status: guard.status.unwrap(),
+                    result,
+                },
+            )
+            .await;
+    }
+
+    async fn fail(
+        &self,
+        mut guard: RequestGuard,
+        status: StatusCode,
+        version: Version,
+        result: Outcome,
+    ) -> Response<ProxyBody> {
+        guard.status = Some(status.as_u16());
+        self.response_event(&guard, result).await;
+        guard.finish(result);
+        error_response(status, version)
+    }
+}
+
+fn error_response(status: StatusCode, version: Version) -> Response<ProxyBody> {
+    let mut response = Response::new(ProxyBody::empty());
+    *response.status_mut() = status;
+    *response.version_mut() = version;
+    response
+}

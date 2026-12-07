@@ -1,3 +1,9 @@
+use tracing_subscriber::{
+    filter::{LevelFilter, filter_fn},
+    layer::SubscriberExt,
+    util::SubscriberInitExt,
+};
+
 use crate::{
     config::runtime::{ErrorLogConfig, LogFormat, LogLevel},
     error::{Error, Result},
@@ -16,13 +22,17 @@ impl From<LogLevel> for tracing::Level {
 }
 
 pub(crate) fn init(config: &ErrorLogConfig) -> Result<()> {
-    let builder = tracing_subscriber::fmt()
+    // Dependency diagnostics can contain unredacted HTTP fields and TLS data.
+    // Only project-owned, explicitly structured events may reach stderr.
+    let subscriber = tracing_subscriber::registry()
+        .with(LevelFilter::from_level(tracing::Level::from(config.level)))
+        .with(filter_fn(|metadata| metadata.target().starts_with("agent_netd::")));
+    let layer = tracing_subscriber::fmt::layer()
         .with_writer(std::io::stderr)
-        .with_ansi(false)
-        .with_max_level(tracing::Level::from(config.level));
+        .with_ansi(false);
     match config.format {
-        LogFormat::Text => builder.try_init(),
-        LogFormat::Json => builder.json().try_init(),
+        LogFormat::Text => subscriber.with(layer).try_init(),
+        LogFormat::Json => subscriber.with(layer.json()).try_init(),
     }
     .map_err(|_| Error::Diagnostics)
 }

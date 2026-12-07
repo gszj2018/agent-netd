@@ -10,8 +10,9 @@ use tokio::{
 use crate::{
     audit::{AuditLog, Event, Outcome, SessionContext, Target},
     config::runtime::RuntimeConfig,
-    destination::{Destination, Endpoint},
+    destination::{Destination, Endpoint, Host},
     outbound::{self, ConnectError, SelectedRoute},
+    provider_auth::session::ProviderSession,
     relay::{self, RelayMode, TransferStats},
 };
 
@@ -49,6 +50,7 @@ pub async fn serve(
         command: None,
         target: None,
         stats: TransferStats::default(),
+        provider: None,
     };
     let outcome = tokio::select! {
         biased;
@@ -56,6 +58,9 @@ pub async fn serve(
         outcome = session.run(&mut client, &audit, &udp_slots) => outcome,
     };
     drop(client);
+    if let Some(provider) = session.provider.take() {
+        provider.finish(&mut session.stats, outcome).await;
+    }
     audit
         .record(
             context,
@@ -76,6 +81,7 @@ struct Session {
     command: Option<Command>,
     target: Option<Target>,
     stats: TransferStats,
+    provider: Option<ProviderSession>,
 }
 
 impl Session {
@@ -118,6 +124,10 @@ impl Session {
                 .await;
         };
         let acl = self.config.acl.decide(&target.host);
+        let provider_domain = match &target.host {
+            Host::Domain(domain) if acl.allowed && self.config.provider_auth.target(domain).is_some() => Some(domain),
+            _ => None,
+        };
         let route = acl
             .allowed
             .then(|| outbound::select_route(&self.config.upstream, &target.host));
@@ -128,7 +138,11 @@ impl Session {
                     command: request.command,
                     target: Target::new(&target.host, target.port.get()),
                     acl,
-                    mode: acl.allowed.then_some(RelayMode::TransparentTcp),
+                    mode: acl.allowed.then_some(if provider_domain.is_some() {
+                        RelayMode::ProviderHttps
+                    } else {
+                        RelayMode::TransparentTcp
+                    }),
                     route: route.map(SelectedRoute::kind),
                 },
             )
@@ -140,6 +154,28 @@ impl Session {
             return self
                 .reject(client, Reply::GeneralFailure, Outcome::AuditUnavailable)
                 .await;
+        }
+
+        if let Some(domain) = provider_domain {
+            let tls = &self.config.static_config.provider_tls;
+            let (Some(authority), Some(_)) = (&tls.authority, &tls.upstream_client) else {
+                return self.reject(client, Reply::GeneralFailure, Outcome::TlsError).await;
+            };
+            let server = match authority.server_config(domain).await {
+                Ok(server) => server,
+                Err(_) => return self.reject(client, Reply::GeneralFailure, Outcome::TlsError).await,
+            };
+            if let Err(error) = send_reply(client, Reply::Succeeded, None).await {
+                self.diagnose_io("reply", &error);
+                return Outcome::IoError;
+            }
+            let provider = self.provider.insert(ProviderSession::new(
+                self.config.clone(),
+                target,
+                self.context,
+                audit.clone(),
+            ));
+            return provider.run(client, server).await;
         }
 
         let connected = match outbound::connect(&target, route).await {

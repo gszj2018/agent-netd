@@ -7,7 +7,16 @@ use rustls_platform_verifier::Verifier;
 
 use crate::error::{Error, Result};
 
+mod body;
 pub mod ca;
+mod connector;
+mod executor;
+mod http;
+pub(crate) mod session;
+
+#[cfg(all(test, target_os = "linux"))]
+#[path = "../unit_tests/provider_auth/mod_tests.rs"]
+mod tests;
 
 pub(crate) fn upstream_config(roots: Vec<CertificateDer<'static>>) -> Result<Arc<ClientConfig>> {
     // Validate administrator-supplied certificates consistently before handing
