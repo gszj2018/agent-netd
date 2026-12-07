@@ -63,6 +63,14 @@ pub enum Outcome {
     AuditUnavailable,
     IoError,
     Shutdown,
+    ResourceLimit,
+}
+
+#[derive(Clone, Copy, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UdpDirection {
+    Request,
+    Response,
 }
 
 #[derive(Serialize)]
@@ -74,6 +82,23 @@ pub enum Event {
         acl: AccessDecision,
         mode: Option<RelayMode>,
         route: Option<Route>,
+    },
+    UdpAssociation {
+        bound: SocketAddr,
+    },
+    UdpDecision {
+        request_id: u64,
+        target: Target,
+        acl: AccessDecision,
+        route: Option<Route>,
+    },
+    UdpDatagram {
+        request_id: Option<u64>,
+        direction: UdpDirection,
+        target: Option<Target>,
+        route: Option<Route>,
+        result: Outcome,
+        bytes: usize,
     },
     End {
         command: Option<Command>,

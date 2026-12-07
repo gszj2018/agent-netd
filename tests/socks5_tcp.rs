@@ -2,13 +2,14 @@ use std::{
     fs,
     io::{self, Write},
     net::SocketAddr,
+    sync::Arc,
     time::Duration,
 };
 
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream},
-    sync::watch,
+    sync::{Semaphore, watch},
     time::timeout,
 };
 
@@ -164,7 +165,17 @@ async fn audit_failure_prevents_new_connections_without_interrupting_existing_re
             client: peer,
         };
         let session_audit = audit.for_session(config.static_config.logging.access.enabled);
-        let existing = tokio::spawn(serve(stream, context, config.clone(), session_audit, stop.clone()));
+        let udp_slots = Arc::new(Semaphore::new(
+            config.static_config.limits.max_udp_associations as usize,
+        ));
+        let existing = tokio::spawn(serve(
+            stream,
+            context,
+            config.clone(),
+            session_audit,
+            stop.clone(),
+            udp_slots.clone(),
+        ));
         assert_eq!(request(&mut client, target_address).await, 0);
         let (mut upstream, _) = target.accept().await.unwrap();
 
@@ -192,7 +203,7 @@ async fn audit_failure_prevents_new_connections_without_interrupting_existing_re
             client: peer,
         };
         let session_audit = audit.for_session(config.static_config.logging.access.enabled);
-        let rejected = tokio::spawn(serve(stream, context, config, session_audit, stop));
+        let rejected = tokio::spawn(serve(stream, context, config, session_audit, stop, udp_slots));
         assert_eq!(request(&mut rejected_client, target_address).await, 1);
         rejected.await.unwrap();
         assert!(timeout(Duration::from_millis(100), target.accept()).await.is_err());

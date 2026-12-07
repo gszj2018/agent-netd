@@ -162,6 +162,9 @@ impl Limits {
         if counts.contains(&0) || self.max_http_header_bytes == 0 {
             return Err(Error::Config("limits must be positive"));
         }
+        if self.max_udp_associations as usize > tokio::sync::Semaphore::MAX_PERMITS {
+            return Err(Error::Config("UDP association limit exceeds semaphore capacity"));
+        }
         Ok(())
     }
 }

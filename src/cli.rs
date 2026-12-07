@@ -107,7 +107,7 @@ impl Cli {
                 let candidate = load_config(&config)?;
                 check_stage_support(&candidate)?;
                 println!(
-                    "Configuration passed stage-three static checks; network resources and later-stage features are not checked."
+                    "Configuration passed stage-four static checks; network resources and later-stage features are not checked."
                 );
                 Ok(())
             }
@@ -124,7 +124,7 @@ impl Cli {
                 }
                 let candidate = load_config(&config)?;
                 diagnostics::init(&candidate.config().static_config.logging.error)?;
-                check_serve_support(&candidate)?;
+                check_stage_support(&candidate)?;
                 app::serve(candidate)
             }
             Command::Ca { config } => {
@@ -151,14 +151,6 @@ fn check_stage_support(candidate: &ConfigCandidate) -> Result<()> {
         || tls.ca_status == CaStatus::PresentUnverified
     {
         return Err(Error::Unsupported("CA and TLS configuration checks"));
-    }
-    Ok(())
-}
-
-fn check_serve_support(candidate: &ConfigCandidate) -> Result<()> {
-    check_stage_support(candidate)?;
-    if candidate.config().udp_enabled {
-        return Err(Error::Unsupported("UDP ASSOCIATE"));
     }
     Ok(())
 }

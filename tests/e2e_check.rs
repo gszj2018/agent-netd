@@ -37,7 +37,7 @@ fn check_is_read_only() {
     assert_eq!(fs::read_to_string(&config).unwrap(), text);
     assert_eq!(fs::read_to_string(&policy).unwrap(), policy_text);
 
-    // Later-stage features must fail before any listener or audit initialization.
+    // Reserve the configured port to establish that check does not listen.
     let reservation = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let listen = reservation.local_addr().unwrap().to_string();
     let mut service_config = main.clone();
@@ -46,10 +46,9 @@ fn check_is_read_only() {
     let mut udp_policy = initial_policy.clone();
     udp_policy["udp"]["enabled"] = true.into();
     fs::write(&policy, yaml_text(&udp_policy)).unwrap();
-    let output = run_cli(&root, &["serve", "--config", config_arg]);
-    assert_eq!(output.status.code(), Some(1));
-    assert!(String::from_utf8_lossy(&output.stderr).contains("UDP ASSOCIATE"));
-    assert!(output.stdout.is_empty());
+    // UDP is now supported; check still validates configuration without binding sockets.
+    assert_eq!(run(&["check", "--config", config_arg]), Some(0));
+    assert_eq!(fs::read_to_string(&policy).unwrap(), yaml_text(&udp_policy));
 
     // A configured upstream is accepted by static checks without connecting to it.
     let mut with_upstream = initial_policy.clone();

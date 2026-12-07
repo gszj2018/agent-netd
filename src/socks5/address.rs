@@ -23,36 +23,43 @@ impl From<io::Error> for AddressError {
 }
 
 pub(crate) async fn read_address(stream: &mut (impl AsyncRead + Unpin), atyp: u8) -> Result<Endpoint, AddressError> {
-    let host = match atyp {
-        1 => {
-            let mut address = [0; 4];
-            stream.read_exact(&mut address).await?;
-            Host::Ip(Ipv4Addr::from(address).into())
-        }
-        4 => {
-            let mut address = [0; 16];
-            stream.read_exact(&mut address).await?;
-            Host::Ip(Ipv6Addr::from(address).into())
-        }
+    let mut bytes = [0; MAX_ADDRESS_LEN];
+    bytes[0] = atyp;
+    let (start, end) = match atyp {
+        1 => (1, 7),
+        4 => (1, 19),
         3 => {
-            let length = usize::from(stream.read_u8().await?);
-            let mut address = [0; 255];
-            stream.read_exact(&mut address[..length]).await?;
-            // Consume the port even for an invalid name before reporting an invalid address.
-            let port = stream.read_u16().await?;
-            let domain = std::str::from_utf8(&address[..length])
-                .ok()
-                .and_then(|name| DomainName::parse(name).ok())
-                .ok_or(AddressError::Invalid)?;
-            return Ok(Endpoint {
-                host: Host::Domain(domain),
-                port,
-            });
+            bytes[1] = stream.read_u8().await?;
+            (2, 4 + usize::from(bytes[1]))
         }
         _ => return Err(AddressError::Invalid),
     };
-    let port = stream.read_u16().await?;
-    Ok(Endpoint { host, port })
+    stream.read_exact(&mut bytes[start..end]).await?;
+    decode_address(&bytes[..end])
+        .map(|(endpoint, _)| endpoint)
+        .ok_or(AddressError::Invalid)
+}
+
+/// Decode one complete address, leaving any subsequent payload untouched.
+pub(crate) fn decode_address(bytes: &[u8]) -> Option<(Endpoint, usize)> {
+    let (host, end) = match *bytes.first()? {
+        1 => (
+            Host::Ip(Ipv4Addr::from(<[u8; 4]>::try_from(bytes.get(1..5)?).ok()?).into()),
+            5,
+        ),
+        4 => (
+            Host::Ip(Ipv6Addr::from(<[u8; 16]>::try_from(bytes.get(1..17)?).ok()?).into()),
+            17,
+        ),
+        3 => {
+            let end = 2 + usize::from(*bytes.get(1)?);
+            let name = std::str::from_utf8(bytes.get(2..end)?).ok()?;
+            (Host::Domain(DomainName::parse(name).ok()?), end)
+        }
+        _ => return None,
+    };
+    let port = u16::from_be_bytes(bytes.get(end..end + 2)?.try_into().ok()?);
+    Some((Endpoint { host, port }, end + 2))
 }
 
 /// Encode ATYP, address and port into a buffer of at least MAX_ADDRESS_LEN bytes.

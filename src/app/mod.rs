@@ -2,7 +2,13 @@
 
 use std::{io, sync::Arc};
 
-use tokio::{net::TcpListener, runtime, sync::watch, task::JoinSet, time::Instant};
+use tokio::{
+    net::TcpListener,
+    runtime,
+    sync::{Semaphore, watch},
+    task::JoinSet,
+    time::Instant,
+};
 
 use crate::{
     audit::{AuditLog, SessionContext},
@@ -56,6 +62,9 @@ async fn run(
     mut signals: ShutdownSignals,
 ) -> Result<()> {
     let max_connections = config.static_config.limits.max_connections as usize;
+    let udp_slots = Arc::new(Semaphore::new(
+        config.static_config.limits.max_udp_associations as usize,
+    ));
     let (force_stop, stop_receiver) = watch::channel(false);
     let mut sessions = JoinSet::new();
     let mut session_id = 0u64;
@@ -88,7 +97,7 @@ async fn run(
                         session_id = next_id;
                         let context = SessionContext { session_id, generation: config.generation, client: peer };
                         let session_audit = audit.for_session(config.static_config.logging.access.enabled);
-                        sessions.spawn(socks5::serve(client, context, config.clone(), session_audit, stop_receiver.clone()));
+                        sessions.spawn(socks5::serve(client, context, config.clone(), session_audit, stop_receiver.clone(), udp_slots.clone()));
                     }
                     Err(source) => match classify_accept_error(&source) {
                         AcceptErrorAction::Retry => continue,

@@ -8,6 +8,8 @@ use std::{
 
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf, copy_bidirectional};
 
+pub(crate) mod udp;
+
 #[cfg(test)]
 #[path = "../unit_tests/relay/mod_tests.rs"]
 mod tests;

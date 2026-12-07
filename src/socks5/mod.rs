@@ -1,13 +1,16 @@
-//! Downstream session lifecycle and CONNECT dispatch.
+//! Downstream session lifecycle and command dispatch.
 
 use std::{sync::Arc, time::Instant};
 
-use tokio::{net::TcpStream, sync::watch};
+use tokio::{
+    net::TcpStream,
+    sync::{Semaphore, watch},
+};
 
 use crate::{
     audit::{AuditLog, Event, Outcome, SessionContext, Target},
     config::runtime::RuntimeConfig,
-    destination::Destination,
+    destination::{Destination, Endpoint},
     outbound::{self, ConnectError, SelectedRoute},
     relay::{self, RelayMode, TransferStats},
 };
@@ -20,6 +23,7 @@ use self::{
 pub(crate) mod address;
 mod protocol;
 pub mod reply;
+pub(crate) mod udp;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -36,6 +40,7 @@ pub async fn serve(
     config: Arc<RuntimeConfig>,
     audit: AuditLog,
     mut force_stop: watch::Receiver<bool>,
+    udp_slots: Arc<Semaphore>,
 ) {
     let start = Instant::now();
     let mut session = Session {
@@ -48,7 +53,7 @@ pub async fn serve(
     let outcome = tokio::select! {
         biased;
         _ = force_stop.wait_for(|stop| *stop) => Outcome::Shutdown,
-        outcome = session.run(&mut client, &audit) => outcome,
+        outcome = session.run(&mut client, &audit, &udp_slots) => outcome,
     };
     drop(client);
     audit
@@ -74,7 +79,7 @@ struct Session {
 }
 
 impl Session {
-    async fn run(&mut self, client: &mut TcpStream, audit: &AuditLog) -> Outcome {
+    async fn run(&mut self, client: &mut TcpStream, audit: &AuditLog, udp_slots: &Semaphore) -> Outcome {
         let request = match handshake(client).await {
             Ok(request) => request,
             Err(HandshakeError::NoAcceptableMethod) => return Outcome::NoAcceptableMethod,
@@ -89,6 +94,19 @@ impl Session {
         };
         self.command = Some(request.command);
         self.target = Some(Target::new(&request.host, request.port));
+        if request.command == Command::UdpAssociate && self.config.udp_enabled {
+            return self
+                .associate(
+                    client,
+                    audit,
+                    udp_slots,
+                    Endpoint {
+                        host: request.host,
+                        port: request.port,
+                    },
+                )
+                .await;
+        }
         if request.command != Command::Connect {
             return self
                 .reject(client, Reply::CommandNotSupported, Outcome::UnsupportedCommand)
@@ -148,6 +166,53 @@ impl Session {
                 Outcome::IoError
             }
         }
+    }
+
+    async fn associate(
+        &mut self,
+        client: &mut TcpStream,
+        audit: &AuditLog,
+        slots: &Semaphore,
+        request: Endpoint,
+    ) -> Outcome {
+        let Some(source) = relay::udp::client_source(self.context.client, &request) else {
+            return self.reject(client, Reply::NotAllowed, Outcome::InvalidRequest).await;
+        };
+        let Ok(_permit) = slots.try_acquire() else {
+            return self.reject(client, Reply::GeneralFailure, Outcome::ResourceLimit).await;
+        };
+        if !audit.is_available() {
+            return self
+                .reject(client, Reply::GeneralFailure, Outcome::AuditUnavailable)
+                .await;
+        }
+        let association = async { relay::udp::Association::bind(client.local_addr()?, source).await }.await;
+        let association = match association {
+            Ok(association) => association,
+            Err(error) => {
+                self.diagnose_io("udp_bind", &error);
+                return self.reject(client, Reply::from_io(&error), Outcome::IoError).await;
+            }
+        };
+        let bound = match association.bound() {
+            Ok(bound) => bound,
+            Err(error) => {
+                self.diagnose_io("udp_bound", &error);
+                return self.reject(client, Reply::GeneralFailure, Outcome::IoError).await;
+            }
+        };
+        if !audit.record(self.context, Event::UdpAssociation { bound }).await || !audit.is_available() {
+            return self
+                .reject(client, Reply::GeneralFailure, Outcome::AuditUnavailable)
+                .await;
+        }
+        if let Err(error) = send_reply(client, Reply::Succeeded, Some(&bound.into())).await {
+            self.diagnose_io("udp_reply", &error);
+            return Outcome::IoError;
+        }
+        association
+            .run(client, &self.config, self.context, audit, &mut self.stats)
+            .await
     }
 
     async fn reject(&self, client: &mut TcpStream, reply: Reply, outcome: Outcome) -> Outcome {

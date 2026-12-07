@@ -10,6 +10,7 @@ use crate::{
     socks5::reply::Reply,
 };
 
+pub(crate) mod udp;
 mod upstream;
 
 #[cfg(test)]

@@ -74,6 +74,38 @@ async fn connects_with_both_methods_and_all_address_types_without_reading_payloa
 }
 
 #[tokio::test]
+async fn authenticated_udp_associate_uses_the_same_negotiation_and_reply_framing() {
+    timeout(Duration::from_secs(2), async {
+        let (mut client, mut server) = duplex(1024);
+        let auth = credentials();
+        let source = Endpoint::from("[::]:0".parse::<std::net::SocketAddr>().unwrap());
+        let peer = async {
+            let mut greeting = [0; 3];
+            server.read_exact(&mut greeting).await.unwrap();
+            assert_eq!(greeting, [5, 1, 2]);
+            server.write_all(&[5, 2]).await.unwrap();
+            let expected = b"\x01\x09mock-user\x0dmock-password";
+            let mut packet = vec![0; expected.len()];
+            server.read_exact(&mut packet).await.unwrap();
+            assert_eq!(packet, expected);
+            server.write_all(&[1, 0]).await.unwrap();
+            let mut request = [0; 22];
+            server.read_exact(&mut request).await.unwrap();
+            assert_eq!(&request[..4], &[5, 3, 0, 4]);
+            assert_eq!(&request[4..], &[0; 18]);
+            server.write_all(&[5, 0, 0, 1, 127, 0, 0, 1, 0x12, 0x34]).await.unwrap();
+        };
+        let (result, ()) = tokio::join!(associate(&mut client, &source, Some(&auth)), peer);
+        assert_eq!(
+            result.unwrap(),
+            Endpoint::from("127.0.0.1:4660".parse::<std::net::SocketAddr>().unwrap())
+        );
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
 async fn rejects_wrong_method_or_authentication_failure_without_sending_connect() {
     for (authenticated, selection, auth_response) in [
         (false, [5, 2], None),

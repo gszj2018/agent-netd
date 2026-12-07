@@ -23,15 +23,33 @@ pub(super) async fn connect(
     auth: Option<&UpstreamAuth>,
 ) -> Result<Endpoint, ConnectError> {
     negotiate(stream, auth).await?;
+    request_command(stream, 1, &target.host, target.port.get()).await
+}
+
+pub(super) async fn associate(
+    stream: &mut (impl AsyncRead + AsyncWrite + Unpin),
+    source: &Endpoint,
+    auth: Option<&UpstreamAuth>,
+) -> Result<Endpoint, ConnectError> {
+    negotiate(stream, auth).await?;
+    request_command(stream, 3, &source.host, source.port).await
+}
+
+async fn request_command(
+    stream: &mut (impl AsyncRead + AsyncWrite + Unpin),
+    command: u8,
+    host: &crate::destination::Host,
+    port: u16,
+) -> Result<Endpoint, ConnectError> {
     let mut request = [0; 3 + MAX_ADDRESS_LEN];
-    request[..3].copy_from_slice(&[5, 1, 0]);
-    let length = encode_address(&target.host, target.port.get(), &mut request[3..]);
+    request[..3].copy_from_slice(&[5, command, 0]);
+    let length = encode_address(host, port, &mut request[3..]);
     stream.write_all(&request[..3 + length]).await?;
 
     let mut header = [0; 4];
     stream.read_exact(&mut header).await?;
     if header[0] != 5 || header[2] != 0 {
-        return Err(ConnectError::Protocol("invalid upstream CONNECT response header"));
+        return Err(ConnectError::Protocol("invalid upstream response header"));
     }
     let reply = Reply::from_byte(header[1]).ok_or(ConnectError::Protocol("invalid upstream reply code"))?;
     let bound = read_address(stream, header[3]).await.map_err(|error| match error {
