@@ -52,6 +52,10 @@ impl std::io::Write for Capture {
 
 impl Fixture {
     async fn new(listen: &str, customize: impl FnOnce(&mut Yaml, &mut Yaml)) -> Self {
+        Self::with_listener(TcpListener::bind(listen).await.unwrap(), customize)
+    }
+
+    fn with_listener(listener: TcpListener, customize: impl FnOnce(&mut Yaml, &mut Yaml)) -> Self {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().canonicalize().unwrap();
         let config_file = root.join("config.yaml");
@@ -77,7 +81,7 @@ impl Fixture {
         let (audit, writer) = AuditLog::start(Capture(records.clone()));
         let (stop, _) = watch::channel(false);
         Self {
-            listener: TcpListener::bind(listen).await.unwrap(),
+            listener,
             slots: Arc::new(Semaphore::new(
                 config.static_config.limits.max_udp_associations as usize,
             )),
@@ -92,6 +96,10 @@ impl Fixture {
 
     async fn session(&mut self) -> (TcpStream, JoinHandle<()>) {
         let client = TcpStream::connect(self.listener.local_addr().unwrap()).await.unwrap();
+        self.accept_session(client).await
+    }
+
+    async fn accept_session(&mut self, client: TcpStream) -> (TcpStream, JoinHandle<()>) {
         let (stream, peer) = self.listener.accept().await.unwrap();
         self.next_id += 1;
         let context = SessionContext {
@@ -473,6 +481,81 @@ async fn direct_udp_resolves_allowed_domain_and_encodes_actual_ip_response() {
                 .iter()
                 .any(|r| r["event"] == "udp_decision" && r["target"]["type"] == "domain" && r["route"] == "direct")
         );
+    })
+    .await
+    .unwrap();
+}
+
+async fn mapped_udp_round_trip(client: &UdpSocket, relay: SocketAddr, target: &UdpSocket) {
+    let address = target.local_addr().unwrap();
+    let mapped = SocketAddr::new("::ffff:127.0.0.1".parse().unwrap(), address.port());
+    client.send_to(&datagram(mapped, b"mapped"), relay).await.unwrap();
+    let (data, source) = receive(target).await;
+    assert_eq!(data, b"mapped");
+    assert!(source.is_ipv4());
+    target.send_to(b"response", source).await.unwrap();
+    assert_eq!(receive(client).await, (datagram(address, b"response"), relay));
+}
+
+#[tokio::test]
+async fn mapped_udp_destination_uses_ipv4_policy() {
+    timeout(WAIT, async {
+        let mut fixture = Fixture::new("127.0.0.1:0", |_, policy| {
+            policy["acl"]["default"] = "deny".into();
+            policy["acl"]["rules"] =
+                yaml_serde::from_str("[{cidr: '::ffff:127.0.0.1', action: deny}, {cidr: 127.0.0.1, action: allow}]")
+                    .unwrap();
+        })
+        .await;
+        let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let target = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let (mut control, task) = fixture.session().await;
+        let source = SocketAddr::new("::ffff:127.0.0.1".parse().unwrap(), client.local_addr().unwrap().port());
+        let (code, relay) = request(&mut control, &address_bytes(source)).await;
+        assert_eq!(code, 0);
+        assert!(relay.is_ipv4());
+        mapped_udp_round_trip(&client, relay, &target).await;
+        control.shutdown().await.unwrap();
+        task.await.unwrap();
+        let records = fixture.finish().await;
+        assert!(
+            records
+                .iter()
+                .any(|r| r["event"] == "udp_decision" && r["target"]["type"] == "ipv4" && r["route"] == "direct")
+        );
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn dual_stack_listener_accepts_ipv4_udp_associations_when_supported() {
+    timeout(WAIT, async {
+        // Probe the actual listener, preserving the platform's default V6ONLY setting.
+        let Ok(listener) = TcpListener::bind("[::]:0").await else {
+            eprintln!("IPv6 listener not available");
+            return;
+        };
+        let address = SocketAddr::new(Ipv4Addr::LOCALHOST.into(), listener.local_addr().unwrap().port());
+        let control = match TcpStream::connect(address).await {
+            Ok(control) => control,
+            Err(error) if error.kind() == std::io::ErrorKind::ConnectionRefused => {
+                eprintln!("Listener does not accept IPv4 connections: {error}");
+                return;
+            }
+            Err(error) => panic!("IPv4 loopback connect failed: {error}"),
+        };
+        let mut fixture = Fixture::with_listener(listener, |_, _| {});
+        let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let target = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let (mut control, task) = fixture.accept_session(control).await;
+        let (code, relay) = request(&mut control, &address_bytes("0.0.0.0:0".parse().unwrap())).await;
+        assert_eq!(code, 0);
+        assert_eq!(relay.ip(), Ipv4Addr::LOCALHOST);
+        mapped_udp_round_trip(&client, relay, &target).await;
+        control.shutdown().await.unwrap();
+        task.await.unwrap();
+        fixture.finish().await;
     })
     .await
     .unwrap();

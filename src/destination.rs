@@ -1,4 +1,8 @@
-use std::{fmt, net::IpAddr, num::NonZeroU16};
+use std::{
+    fmt,
+    net::{IpAddr, SocketAddr},
+    num::NonZeroU16,
+};
 
 use crate::error::{Error, Result};
 
@@ -54,6 +58,31 @@ impl fmt::Display for DomainName {
 pub enum Host {
     Domain(DomainName),
     Ip(IpAddr),
+}
+
+impl Host {
+    pub(crate) fn into_canonical(self) -> Self {
+        match self {
+            Self::Ip(ip) => Self::Ip(ip.to_canonical()),
+            domain => domain,
+        }
+    }
+}
+
+pub(crate) trait SocketAddrExt {
+    fn into_canonical(self) -> Self;
+}
+
+impl SocketAddrExt for SocketAddr {
+    fn into_canonical(self) -> Self {
+        match self {
+            Self::V6(v6) => match v6.ip().to_ipv4_mapped() {
+                Some(ip) => Self::new(ip.into(), v6.port()),
+                None => self,
+            },
+            Self::V4(_) => self,
+        }
+    }
 }
 
 /// A protocol endpoint whose port may be zero, unlike an outbound destination.

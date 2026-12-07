@@ -16,6 +16,14 @@ async fn parses_typed_requests_without_consuming_application_bytes() {
         (
             {
                 let mut address = vec![4];
+                address.extend("::ffff:192.0.2.1".parse::<Ipv6Addr>().unwrap().octets());
+                address
+            },
+            Host::Ip("192.0.2.1".parse().unwrap()),
+        ),
+        (
+            {
+                let mut address = vec![4];
                 address.extend(Ipv6Addr::LOCALHOST.octets());
                 address
             },

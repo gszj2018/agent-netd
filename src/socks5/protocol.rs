@@ -70,7 +70,11 @@ pub(super) async fn handshake(stream: &mut (impl AsyncRead + AsyncWrite + Unpin)
             return Err(HandshakeError::InvalidMessage);
         }
     };
-    Ok(Request { command, host, port })
+    Ok(Request {
+        command,
+        host: host.into_canonical(),
+        port,
+    })
 }
 
 pub(super) async fn send_reply(

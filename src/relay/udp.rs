@@ -16,7 +16,7 @@ use tokio::{
 use crate::{
     audit::{AuditLog, Event, Outcome, SessionContext, Target, UdpDirection},
     config::runtime::RuntimeConfig,
-    destination::{Destination, Endpoint, Host},
+    destination::{Destination, Endpoint, Host, SocketAddrExt},
     outbound::{self, Route, udp as outbound_udp},
     socks5::udp as framing,
 };
@@ -35,11 +35,12 @@ pub(crate) struct Association {
     source: SocketAddr,
 }
 
-/// The command's address describes the client's source, not an ACL destination.
+/// The command's canonicalized address describes the client's source, not an ACL destination.
 pub(crate) fn client_source(peer: SocketAddr, request: &Endpoint) -> Option<SocketAddr> {
     let Host::Ip(ip) = request.host else {
         return None;
     };
+    let peer = peer.into_canonical();
     if ip.is_ipv4() != peer.is_ipv4() || (!ip.is_unspecified() && ip != peer.ip()) {
         return None;
     }
@@ -50,7 +51,7 @@ pub(crate) fn client_source(peer: SocketAddr, request: &Endpoint) -> Option<Sock
 
 impl Association {
     pub(crate) async fn bind(local: SocketAddr, source: SocketAddr) -> io::Result<Self> {
-        let mut local = local;
+        let mut local = local.into_canonical();
         local.set_port(0);
         if local.ip().is_unspecified() {
             return Err(io::Error::new(
@@ -231,7 +232,7 @@ async fn dispatch(
             return Outcome::ResourceLimit;
         };
         request_id = id;
-        let Some((target, payload)) = shared
+        let Some((mut target, payload)) = shared
             .accepts(peer)
             .then(|| framing::decode(&buffer[..length]))
             .flatten()
@@ -241,6 +242,7 @@ async fn dispatch(
                 .await;
             continue;
         };
+        target.host = target.host.into_canonical();
         let acl = config.acl.decide(&target.host);
         let provider = matches!(&target.host, Host::Domain(name) if config.provider_auth.target(name).is_some());
         let route = (acl.allowed && !provider).then(|| outbound::select_route(&config.upstream, &target.host).kind());

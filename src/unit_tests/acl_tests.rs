@@ -86,6 +86,34 @@ fn cidr_boundaries_and_address_types() {
 }
 
 #[test]
+fn canonical_targets_match_ipv4_rules_without_converting_configured_cidrs() {
+    let mapped = ip("::ffff:192.0.2.1");
+    let target = mapped.clone().into_canonical();
+    for input in ["::ffff:192.0.2.0/120", "::ffff:192.0.2.1", "::/0"] {
+        let rule = HostRule::cidr(input).unwrap();
+        assert!(rule.matches(&mapped));
+        assert!(!rule.matches(&target));
+    }
+    let rules = HostRules::new(vec![HostRule::cidr("192.0.2.0/24").unwrap()]);
+    assert!(rules.matches(&target));
+    let policy = AccessPolicy::new(
+        AccessAction::Deny,
+        vec![
+            AccessRule {
+                matcher: HostRule::cidr("::ffff:192.0.2.0/120").unwrap(),
+                action: AccessAction::Deny,
+            },
+            AccessRule {
+                matcher: HostRule::cidr("192.0.2.0/24").unwrap(),
+                action: AccessAction::Allow,
+            },
+        ],
+    );
+    assert_eq!(policy.decide(&target).reason, DecisionReason::AllowRule);
+    assert!(policy.decide(&target).allowed);
+}
+
+#[test]
 fn single_address_rules_match_exact_addresses() {
     let rules = HostRules::new(vec![
         HostRule::cidr("192.0.2.1").unwrap(),

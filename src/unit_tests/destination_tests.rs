@@ -46,6 +46,35 @@ fn rejects_invalid_domain_forms() {
 }
 
 #[test]
+fn canonical_addresses_convert_only_ipv4_mapped_ipv6() {
+    for (input, expected) in [
+        ("::ffff:192.0.2.1", "192.0.2.1"),
+        ("192.0.2.1", "192.0.2.1"),
+        ("::192.0.2.1", "::192.0.2.1"),
+        ("::1", "::1"),
+        ("::", "::"),
+    ] {
+        assert_eq!(
+            Host::Ip(input.parse().unwrap()).into_canonical(),
+            Host::Ip(expected.parse().unwrap())
+        );
+    }
+    let domain = Host::Domain(DomainName::parse("example.com").unwrap());
+    assert_eq!(domain.clone().into_canonical(), domain);
+    for (input, expected) in [
+        ("[::ffff:192.0.2.1]:443", "192.0.2.1:443"),
+        ("192.0.2.1:443", "192.0.2.1:443"),
+        ("[fe80::1%2]:443", "[fe80::1%2]:443"),
+        ("[::1]:443", "[::1]:443"),
+    ] {
+        assert_eq!(
+            input.parse::<SocketAddr>().unwrap().into_canonical(),
+            expected.parse().unwrap()
+        );
+    }
+}
+
+#[test]
 fn endpoint_preserves_address_family_and_validates_port() {
     assert_eq!(
         Destination::parse_endpoint("Api.Example:443").unwrap().host,

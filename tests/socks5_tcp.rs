@@ -115,11 +115,17 @@ impl Write for FailAfterFirstWrite {
 }
 
 async fn request(client: &mut TcpStream, target: SocketAddr) -> u8 {
-    let SocketAddr::V4(target) = target else {
-        panic!("expected IPv4 fixture")
-    };
-    let mut packet = vec![5, 1, 0, 5, 1, 0, 1];
-    packet.extend(target.ip().octets());
+    let mut packet = vec![5, 1, 0, 5, 1, 0];
+    match target {
+        SocketAddr::V4(target) => {
+            packet.push(1);
+            packet.extend(target.ip().octets());
+        }
+        SocketAddr::V6(target) => {
+            packet.push(4);
+            packet.extend(target.ip().octets());
+        }
+    }
     packet.extend(target.port().to_be_bytes());
     client.write_all(&packet).await.unwrap();
     let mut method = [0; 2];
@@ -132,15 +138,12 @@ async fn request(client: &mut TcpStream, target: SocketAddr) -> u8 {
     reply[1]
 }
 
-#[tokio::test]
-async fn audit_failure_prevents_new_connections_without_interrupting_existing_relay() {
+fn load_policy(policy: yaml_serde::Value) -> Arc<agent_netd::config::runtime::RuntimeConfig> {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().canonicalize().unwrap();
     let config_file = root.join("config.yaml");
     let policy_file = root.join("policy.yaml");
     let config = sample_config(&policy_file);
-    let mut policy = sample_policy();
-    policy["acl"]["default"] = "allow".into();
     fs::write(&config_file, yaml_text(&config)).unwrap();
     fs::write(&policy_file, yaml_text(&policy)).unwrap();
     #[cfg(unix)]
@@ -150,7 +153,86 @@ async fn audit_failure_prevents_new_connections_without_interrupting_existing_re
             fs::set_permissions(file, fs::Permissions::from_mode(0o600)).unwrap();
         }
     }
-    let config = load_config(&config_file).unwrap().into_config();
+    load_config(&config_file).unwrap().into_config()
+}
+
+#[tokio::test]
+async fn mapped_connect_uses_ipv4_policy_and_upstream_address_type() {
+    timeout(Duration::from_secs(5), async {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = target.local_addr().unwrap();
+        let mapped = SocketAddr::new("::ffff:127.0.0.1".parse().unwrap(), address.port());
+        for direct in [true, false] {
+            let mut policy = sample_policy();
+            policy["acl"]["default"] = "deny".into();
+            policy["acl"]["rules"] =
+                yaml_serde::from_str("[{cidr: '::ffff:127.0.0.1', action: deny}, {cidr: 127.0.0.1, action: allow}]")
+                    .unwrap();
+            policy["upstream"]["socks"] = address.to_string().into();
+            policy["upstream"]["exclude"] = yaml_serde::from_str(if direct {
+                "[{cidr: 127.0.0.1}]"
+            } else {
+                "[{cidr: '::ffff:127.0.0.1'}]"
+            })
+            .unwrap();
+            let config = load_policy(policy);
+            let (audit, writer) = AuditLog::start(io::sink());
+            let (_force, stop) = watch::channel(false);
+            let mut client = TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
+            let (stream, peer) = listener.accept().await.unwrap();
+            let context = SessionContext {
+                session_id: 1,
+                generation: config.generation,
+                client: peer,
+            };
+            let task = tokio::spawn(serve(
+                stream,
+                context,
+                config,
+                audit.clone(),
+                stop,
+                Arc::new(Semaphore::new(1)),
+            ));
+            let exchange = async {
+                let (mut peer, _) = target.accept().await.unwrap();
+                if !direct {
+                    let mut greeting = [0; 3];
+                    peer.read_exact(&mut greeting).await.unwrap();
+                    assert_eq!(greeting, [5, 1, 0]);
+                    peer.write_all(&[5, 0]).await.unwrap();
+                    let mut packet = [0; 10];
+                    peer.read_exact(&mut packet).await.unwrap();
+                    assert_eq!(&packet[..8], &[5, 1, 0, 1, 127, 0, 0, 1]);
+                    assert_eq!(&packet[8..], &address.port().to_be_bytes());
+                    peer.write_all(&[5, 0, 0, 1, 127, 0, 0, 1, 0, 1]).await.unwrap();
+                }
+                peer.write_all(b"ok").await.unwrap();
+                peer.shutdown().await.unwrap();
+                assert_eq!(peer.read_u8().await.unwrap_err().kind(), io::ErrorKind::UnexpectedEof);
+            };
+            let client_exchange = async {
+                assert_eq!(request(&mut client, mapped).await, 0);
+                client.shutdown().await.unwrap();
+                let mut data = Vec::new();
+                client.read_to_end(&mut data).await.unwrap();
+                assert_eq!(data, b"ok");
+            };
+            tokio::join!(exchange, client_exchange);
+            task.await.unwrap();
+            drop(audit);
+            writer.await.unwrap().unwrap();
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn audit_failure_prevents_new_connections_without_interrupting_existing_relay() {
+    let mut policy = sample_policy();
+    policy["acl"]["default"] = "allow".into();
+    let config = load_policy(policy);
     timeout(Duration::from_secs(5), async {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let target = TcpListener::bind("127.0.0.1:0").await.unwrap();
