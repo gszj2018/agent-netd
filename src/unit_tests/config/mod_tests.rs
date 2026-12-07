@@ -1,3 +1,4 @@
+use secrecy::ExposeSecret;
 use yaml_serde::Value;
 
 use crate::{

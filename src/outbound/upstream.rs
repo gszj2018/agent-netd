@@ -1,5 +1,6 @@
 //! Upstream SOCKS5 client state machine (RFC 1928 and RFC 1929).
 
+use secrecy::ExposeSecret;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 use crate::{

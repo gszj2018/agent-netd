@@ -12,6 +12,7 @@ use agent_netd::{
     error::{Error, FileRole},
 };
 
+use secrecy::ExposeSecret;
 use support::config::{path_value, sample_config, sample_policy, yaml_text};
 use yaml_serde::Value;
 

@@ -42,7 +42,7 @@ fn upstream_limits_and_secret_debug() {
     }
     file.upstream_auths.get_mut("test").unwrap().username = "demo-user".into();
     for length in [0, 1, 255, 256] {
-        file.upstream_auths.get_mut("test").unwrap().password = SecretValue("a".repeat(length));
+        file.upstream_auths.get_mut("test").unwrap().password = SecretString::from("a".repeat(length));
         assert_eq!(file.validate().is_ok(), (1..=255).contains(&length));
     }
 }
