@@ -149,8 +149,11 @@ async fn provider_https_service() {
             let mut upstream_tasks = JoinSet::new();
             upstream_tasks.spawn(async move {
                 let mut connections = JoinSet::new();
+                let mut next_connection_id = 0u64;
                 loop {
                     let (mut tcp, _) = listener.accept().await.unwrap();
+                    next_connection_id += 1;
+                    let connection_id = next_connection_id;
                     let acceptor = acceptor.clone();
                     let seen = seen.clone();
                     let stream_receiver = stream_receiver.clone();
@@ -179,7 +182,9 @@ async fn provider_https_service() {
                                     .map(|value| value.to_str().unwrap().to_owned());
                                 assert!(!request.headers().contains_key(header::PROXY_AUTHORIZATION));
                                 let bytes = request.into_body().collect().await.unwrap().to_bytes();
-                                seen.send((path.clone(), credential, bytes)).await.unwrap();
+                                seen.send((connection_id, (path.clone(), credential, bytes)))
+                                    .await
+                                    .unwrap();
                                 let response = if path == "/stream" {
                                     Response::builder()
                                         .header(header::CONTENT_TYPE, "text/event-stream")
@@ -272,7 +277,7 @@ async fn provider_https_service() {
                 let response = sender.send_request(request("/denied", Some("unknown"))).await.unwrap();
                 assert_eq!(response.status(), StatusCode::FORBIDDEN);
                 assert_eq!(
-                    requests.recv().await.unwrap(),
+                    requests.recv().await.unwrap().1,
                     (
                         "/stream".into(),
                         Some("fictional-api-key".into()),
@@ -280,7 +285,7 @@ async fn provider_https_service() {
                     )
                 );
                 assert_eq!(
-                    requests.recv().await.unwrap(),
+                    requests.recv().await.unwrap().1,
                     ("/plain".into(), None, Bytes::from_static(b"payload"))
                 );
             } else {
@@ -288,6 +293,7 @@ async fn provider_https_service() {
                 client_tasks.spawn(async move {
                     let _ = connection.await;
                 });
+                let mut first_session_connections = Vec::new();
                 for (value, expected) in [
                     (Some("Bearer placeholder"), Some("Bearer fictional-api-key")),
                     (None, None),
@@ -299,8 +305,10 @@ async fn provider_https_service() {
                         response.into_body().collect().await.unwrap().to_bytes(),
                         b"response".as_slice()
                     );
+                    let (connection_id, observed) = requests.recv().await.unwrap();
+                    first_session_connections.push(connection_id);
                     assert_eq!(
-                        requests.recv().await.unwrap(),
+                        observed,
                         (
                             "/plain".into(),
                             expected.map(str::to_owned),
@@ -314,15 +322,46 @@ async fn provider_https_service() {
                     .await
                     .unwrap();
                 assert_eq!(response.status(), StatusCode::FORBIDDEN);
+
+                // A second SOCKS5 session must not use the first session's
+                // upstream TCP connection, even while the first is alive.
+                let second = connect(&server, domain, port, &root, false).await;
+                let (mut second_sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(second))
+                    .await
+                    .unwrap();
+                client_tasks.spawn(async move {
+                    let _ = connection.await;
+                });
+                let response = second_sender
+                    .send_request(request("/second-session", None))
+                    .await
+                    .unwrap();
+                assert_eq!(response.status(), StatusCode::ACCEPTED);
+                assert_eq!(
+                    response.into_body().collect().await.unwrap().to_bytes(),
+                    b"response".as_slice()
+                );
+                let (connection_id, observed) = requests.recv().await.unwrap();
+                assert!(!first_session_connections.contains(&connection_id));
+                assert_eq!(
+                    observed,
+                    ("/second-session".into(), None, Bytes::from_static(b"payload"))
+                );
+                drop(sender);
+                drop(second_sender);
             }
             assert!(requests.try_recv().is_err());
             client_tasks.shutdown().await;
             timeout(Duration::from_secs(5), async {
                 loop {
                     let records = server.records();
-                    if records.iter().any(|record| record["event"] == "end") {
-                        assert_eq!(records.iter().filter(|r| r["event"] == "http_decision").count(), 3);
-                        assert_eq!(records.iter().filter(|r| r["event"] == "http_end").count(), 3);
+                    let (sessions, requests) = if downstream_h2 { (1, 3) } else { (2, 4) };
+                    if records.iter().filter(|record| record["event"] == "end").count() == sessions {
+                        assert_eq!(
+                            records.iter().filter(|r| r["event"] == "http_decision").count(),
+                            requests
+                        );
+                        assert_eq!(records.iter().filter(|r| r["event"] == "http_end").count(), requests);
                         break;
                     }
                     tokio::time::sleep(Duration::from_millis(10)).await;

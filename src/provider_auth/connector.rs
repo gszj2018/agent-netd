@@ -64,9 +64,8 @@ pub(super) fn client(config: Arc<RuntimeConfig>, target: Destination, executor: 
         .upstream_client
         .as_ref()
         .expect("prepared Provider TLS configuration");
-    let mut tls = (**tls).clone();
-    // Resumption state and HTTP connection pools belong only to this session.
-    tls.resumption = rustls::client::Resumption::disabled();
+    // Share TLS resumption state, but construct a separate HTTP connection pool.
+    let tls = (**tls).clone();
     let limits = &config.static_config.limits;
     let connector = HttpsConnectorBuilder::new()
         .with_tls_config(tls)

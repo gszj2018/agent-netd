@@ -15,7 +15,7 @@ use rustls::{
     ServerConfig,
     crypto::aws_lc_rs,
     pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, pem::PemObject},
-    server::{ClientHello, NoServerSessionStorage, ResolvesServerCert},
+    server::{ClientHello, ResolvesServerCert},
     sign::CertifiedKey,
 };
 use time::{Duration as TimeDuration, OffsetDateTime};
@@ -200,8 +200,6 @@ impl Authority {
                 key: Arc::new(certified_key),
             }));
         config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
-        config.session_storage = Arc::new(NoServerSessionStorage {});
-        config.send_tls13_tickets = 0;
         Ok(Arc::new(CachedCertificate {
             config: Arc::new(config),
             not_before: params.not_before,
