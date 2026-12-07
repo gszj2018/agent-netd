@@ -13,7 +13,6 @@ pub enum FileRole {
     CaCertificate,
     CaPrivateKey,
     CaOutput,
-    RequestLog,
 }
 
 impl fmt::Display for FileRole {
@@ -26,7 +25,6 @@ impl fmt::Display for FileRole {
             Self::CaCertificate => "CA certificate",
             Self::CaPrivateKey => "CA private key",
             Self::CaOutput => "CA output",
-            Self::RequestLog => "request log",
         })
     }
 }
@@ -54,7 +52,7 @@ pub enum Error {
     Diagnostics,
     #[error("could not {operation}: {source}")]
     Service { operation: &'static str, source: io::Error },
-    #[error("request audit logging failed")]
+    #[error("audit logging failed")]
     Audit,
     #[error("not implemented in this development stage: {0}")]
     Unsupported(&'static str),

@@ -24,8 +24,8 @@ logging:
   error:
     level: "info"
     format: "text"
-  request:
-    file: "/var/log/agent-netd/requests.jsonl"
+  access:
+    enabled: true
 
 limits:
   max_connections: 256

@@ -1,6 +1,6 @@
 //! Compile validated configuration into an immutable, shareable snapshot.
 
-use std::{collections::HashMap, fs::File, path::Path, sync::Arc};
+use std::{collections::HashMap, path::Path, sync::Arc};
 
 use crate::{
     acl::{AccessPolicy, HostRules},
@@ -9,7 +9,7 @@ use crate::{
 };
 
 use self::{
-    files::{OpenedFile, mode::Protection},
+    files::mode::Protection,
     runtime::{
         CaStatus, ProviderAuth, ProviderAuthConfig, ProviderTarget, ProviderTlsConfig, RuntimeConfig, StaticConfig,
         UpstreamConfig,
@@ -39,11 +39,10 @@ pub(crate) fn check_absolute_path(path: &Path) -> Result<()> {
     Ok(())
 }
 
-/// A configuration candidate holding its input handles until log preparation completes.
+/// A configuration candidate awaiting stage-specific resource checks.
 #[derive(Debug)]
 pub struct ConfigCandidate {
     config: Arc<RuntimeConfig>,
-    inputs: Vec<OpenedFile>,
 }
 
 impl ConfigCandidate {
@@ -51,16 +50,8 @@ impl ConfigCandidate {
         &self.config
     }
 
-    /// Inspect an existing request log read-only, without creating it.
-    pub fn check_existing_log(&self) -> Result<()> {
-        files::check_existing_log(&self.config.static_config.logging.request.file, &self.inputs)
-    }
-
-    /// Prepare the request log without truncating it or writing any records.
-    /// Input handles remain open throughout the identity check.
-    pub fn open_request_log(self) -> Result<(Arc<RuntimeConfig>, File)> {
-        let log = files::open_request_log(&self.config.static_config.logging.request.file, &self.inputs)?;
-        Ok((self.config, log))
+    pub fn into_config(self) -> Arc<RuntimeConfig> {
+        self.config
     }
 
     pub(crate) fn check_ca_required(&self) -> Result<()> {
@@ -82,7 +73,7 @@ impl ConfigCandidate {
     }
 }
 
-/// Load a configuration candidate without opening the request log or writing files.
+/// Load a configuration candidate without writing files.
 /// TLS checks are deferred.
 pub fn load_config(path: &Path) -> Result<ConfigCandidate> {
     let mut main = files::open_main(path)?;
@@ -90,33 +81,23 @@ pub fn load_config(path: &Path) -> Result<ConfigCandidate> {
     raw.check_paths()?;
     let mut policy_file = files::open_required(FileRole::Policy, &raw.policy.file, Protection::Trusted)?;
     let policy: PolicyFile = parse(&files::read_text(&mut policy_file, MAX_CONFIG_BYTES)?, FileRole::Policy)?;
-    let mut inputs = vec![main, policy_file];
 
     let credentials = if let Some(reference) = raw.secrets.as_ref() {
         let mut file = files::open_required(FileRole::Credentials, &reference.file, Protection::Private)?;
-        let value = parse_credentials(&files::read_text(&mut file, MAX_CONFIG_BYTES)?)?;
-        inputs.push(file);
-        value
+        parse_credentials(&files::read_text(&mut file, MAX_CONFIG_BYTES)?)?
     } else {
         Credentials::empty()
     };
     credentials.validate()?;
     if let Some(ca_file) = &raw.provider_auth.upstream_ca_file {
-        inputs.push(files::open_required(
-            FileRole::UpstreamCa,
-            ca_file,
-            Protection::Trusted,
-        )?);
+        files::open_required(FileRole::UpstreamCa, ca_file, Protection::Trusted)?;
     }
     let ca_status = if let Some(ca) = &raw.provider_auth.ca {
         let cert = files::open_optional(FileRole::CaCertificate, &ca.cert_file, Protection::Trusted)?;
         let key = files::open_optional(FileRole::CaPrivateKey, &ca.key_file, Protection::Private)?;
         match (cert, key) {
             (None, None) => CaStatus::Absent,
-            (Some(cert), Some(key)) => {
-                inputs.extend([cert, key]);
-                CaStatus::PresentUnverified
-            }
+            (Some(_), Some(_)) => CaStatus::PresentUnverified,
             _ => return Err(Error::Config("incomplete CA certificate/key pair")),
         }
     } else {
@@ -124,7 +105,7 @@ pub fn load_config(path: &Path) -> Result<ConfigCandidate> {
     };
     let static_config = build_static_config(raw, ca_status)?;
     let config = build_runtime_config(static_config, policy, credentials)?;
-    Ok(ConfigCandidate { config, inputs })
+    Ok(ConfigCandidate { config })
 }
 
 fn resolve_provider_target(

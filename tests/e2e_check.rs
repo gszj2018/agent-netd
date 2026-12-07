@@ -20,7 +20,7 @@ fn check_is_read_only() {
     let policy = project.join("policy.yaml");
     let initial_policy = sample_policy();
     let policy_text = yaml_text(&initial_policy);
-    let main = sample_config(&policy, &project.join("requests.jsonl"));
+    let main = sample_config(&policy);
     let text = yaml_text(&main);
     fs::write(&config, &text).unwrap();
     fs::write(&policy, &policy_text).unwrap();
@@ -37,7 +37,7 @@ fn check_is_read_only() {
     assert_eq!(fs::read_to_string(&config).unwrap(), text);
     assert_eq!(fs::read_to_string(&policy).unwrap(), policy_text);
 
-    // Later-stage features must fail before any listener or request-log preparation.
+    // Later-stage features must fail before any listener or audit initialization.
     let reservation = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let listen = reservation.local_addr().unwrap().to_string();
     let mut service_config = main.clone();
@@ -49,7 +49,7 @@ fn check_is_read_only() {
     let output = run_cli(&root, &["serve", "--config", config_arg]);
     assert_eq!(output.status.code(), Some(1));
     assert!(String::from_utf8_lossy(&output.stderr).contains("UDP ASSOCIATE"));
-    assert!(!project.join("requests.jsonl").exists());
+    assert!(output.stdout.is_empty());
 
     // A configured upstream is accepted by static checks without connecting to it.
     let mut with_upstream = initial_policy.clone();
@@ -58,7 +58,6 @@ fn check_is_read_only() {
     assert_eq!(run(&["check", "--config", config_arg]), Some(0));
     reservation.set_nonblocking(true).unwrap();
     assert_eq!(reservation.accept().unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
-    assert!(!project.join("requests.jsonl").exists());
     fs::write(&policy, &policy_text).unwrap();
     let output = run_cli(&root, &["serve", "--config", config_arg, "--rpc-tcp", &listen]);
     assert_eq!(output.status.code(), Some(1));
@@ -66,12 +65,12 @@ fn check_is_read_only() {
     drop(reservation);
     assert_eq!(fs::read_dir(&project).unwrap().count(), 2);
 
-    let mut conflicting = main.clone();
-    conflicting["logging"]["request"]["file"] = path_value(&config);
-    let conflicting = yaml_text(&conflicting);
-    fs::write(&config, &conflicting).unwrap();
-    assert_eq!(run(&["check", "--config", config_arg]), Some(1));
-    assert_eq!(fs::read_to_string(&config).unwrap(), conflicting);
+    let mut disabled = main.clone();
+    disabled["logging"]["access"]["enabled"] = false.into();
+    let disabled = yaml_text(&disabled);
+    fs::write(&config, &disabled).unwrap();
+    assert_eq!(run(&["check", "--config", config_arg]), Some(0));
+    assert_eq!(fs::read_to_string(&config).unwrap(), disabled);
     fs::write(&config, &text).unwrap();
     let mut invalid_policy = initial_policy.clone();
     invalid_policy["acl"]["default"] = "invalid".into();
@@ -112,6 +111,5 @@ fn check_is_read_only() {
     }
     assert_eq!(fs::read_to_string(&cert).unwrap(), "fictional certificate");
     assert_eq!(fs::read_to_string(&key).unwrap(), "fictional key");
-    assert!(!project.join("requests.jsonl").exists());
     assert_eq!(fs::read_dir(&project).unwrap().count(), 4);
 }

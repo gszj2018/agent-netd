@@ -25,8 +25,7 @@ fn ca_requires_unused_outputs() {
     write_file(&policy, &yaml_text(&sample_policy()));
     let cert = root.join("ca.crt");
     let key = root.join("ca.key");
-    let log = root.join("requests.jsonl");
-    let main = sample_config(&policy, &log);
+    let main = sample_config(&policy);
     let text = yaml_text(&main);
     let mut with_ca = main;
     with_ca["provider_auth"]["ca"]["cert_file"] = path_value(&cert);
@@ -38,7 +37,6 @@ fn ca_requires_unused_outputs() {
         assert_eq!(output.status.code(), Some(1), "{stderr}");
         assert!(stderr.contains(expected), "expected {expected:?}, got {stderr:?}");
         assert_eq!(fs::read_to_string(&config).unwrap(), config_text);
-        assert!(!log.exists());
     };
 
     write_file(&config, &text);

@@ -24,7 +24,7 @@ mod support;
 struct Server {
     child: Child,
     stderr: PathBuf,
-    log: PathBuf,
+    stdout: PathBuf,
     address: SocketAddr,
 }
 
@@ -34,9 +34,9 @@ impl Server {
         let address = reservation.local_addr().unwrap();
         let config = root.join("config.yaml");
         let policy = root.join("policy.yaml");
-        let log = root.join("requests.jsonl");
+        let stdout = root.join("stdout.jsonl");
         let stderr = root.join("stderr.txt");
-        let mut main = sample_config(&policy, &log);
+        let mut main = sample_config(&policy);
         main["server"]["listen"] = address.to_string().into();
         main["limits"]["max_connections"] = 2.into();
         let mut policy_config = sample_policy();
@@ -44,13 +44,11 @@ impl Server {
         customize(&mut main, &mut policy_config);
         fs::write(&config, yaml_text(&main)).unwrap();
         fs::write(&policy, yaml_text(&policy_config)).unwrap();
-        fs::write(&log, []).unwrap();
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
             fs::set_permissions(&config, fs::Permissions::from_mode(0o600)).unwrap();
             fs::set_permissions(&policy, fs::Permissions::from_mode(0o600)).unwrap();
-            fs::set_permissions(&log, fs::Permissions::from_mode(0o600)).unwrap();
         }
         let mut command = Command::new(env!("CARGO_BIN_EXE_agent-netd"));
         command
@@ -60,13 +58,13 @@ impl Server {
             .env_remove("LISTEN_FDS")
             .env_remove("LISTEN_FDNAMES")
             .stdin(Stdio::null())
-            .stdout(Stdio::null())
+            .stdout(File::create(&stdout).unwrap())
             .stderr(File::create(&stderr).unwrap());
         drop(reservation);
         let mut server = Self {
             child: command.spawn().unwrap(),
             stderr,
-            log,
+            stdout,
             address,
         };
         timeout(Duration::from_secs(10), async {
@@ -92,7 +90,7 @@ impl Server {
     }
 
     fn records(&self) -> Vec<Value> {
-        let text = fs::read_to_string(&self.log).unwrap();
+        let text = fs::read_to_string(&self.stdout).unwrap();
         // An in-progress last record may not yet have its newline.
         text.split_inclusive('\n')
             .filter(|line| line.ends_with('\n'))
@@ -255,7 +253,7 @@ async fn socks5_tcp_service_and_audit() {
         assert_eq!(completed["bytes"]["client_to_target"], payload.len());
         assert_eq!(completed["bytes"]["target_to_client"], data.len());
         assert!(
-            !fs::read_to_string(&server.log)
+            !fs::read_to_string(&server.stdout)
                 .unwrap()
                 .contains("private application bytes")
         );
@@ -326,6 +324,7 @@ async fn socks5_tcp_service_and_audit() {
     .expect("SOCKS5 E2E deadline");
     drop(server);
     verify_upstream().await;
+    verify_disabled_access_log().await;
 }
 
 async fn mock_authenticated_connect(listener: &TcpListener, request: &[u8]) -> TcpStream {
@@ -455,7 +454,7 @@ async fn verify_upstream() {
                 .unwrap();
             assert_eq!(decision["route"].as_str(), route);
         }
-        for path in [&server.log, &server.stderr] {
+        for path in [&server.stdout, &server.stderr] {
             let text = fs::read_to_string(path).unwrap();
             assert!(!text.contains("fixtureuser"));
             assert!(!text.contains("fixturepass"));
@@ -464,4 +463,53 @@ async fn verify_upstream() {
     })
     .await
     .expect("upstream SOCKS5 E2E deadline");
+}
+
+async fn verify_disabled_access_log() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let server = Server::start(&root, |main, _| {
+        main["logging"]["access"]["enabled"] = false.into();
+    })
+    .await;
+    #[cfg(unix)]
+    let mut server = server;
+    timeout(Duration::from_secs(10), async {
+        let target = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = target.local_addr().unwrap();
+        let mut client = server.connect().await;
+        negotiate(&mut client).await;
+        client.write_all(&ipv4_request(1, address)).await.unwrap();
+        assert_eq!(reply(&mut client).await, 0);
+        let (mut peer, _) = target.accept().await.unwrap();
+        client.write_all(b"hello").await.unwrap();
+        client.shutdown().await.unwrap();
+        let mut payload = Vec::new();
+        peer.read_to_end(&mut payload).await.unwrap();
+        assert_eq!(payload, b"hello");
+        peer.write_all(b"world").await.unwrap();
+        peer.shutdown().await.unwrap();
+        client.read_to_end(&mut payload).await.unwrap();
+        assert_eq!(payload, b"helloworld");
+
+        let mut client = server.connect().await;
+        negotiate(&mut client).await;
+        let mut denied = b"\x05\x01\x00\x03\x09localhost".to_vec();
+        denied.extend(address.port().to_be_bytes());
+        client.write_all(&denied).await.unwrap();
+        assert_eq!(reply(&mut client).await, 2);
+        assert_closed(&mut client).await;
+        assert!(timeout(Duration::from_millis(100), target.accept()).await.is_err());
+
+        #[cfg(unix)]
+        server.stop().await;
+        assert!(fs::read(&server.stdout).unwrap().is_empty());
+        assert!(
+            fs::read_to_string(&server.stderr)
+                .unwrap()
+                .contains("SOCKS5 listener ready")
+        );
+    })
+    .await
+    .expect("disabled access log E2E deadline");
 }

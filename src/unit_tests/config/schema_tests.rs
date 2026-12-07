@@ -42,8 +42,8 @@ fn requires_all_non_optional_config_fields() {
             &["logging", "error"],
             &["logging", "error", "level"],
             &["logging", "error", "format"],
-            &["logging", "request"],
-            &["logging", "request", "file"],
+            &["logging", "access"],
+            &["logging", "access", "enabled"],
             &["limits"],
             &["limits", "max_connections"],
             &["limits", "max_udp_associations"],
@@ -100,7 +100,7 @@ fn rejects_invalid_yaml_documents() {
 }
 
 #[test]
-fn rejects_invalid_logging_enums() {
+fn rejects_invalid_logging_values() {
     for field in ["level", "format"] {
         let mut sample = sample_config();
         sample["logging"]["error"][field] = "invalid".into();
@@ -109,6 +109,12 @@ fn rejects_invalid_logging_enums() {
             Err(Error::Yaml { .. })
         ));
     }
+    let mut sample = sample_config();
+    sample["logging"]["access"]["enabled"] = "invalid".into();
+    assert!(matches!(
+        parse::<ConfigFile>(&yaml_serde::to_string(&sample).unwrap(), FileRole::MainConfig),
+        Err(Error::Yaml { .. })
+    ));
 }
 
 #[test]

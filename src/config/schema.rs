@@ -30,7 +30,6 @@ pub(super) struct ConfigFile {
 impl ConfigFile {
     pub(super) fn check_paths(&self) -> Result<()> {
         check_absolute_path(&self.policy.file)?;
-        check_absolute_path(&self.logging.request.file)?;
         if let Some(secrets) = &self.secrets {
             check_absolute_path(&secrets.file)?;
         }

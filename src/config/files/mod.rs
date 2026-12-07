@@ -1,24 +1,20 @@
-//! File handling and identity checks for configuration inputs and request logs.
+//! Read-only file handling and validation for configuration inputs.
 
 use std::{
-    fs::{File, OpenOptions},
+    fs::File,
     io::{self, Read},
     path::{Path, PathBuf},
 };
 
-use self::identity::{FileIdentity, identify};
 use self::mode::{Protection, check_mode};
 use crate::error::{Error, FileRole, Result};
 
-mod identity;
 pub(super) mod mode;
 
-/// Keep the handle alive while its identity is used for conflict checks.
 #[derive(Debug)]
 pub(super) struct OpenedFile {
     role: FileRole,
     path: PathBuf,
-    identity: FileIdentity,
     file: File,
 }
 
@@ -43,15 +39,9 @@ fn check_opened(file: File, role: FileRole, path: &Path, protection: Protection)
         return Err(file_error(role, path));
     }
     check_mode(&metadata, protection, role, path)?;
-    let identity = identify(&file, &metadata).map_err(|_| Error::File {
-        role,
-        path: path.to_path_buf(),
-        message: "cannot identify",
-    })?;
     Ok(OpenedFile {
         role,
         path: path.to_path_buf(),
-        identity,
         file,
     })
 }
@@ -89,31 +79,4 @@ pub(super) fn check_ca_outputs(cert: &Path, key: &Path) -> Result<()> {
         }
     }
     Ok(())
-}
-
-fn check_log_conflicts(log: &OpenedFile, inputs: &[OpenedFile]) -> Result<()> {
-    if inputs.iter().any(|input| input.identity == log.identity) {
-        return Err(Error::Config("request log conflicts with another opened file"));
-    }
-    Ok(())
-}
-
-pub(super) fn check_existing_log(path: &Path, inputs: &[OpenedFile]) -> Result<()> {
-    if let Some(log) = open_optional(FileRole::RequestLog, path, Protection::Trusted)? {
-        check_log_conflicts(&log, inputs)?;
-    }
-    Ok(())
-}
-
-pub(super) fn open_request_log(path: &Path, inputs: &[OpenedFile]) -> Result<File> {
-    let file = OpenOptions::new()
-        .read(true)
-        .append(true)
-        .create(true)
-        .truncate(false)
-        .open(path)
-        .map_err(|_| file_error(FileRole::RequestLog, path))?;
-    let log = check_opened(file, FileRole::RequestLog, path, Protection::Trusted)?;
-    check_log_conflicts(&log, inputs)?;
-    Ok(log.file)
 }

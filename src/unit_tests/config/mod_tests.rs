@@ -36,10 +36,7 @@ fn sample_compiles_into_deny_policy() {
     assert!(config.upstream.socks.is_none());
     assert!(!config.provider_auth.has_targets());
     assert_eq!(config.static_config.listen, "127.0.0.1:1080".parse().unwrap());
-    let candidate = ConfigCandidate {
-        config,
-        inputs: Vec::new(),
-    };
+    let candidate = ConfigCandidate { config };
     assert!(candidate.check_ca_required().is_ok());
 }
 
@@ -212,10 +209,7 @@ fn references_and_target_normalization() {
     );
     let debug = format!("{config:?}");
     assert!(!debug.contains("fictional-api-key"));
-    let candidate = ConfigCandidate {
-        config,
-        inputs: Vec::new(),
-    };
+    let candidate = ConfigCandidate { config };
     assert!(matches!(
         candidate.check_ca_required(),
         Err(Error::Config(
@@ -382,7 +376,6 @@ fn ca_creation_rechecks_outputs_after_candidate_preparation() {
     let temp = tempfile::tempdir().unwrap();
     let mut candidate = ConfigCandidate {
         config: compile_config(&sample_config(), &sample_policy(), EMPTY_CREDENTIALS).unwrap(),
-        inputs: Vec::new(),
     };
     let config = Arc::get_mut(&mut candidate.config).unwrap();
     let provider_tls = &mut Arc::get_mut(&mut config.static_config).unwrap().provider_tls;

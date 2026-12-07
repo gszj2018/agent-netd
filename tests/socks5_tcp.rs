@@ -136,22 +136,20 @@ async fn audit_failure_prevents_new_connections_without_interrupting_existing_re
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().canonicalize().unwrap();
     let config_file = root.join("config.yaml");
-    let log_file = root.join("requests.jsonl");
     let policy_file = root.join("policy.yaml");
-    let config = sample_config(&policy_file, &log_file);
+    let config = sample_config(&policy_file);
     let mut policy = sample_policy();
     policy["acl"]["default"] = "allow".into();
     fs::write(&config_file, yaml_text(&config)).unwrap();
     fs::write(&policy_file, yaml_text(&policy)).unwrap();
-    fs::write(&log_file, []).unwrap();
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        for file in [&config_file, &policy_file, &log_file] {
+        for file in [&config_file, &policy_file] {
             fs::set_permissions(file, fs::Permissions::from_mode(0o600)).unwrap();
         }
     }
-    let (config, _) = load_config(&config_file).unwrap().open_request_log().unwrap();
+    let config = load_config(&config_file).unwrap().into_config();
     timeout(Duration::from_secs(5), async {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let target = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -165,7 +163,8 @@ async fn audit_failure_prevents_new_connections_without_interrupting_existing_re
             generation: config.generation,
             client: peer,
         };
-        let existing = tokio::spawn(serve(stream, context, config.clone(), audit.clone(), stop.clone()));
+        let session_audit = audit.for_session(config.static_config.logging.access.enabled);
+        let existing = tokio::spawn(serve(stream, context, config.clone(), session_audit, stop.clone()));
         assert_eq!(request(&mut client, target_address).await, 0);
         let (mut upstream, _) = target.accept().await.unwrap();
 
@@ -192,7 +191,8 @@ async fn audit_failure_prevents_new_connections_without_interrupting_existing_re
             generation: config.generation,
             client: peer,
         };
-        let rejected = tokio::spawn(serve(stream, context, config, audit, stop));
+        let session_audit = audit.for_session(config.static_config.logging.access.enabled);
+        let rejected = tokio::spawn(serve(stream, context, config, session_audit, stop));
         assert_eq!(request(&mut rejected_client, target_address).await, 1);
         rejected.await.unwrap();
         assert!(timeout(Duration::from_millis(100), target.accept()).await.is_err());

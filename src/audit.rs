@@ -1,4 +1,4 @@
-//! Single-writer request audit channel. Only structured, non-secret fields enter the queue.
+//! Single-writer audit channel. Only structured, non-secret fields enter the queue.
 
 use std::{
     io::{self, Write},
@@ -94,16 +94,30 @@ struct Record {
 }
 
 #[derive(Clone)]
-pub struct AuditLog(mpsc::Sender<Record>);
+pub struct AuditLog {
+    sender: mpsc::Sender<Record>,
+    enabled: bool,
+}
 
 impl AuditLog {
     pub fn start(writer: impl Write + Send + 'static) -> (Self, JoinHandle<io::Result<()>>) {
         let (sender, receiver) = mpsc::channel(QUEUE_CAPACITY);
         let task = task::spawn_blocking(move || write_records(writer, receiver));
-        (Self(sender), task)
+        (Self { sender, enabled: true }, task)
+    }
+
+    /// Capture the recording policy for a newly admitted SOCKS5 control session.
+    pub fn for_session(&self, enabled: bool) -> Self {
+        Self {
+            sender: self.sender.clone(),
+            enabled,
+        }
     }
 
     pub async fn record(&self, context: SessionContext, event: Event) -> bool {
+        if !self.enabled {
+            return true;
+        }
         let record = Record {
             timestamp_unix_ms: SystemTime::now()
                 .duration_since(UNIX_EPOCH)
@@ -112,11 +126,11 @@ impl AuditLog {
             context,
             event,
         };
-        if self.0.send(record).await.is_err() {
+        if self.sender.send(record).await.is_err() {
             tracing::error!(
                 session_id = context.session_id,
                 generation = context.generation,
-                "Request audit record could not be queued"
+                "Audit record could not be queued"
             );
             return false;
         }
@@ -124,7 +138,7 @@ impl AuditLog {
     }
 
     pub fn is_available(&self) -> bool {
-        !self.0.is_closed()
+        !self.enabled || !self.sender.is_closed()
     }
 }
 
@@ -144,12 +158,12 @@ fn write_records(mut writer: impl Write, mut receiver: mpsc::Receiver<Record>) -
             while receiver.blocking_recv().is_some() {
                 lost = lost.saturating_add(1);
             }
-            tracing::error!(kind = ?error.kind(), lost_records = lost, "Request audit writer failed");
+            tracing::error!(kind = ?error.kind(), lost_records = lost, "Audit writer failed");
             return Err(error);
         }
     }
     if let Err(error) = writer.flush() {
-        tracing::error!(kind = ?error.kind(), "Request audit flush failed");
+        tracing::error!(kind = ?error.kind(), "Audit flush failed");
         return Err(error);
     }
     Ok(())

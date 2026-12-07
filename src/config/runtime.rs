@@ -109,7 +109,7 @@ pub struct CaConfig {
 #[serde(deny_unknown_fields)]
 pub struct LoggingConfig {
     pub error: ErrorLogConfig,
-    pub request: RequestLogConfig,
+    pub access: AccessLogConfig,
 }
 
 #[derive(Debug, Deserialize)]
@@ -121,8 +121,8 @@ pub struct ErrorLogConfig {
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct RequestLogConfig {
-    pub file: PathBuf,
+pub struct AccessLogConfig {
+    pub enabled: bool,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]

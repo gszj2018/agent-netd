@@ -105,7 +105,6 @@ impl Cli {
         match self.command {
             Command::Check { config } => {
                 let candidate = load_config(&config)?;
-                candidate.check_existing_log()?;
                 check_stage_support(&candidate)?;
                 println!(
                     "Configuration passed stage-three static checks; network resources and later-stage features are not checked."

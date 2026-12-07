@@ -58,16 +58,8 @@ impl Fixture {
         self.write("config.yaml", &yaml_text(config), 0o600);
     }
 
-    fn config_for_log(&self, requests: &Path) -> Value {
-        sample_config(&self.policy, requests)
-    }
-
-    fn config_with_log(&self, requests: &str) -> Value {
-        self.config_for_log(&self.root.join(requests))
-    }
-
     fn config(&self) -> Value {
-        self.config_with_log("logs/requests.jsonl")
+        sample_config(&self.policy)
     }
 
     fn policy(&self, policy: &Value) {
@@ -89,13 +81,12 @@ impl Fixture {
 #[test]
 fn read_only_configuration_and_absolute_paths() {
     let fixture = Fixture::new();
-    fixture.main(&fixture.config_with_log("audit/requests.jsonl"));
+    fixture.main(&fixture.config());
     let mut policy = sample_policy();
     policy["acl"]["rules"] = yaml_serde::from_str("[{ domain: '.Example.com', action: allow }]").unwrap();
     fixture.policy(&policy);
     let candidate = load_config(&fixture.main).unwrap();
-    candidate.check_existing_log().unwrap();
-    let config = candidate.config();
+    let config = candidate.into_config();
     assert!(
         config
             .acl
@@ -103,11 +94,7 @@ fn read_only_configuration_and_absolute_paths() {
             .allowed
     );
     assert_eq!(config.static_config.policy_file, fixture.policy);
-    assert_eq!(
-        config.static_config.logging.request.file,
-        fixture.root.join("audit/requests.jsonl")
-    );
-    assert!(!fixture.root.join("audit").exists());
+    assert!(config.static_config.logging.access.enabled);
     assert_eq!(fs::read_dir(&fixture.root).unwrap().count(), 2);
 }
 
@@ -135,29 +122,6 @@ fn policy_path_follows_current_symlink_target() {
     assert!(!config.udp_enabled);
 }
 
-#[cfg(unix)]
-#[test]
-fn request_log_path_preserves_filesystem_resolution() {
-    use std::io::Write;
-
-    let fixture = Fixture::new();
-    fs::create_dir_all(fixture.root.join("logs/nested")).unwrap();
-    symlink(fixture.root.join("logs/nested"), fixture.root.join("alias")).unwrap();
-    let path = fixture.root.join("alias/../requests.jsonl");
-    let actual = fixture.write("logs/requests.jsonl", "existing record\n", 0o600);
-    fixture.main(&fixture.config_for_log(&path));
-    let candidate = load_config(&fixture.main).unwrap();
-    assert_eq!(
-        candidate.config().static_config.logging.request.file.as_os_str(),
-        path.as_os_str()
-    );
-    let (_, mut log) = candidate.open_request_log().unwrap();
-    log.write_all(b"new record\n").unwrap();
-    log.flush().unwrap();
-    assert_eq!(fs::read_to_string(actual).unwrap(), "existing record\nnew record\n");
-    assert!(!fixture.root.join("requests.jsonl").exists());
-}
-
 #[test]
 fn missing_configuration_path_is_an_error() {
     let fixture = Fixture::new();
@@ -171,7 +135,7 @@ fn missing_configuration_path_is_an_error() {
 fn requires_explicit_logging_fields() {
     let fixture = Fixture::new();
     let config = fixture.config();
-    for (section, field) in [("request", "file"), ("error", "level"), ("error", "format")] {
+    for (section, field) in [("access", "enabled"), ("error", "level"), ("error", "format")] {
         let mut missing = config.clone();
         assert!(
             missing["logging"][section]
@@ -186,12 +150,24 @@ fn requires_explicit_logging_fields() {
 }
 
 #[test]
+fn loads_access_log_switch() {
+    let fixture = Fixture::new();
+    for enabled in [true, false] {
+        let mut config = fixture.config();
+        config["logging"]["access"]["enabled"] = enabled.into();
+        fixture.main(&config);
+        let config = load_config(&fixture.main).unwrap().into_config();
+        assert_eq!(config.static_config.logging.access.enabled, enabled);
+    }
+    assert_eq!(fs::read_dir(&fixture.root).unwrap().count(), 2);
+}
+
+#[test]
 fn rejects_relative_or_empty_path_fields() {
     let fixture = Fixture::new();
-    let requests = fixture.root.join("requests.jsonl");
     for invalid in [Path::new("relative"), Path::new("")] {
         let invalid_value = path_value(invalid);
-        let config = fixture.config_for_log(&requests);
+        let config = fixture.config();
         let mut policy = config.clone();
         policy["policy"]["file"] = invalid_value.clone();
         let mut secrets = config.clone();
@@ -202,7 +178,7 @@ fn rejects_relative_or_empty_path_fields() {
         cert["provider_auth"]["ca"]["cert_file"] = invalid_value.clone();
         let mut key = fixture.with_ca(config.clone());
         key["provider_auth"]["ca"]["key_file"] = invalid_value;
-        for config in [fixture.config_for_log(invalid), policy, secrets, upstream_ca, cert, key] {
+        for config in [policy, secrets, upstream_ca, cert, key] {
             fixture.main(&config);
             assert!(matches!(
                 load_config(&fixture.main),
@@ -216,8 +192,10 @@ fn rejects_relative_or_empty_path_fields() {
 #[test]
 fn rejects_windows_partially_qualified_paths() {
     let fixture = Fixture::new();
-    for invalid in [r"C:requests.jsonl", r"\requests.jsonl"] {
-        fixture.main(&fixture.config_for_log(Path::new(invalid)));
+    for invalid in [r"C:policy.yaml", r"\policy.yaml"] {
+        let mut config = fixture.config();
+        config["policy"]["file"] = path_value(Path::new(invalid));
+        fixture.main(&config);
         assert!(matches!(
             load_config(&fixture.main),
             Err(Error::Config("path must be absolute"))
@@ -315,48 +293,6 @@ fn rejects_non_file_configuration() {
 }
 
 #[test]
-fn rejects_log_file_identity_conflicts() {
-    let fixture = Fixture::new();
-    fixture.write("credentials.yaml", EMPTY_CREDENTIALS, 0o600);
-    let upstream_ca = fixture.write("upstream-ca.pem", "fictional CA material", 0o600);
-    fs::create_dir(fixture.root.join("certs")).unwrap();
-    fs::create_dir(fixture.root.join("keys")).unwrap();
-    fixture.write("certs/root.pem", "fictional certificate", 0o600);
-    fixture.write("keys/root.key", "fictional private key", 0o600);
-    #[cfg(unix)]
-    fs::create_dir(fixture.root.join("logs")).unwrap();
-    for requests in [
-        "config.yaml",
-        "policy.yaml",
-        "credentials.yaml",
-        "upstream-ca.pem",
-        "certs/root.pem",
-        "keys/root.key",
-        #[cfg(unix)]
-        "logs/../config.yaml",
-    ] {
-        let mut config = fixture.with_ca(fixture.config_with_log(requests));
-        config["provider_auth"]["upstream_ca_file"] = path_value(&upstream_ca);
-        fixture.main(&fixture.with_secrets(config, "credentials.yaml"));
-        let candidate = load_config(&fixture.main).unwrap();
-        assert!(
-            matches!(
-                candidate.check_existing_log(),
-                Err(Error::Config("request log conflicts with another opened file"))
-            ),
-            "{requests}"
-        );
-        let log_path = candidate.config().static_config.logging.request.file.clone();
-        let before = fs::read(&log_path).unwrap();
-        assert!(matches!(
-            candidate.open_request_log(),
-            Err(Error::Config("request log conflicts with another opened file"))
-        ));
-        assert_eq!(fs::read(&log_path).unwrap(), before);
-    }
-}
-
-#[test]
 fn ca_configuration_is_optional_with_required_paths() {
     let fixture = Fixture::new();
     fixture.main(&fixture.config());
@@ -408,39 +344,8 @@ fn rejects_incomplete_ca() {
     assert!(!fixture.root.join("keys/root.key").exists());
 }
 
-#[cfg(unix)]
 #[test]
-fn rejects_existing_symlink_conflicts() {
-    let fixture = Fixture::new();
-    fixture.main(&fixture.config_with_log("alias.yaml"));
-    symlink(&fixture.main, fixture.root.join("alias.yaml")).unwrap();
-    let candidate = load_config(&fixture.main).unwrap();
-    assert!(matches!(
-        candidate.check_existing_log(),
-        Err(Error::Config("request log conflicts with another opened file"))
-    ));
-}
-
-#[test]
-fn rejects_hard_link_log_conflicts_without_truncation() {
-    let fixture = Fixture::new();
-    fixture.main(&fixture.config_with_log("alias.yaml"));
-    fs::hard_link(&fixture.main, fixture.root.join("alias.yaml")).unwrap();
-    let before = fs::read(&fixture.main).unwrap();
-    let candidate = load_config(&fixture.main).unwrap();
-    assert!(matches!(
-        candidate.check_existing_log(),
-        Err(Error::Config("request log conflicts with another opened file"))
-    ));
-    assert!(matches!(
-        candidate.open_request_log(),
-        Err(Error::Config("request log conflicts with another opened file"))
-    ));
-    assert_eq!(fs::read(&fixture.main).unwrap(), before);
-}
-
-#[test]
-fn readonly_inputs_can_share_an_identity() {
+fn readonly_inputs_can_share_a_file() {
     let fixture = Fixture::new();
     fs::create_dir(fixture.root.join("certs")).unwrap();
     fs::create_dir(fixture.root.join("keys")).unwrap();
@@ -450,52 +355,6 @@ fn readonly_inputs_can_share_an_identity() {
     config["provider_auth"]["upstream_ca_file"] = path_value(&cert);
     fixture.main(&config);
     assert!(load_config(&fixture.main).is_ok());
-}
-
-#[test]
-fn request_log_open_preserves_existing_records() {
-    use std::io::Write;
-
-    let fixture = Fixture::new();
-    fixture.main(&fixture.config_with_log("requests.jsonl"));
-    let path = fixture.write("requests.jsonl", "existing record\n", 0o644);
-    let candidate = load_config(&fixture.main).unwrap();
-    candidate.check_existing_log().unwrap();
-    let (config, mut log) = candidate.open_request_log().unwrap();
-    assert_eq!(config.static_config.logging.request.file, path);
-    assert_eq!(fs::read_to_string(&path).unwrap(), "existing record\n");
-    log.write_all(b"new record\n").unwrap();
-    log.flush().unwrap();
-    assert_eq!(fs::read_to_string(&path).unwrap(), "existing record\nnew record\n");
-}
-
-#[cfg(unix)]
-#[test]
-fn rejects_writable_request_log_modes() {
-    let fixture = Fixture::new();
-    fixture.main(&fixture.config_with_log("requests.jsonl"));
-    let path = fixture.write("requests.jsonl", "existing record\n", 0o664);
-    for mode in [0o664, 0o646] {
-        set_mode(&path, mode);
-        let candidate = load_config(&fixture.main).unwrap();
-        assert!(matches!(
-            candidate.check_existing_log(),
-            Err(Error::File {
-                role: FileRole::RequestLog,
-                message: "invalid Unix mode for",
-                ..
-            })
-        ));
-        assert!(matches!(
-            candidate.open_request_log(),
-            Err(Error::File {
-                role: FileRole::RequestLog,
-                message: "invalid Unix mode for",
-                ..
-            })
-        ));
-        assert_eq!(fs::read_to_string(&path).unwrap(), "existing record\n");
-    }
 }
 
 #[test]
@@ -572,7 +431,5 @@ fn missing_paths_are_not_created() {
     let fixture = Fixture::new();
     fixture.main(&fixture.with_secrets(fixture.config(), "missing.yaml"));
     assert!(load_config(&fixture.main).is_err());
-    for path in ["missing.yaml", "logs"] {
-        assert!(!fixture.root.join(path).exists());
-    }
+    assert!(!fixture.root.join("missing.yaml").exists());
 }

@@ -2,10 +2,9 @@ use std::path::Path;
 
 use yaml_serde::Value;
 
-pub(crate) fn sample_config(policy_file: &Path, request_log: &Path) -> Value {
+pub(crate) fn sample_config(policy_file: &Path) -> Value {
     let mut config: Value = yaml_serde::from_str(include_str!("../../configs/config.yaml")).unwrap();
     config["policy"]["file"] = path_value(policy_file);
-    config["logging"]["request"]["file"] = path_value(request_log);
     config
 }
 

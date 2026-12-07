@@ -34,8 +34,8 @@ pub(super) fn serve(candidate: ConfigCandidate) -> Result<()> {
                 operation: "bind SOCKS5 listener",
                 source,
             })?;
-        let (config, file) = candidate.open_request_log()?;
-        let (audit, writer) = AuditLog::start(file);
+        let config = candidate.into_config();
+        let (audit, writer) = AuditLog::start(io::stdout());
         let result = run(listener, config, audit, signals).await;
         let log_result = writer
             .await
@@ -87,7 +87,8 @@ async fn run(
                         };
                         session_id = next_id;
                         let context = SessionContext { session_id, generation: config.generation, client: peer };
-                        sessions.spawn(socks5::serve(client, context, config.clone(), audit.clone(), stop_receiver.clone()));
+                        let session_audit = audit.for_session(config.static_config.logging.access.enabled);
+                        sessions.spawn(socks5::serve(client, context, config.clone(), session_audit, stop_receiver.clone()));
                     }
                     Err(source) => match classify_accept_error(&source) {
                         AcceptErrorAction::Retry => continue,
