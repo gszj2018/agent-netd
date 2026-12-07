@@ -14,7 +14,7 @@ mod executor;
 mod http;
 pub(crate) mod session;
 
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(all(test, any(target_os = "linux", target_os = "windows")))]
 #[path = "../unit_tests/provider_auth/mod_tests.rs"]
 mod tests;
 

@@ -17,7 +17,10 @@ use hyper::{
     service::service_fn,
 };
 use hyper_util::rt::{TokioExecutor, TokioIo};
-use rcgen::{BasicConstraints, CertificateParams, CertifiedIssuer, IsCa, KeyPair, KeyUsagePurpose};
+use rcgen::{
+    BasicConstraints, CertificateParams, CertifiedIssuer, DnType, ExtendedKeyUsagePurpose, IsCa, KeyPair,
+    KeyUsagePurpose,
+};
 use rustls::{
     ClientConfig, RootCertStore, ServerConfig,
     crypto::aws_lc_rs,
@@ -55,8 +58,9 @@ fn full(value: &'static str) -> TestBody {
     Full::new(Bytes::from_static(value.as_bytes())).boxed_unsync()
 }
 
-fn root_ca() -> CertifiedIssuer<'static, KeyPair> {
+fn root_ca(name: &str) -> CertifiedIssuer<'static, KeyPair> {
     let mut params = CertificateParams::default();
+    params.distinguished_name.push(DnType::CommonName, name);
     params.is_ca = IsCa::Ca(BasicConstraints::Constrained(0));
     params.key_usages = vec![KeyUsagePurpose::KeyCertSign];
     CertifiedIssuer::self_signed(params, KeyPair::generate().unwrap()).unwrap()
@@ -109,8 +113,8 @@ async fn provider_https_service() {
         for (downstream_h2, upstream_h2, via_socks) in [(false, true, false), (true, false, true)] {
             let temp = tempfile::tempdir().unwrap();
             let root = temp.path().canonicalize().unwrap();
-            let downstream = root_ca();
-            let upstream = root_ca();
+            let downstream = root_ca("Test Downstream Root CA");
+            let upstream = root_ca("Test Upstream Root CA");
             write_file(&root, "downstream.crt", &downstream.pem());
             write_file(&root, "downstream.key", &downstream.key().serialize_pem());
             write_file(&root, "upstream.crt", &upstream.pem());
@@ -121,10 +125,12 @@ async fn provider_https_service() {
             );
             let domain = if via_socks { "api.example.com" } else { "localhost" };
             let key = KeyPair::generate().unwrap();
-            let cert = CertificateParams::new(vec![domain.to_owned()])
-                .unwrap()
-                .signed_by(&key, &upstream)
-                .unwrap();
+            let mut params = CertificateParams::new(vec![domain.to_owned()]).unwrap();
+            params.distinguished_name.push(DnType::CommonName, domain);
+            params.key_usages = vec![KeyUsagePurpose::DigitalSignature];
+            params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
+            params.use_authority_key_identifier_extension = true;
+            let cert = params.signed_by(&key, &upstream).unwrap();
             let mut tls = ServerConfig::builder_with_provider(Arc::new(aws_lc_rs::default_provider()))
                 .with_safe_default_protocol_versions()
                 .unwrap()

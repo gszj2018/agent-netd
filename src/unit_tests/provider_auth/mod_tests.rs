@@ -1,6 +1,7 @@
 use super::*;
 use rcgen::{
-    BasicConstraints, CertificateParams, CertifiedIssuer, ExtendedKeyUsagePurpose, IsCa, KeyPair, KeyUsagePurpose,
+    BasicConstraints, CertificateParams, CertifiedIssuer, DnType, ExtendedKeyUsagePurpose, IsCa, KeyPair,
+    KeyUsagePurpose,
 };
 use rustls::{
     ServerConfig,
@@ -10,8 +11,9 @@ use std::time::Duration;
 use tokio::{io::duplex, time::timeout};
 use tokio_rustls::{TlsAcceptor, TlsConnector};
 
-fn root() -> CertifiedIssuer<'static, KeyPair> {
+fn root(name: &str) -> CertifiedIssuer<'static, KeyPair> {
     let mut params = CertificateParams::default();
+    params.distinguished_name.push(DnType::CommonName, name);
     params.is_ca = IsCa::Ca(BasicConstraints::Constrained(0));
     params.key_usages = vec![KeyUsagePurpose::KeyCertSign];
     CertifiedIssuer::self_signed(params, KeyPair::generate().unwrap()).unwrap()
@@ -19,11 +21,14 @@ fn root() -> CertifiedIssuer<'static, KeyPair> {
 
 #[tokio::test]
 async fn upstream_tls_requires_trusted_root_and_matching_hostname() {
-    let trusted = root();
-    let unrelated = root();
+    let trusted = root("Test Trusted Root CA");
+    let unrelated = root("Test Unrelated Root CA");
     let key = KeyPair::generate().unwrap();
     let mut params = CertificateParams::new(vec!["api.example.com".to_owned()]).unwrap();
+    params.distinguished_name.push(DnType::CommonName, "api.example.com");
+    params.key_usages = vec![KeyUsagePurpose::DigitalSignature];
     params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
+    params.use_authority_key_identifier_extension = true;
     let leaf = params.signed_by(&key, &trusted).unwrap();
     let server = Arc::new(
         ServerConfig::builder_with_provider(Arc::new(aws_lc_rs::default_provider()))
@@ -53,6 +58,15 @@ async fn upstream_tls_requires_trusted_root_and_matching_hostname() {
         })
         .await
         .unwrap();
-        assert_eq!(server_result.is_ok() && client_result.is_ok(), expected);
+        assert_eq!(
+            client_result.is_ok(),
+            expected,
+            "TLS verification for {domain}: client error: {:?}, server error: {:?}",
+            client_result.as_ref().err(),
+            server_result.as_ref().err(),
+        );
+        if expected {
+            assert!(server_result.is_ok(), "server error: {:?}", server_result.err());
+        }
     }
 }
