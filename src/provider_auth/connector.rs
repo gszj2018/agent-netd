@@ -4,7 +4,6 @@ use std::{
     future::Future,
     io,
     pin::Pin,
-    sync::Arc,
     task::{Context, Poll},
 };
 
@@ -17,7 +16,11 @@ use hyper_util::{
 use tokio::net::TcpStream;
 use tower_service::Service;
 
-use crate::{config::runtime::RuntimeConfig, destination::Destination, outbound};
+use crate::{
+    config::runtime::RuntimeConfig,
+    destination::Destination,
+    outbound::{self, SelectedRoute},
+};
 
 use super::{body::ProxyBody, executor::SessionExecutor, http::matches_authority};
 
@@ -26,7 +29,7 @@ pub(super) type HttpsClient = Client<HttpsConnector<TargetConnector>, ProxyBody>
 #[derive(Clone)]
 pub(super) struct TargetConnector {
     target: Destination,
-    config: Arc<RuntimeConfig>,
+    route: SelectedRoute,
 }
 
 impl Service<Uri> for TargetConnector {
@@ -51,8 +54,7 @@ impl Service<Uri> for TargetConnector {
                     "unexpected Provider destination",
                 ));
             }
-            let route = outbound::select_route(&this.config.upstream, &this.target.host);
-            let connected = outbound::connect(&this.target, route)
+            let connected = outbound::connect(&this.target, &this.route)
                 .await
                 .map_err(|_| io::Error::other("Provider connection failed"))?;
             Ok(TokioIo::new(connected.stream))
@@ -60,7 +62,12 @@ impl Service<Uri> for TargetConnector {
     }
 }
 
-pub(super) fn client(config: Arc<RuntimeConfig>, target: Destination, executor: SessionExecutor) -> HttpsClient {
+pub(super) fn client(
+    config: &RuntimeConfig,
+    target: Destination,
+    route: SelectedRoute,
+    executor: SessionExecutor,
+) -> HttpsClient {
     let tls = config
         .static_config
         .provider_tls
@@ -75,10 +82,7 @@ pub(super) fn client(config: Arc<RuntimeConfig>, target: Destination, executor: 
         .https_only()
         .enable_http1()
         .enable_http2()
-        .wrap_connector(TargetConnector {
-            target,
-            config: config.clone(),
-        });
+        .wrap_connector(TargetConnector { target, route });
     Client::builder(executor)
         .pool_timer(TokioTimer::new())
         .retry_canceled_requests(false)

@@ -33,7 +33,7 @@ async fn direct_connector_establishes_loopback_tcp() {
         let address = listener.local_addr().unwrap();
         let target = Destination::new(Host::Ip(address.ip()), address.port()).unwrap();
         let (connected, accepted) = tokio::join!(
-            outbound::connect(&target, outbound::SelectedRoute::Direct),
+            outbound::connect(&target, &outbound::SelectedRoute::Direct),
             listener.accept()
         );
         let connected = connected.unwrap();
@@ -73,16 +73,8 @@ async fn no_auth_upstream_connector_preserves_bound_address_and_buffered_payload
             stream.write_all(&response).await.unwrap();
             stream.shutdown().await.unwrap();
         };
-        let (connected, ()) = tokio::join!(
-            outbound::connect(
-                &target,
-                outbound::SelectedRoute::Upstream {
-                    server: &server,
-                    auth: None
-                }
-            ),
-            peer
-        );
+        let route = outbound::SelectedRoute::Upstream { server, auth: None };
+        let (connected, ()) = tokio::join!(outbound::connect(&target, &route), peer);
         let connected = connected.unwrap();
         assert_eq!(
             connected.bound,

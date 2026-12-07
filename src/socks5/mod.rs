@@ -143,7 +143,7 @@ impl Session {
                     } else {
                         RelayMode::TransparentTcp
                     }),
-                    route: route.map(SelectedRoute::kind),
+                    route: route.as_ref().map(SelectedRoute::kind),
                 },
             )
             .await;
@@ -172,13 +172,14 @@ impl Session {
             let provider = self.provider.insert(ProviderSession::new(
                 self.config.clone(),
                 target,
+                route,
                 self.context,
                 audit.clone(),
             ));
             return provider.run(client, server).await;
         }
 
-        let connected = match outbound::connect(&target, route).await {
+        let connected = match outbound::connect(&target, &route).await {
             Ok(connected) => connected,
             Err(error) => {
                 match &error {

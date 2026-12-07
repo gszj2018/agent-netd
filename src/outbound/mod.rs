@@ -1,6 +1,6 @@
 //! Outbound routing and TCP connection establishment after the session's ACL decision.
 
-use std::{io, net::SocketAddr};
+use std::{io, net::SocketAddr, sync::Arc};
 
 use tokio::net::TcpStream;
 
@@ -24,17 +24,17 @@ pub enum Route {
     Upstream,
 }
 
-#[derive(Clone, Copy)]
-pub enum SelectedRoute<'a> {
+#[derive(Clone)]
+pub enum SelectedRoute {
     Direct,
     Upstream {
-        server: &'a Destination,
-        auth: Option<&'a UpstreamAuth>,
+        server: Destination,
+        auth: Option<Arc<UpstreamAuth>>,
     },
 }
 
-impl SelectedRoute<'_> {
-    pub fn kind(self) -> Route {
+impl SelectedRoute {
+    pub fn kind(&self) -> Route {
         match self {
             Self::Direct => Route::Direct,
             Self::Upstream { .. } => Route::Upstream,
@@ -42,11 +42,11 @@ impl SelectedRoute<'_> {
     }
 }
 
-pub fn select_route<'a>(config: &'a UpstreamConfig, host: &Host) -> SelectedRoute<'a> {
+pub fn select_route(config: &UpstreamConfig, host: &Host) -> SelectedRoute {
     match config.socks.as_ref() {
         Some(server) if !config.exclude.matches(host) => SelectedRoute::Upstream {
-            server,
-            auth: config.auth.as_deref(),
+            server: server.clone(),
+            auth: config.auth.clone(),
         },
         _ => SelectedRoute::Direct,
     }
@@ -80,7 +80,7 @@ pub struct ConnectedTcp {
     pub bound: Option<Endpoint>,
 }
 
-pub async fn connect(target: &Destination, route: SelectedRoute<'_>) -> Result<ConnectedTcp, ConnectError> {
+pub async fn connect(target: &Destination, route: &SelectedRoute) -> Result<ConnectedTcp, ConnectError> {
     match route {
         SelectedRoute::Direct => {
             let stream = connect_tcp(target).await?;
@@ -89,7 +89,7 @@ pub async fn connect(target: &Destination, route: SelectedRoute<'_>) -> Result<C
         }
         SelectedRoute::Upstream { server, auth } => {
             let mut stream = connect_tcp(server).await?;
-            let bound = upstream::connect(&mut stream, target, auth).await?;
+            let bound = upstream::connect(&mut stream, target, auth.as_deref()).await?;
             Ok(ConnectedTcp {
                 stream,
                 bound: Some(bound),

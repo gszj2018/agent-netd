@@ -40,7 +40,7 @@ fn selects_route_using_the_original_host_type_and_exclude_rules() {
         let route = select_route(&config, &target.host);
         assert_eq!(route.kind(), expected);
         if let SelectedRoute::Upstream { server, auth } = route {
-            assert_eq!(Some(server), config.socks.as_ref());
+            assert_eq!(Some(&server), config.socks.as_ref());
             assert!(auth.is_none());
         }
     }

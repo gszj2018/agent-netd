@@ -26,7 +26,7 @@ use crate::{
     audit::{AuditLog, Event, Outcome, SessionContext, Target},
     config::runtime::RuntimeConfig,
     destination::{Destination, Host},
-    outbound,
+    outbound::{Route, SelectedRoute},
     relay::TransferStats,
 };
 
@@ -48,6 +48,7 @@ struct State {
     context: SessionContext,
     config: Arc<RuntimeConfig>,
     target: Destination,
+    route: Route,
     audit: AuditLog,
     client: HttpsClient,
     next_id: AtomicU64,
@@ -61,11 +62,13 @@ impl ProviderSession {
     pub(crate) fn new(
         config: Arc<RuntimeConfig>,
         target: Destination,
+        route: SelectedRoute,
         context: SessionContext,
         audit: AuditLog,
     ) -> Self {
         let tasks = Tasks::new();
-        let client = connector::client(config.clone(), target.clone(), tasks.executor());
+        let route_kind = route.kind();
+        let client = connector::client(&config, target.clone(), route, tasks.executor());
         let slots = Arc::new(Semaphore::new(
             config.static_config.limits.max_http_streams_per_connection as usize,
         ));
@@ -78,6 +81,7 @@ impl ProviderSession {
                 context,
                 config,
                 target,
+                route: route_kind,
                 audit,
                 client,
                 next_id: AtomicU64::new(0),
@@ -202,7 +206,7 @@ impl State {
                 Event::HttpDecision {
                     request_id: guard.id,
                     target: Target::new(&self.target.host, self.target.port.get()),
-                    route: outbound::select_route(&self.config.upstream, &self.target.host).kind(),
+                    route: self.route,
                     allowed: rejection.is_none(),
                     result: rejection.map(|(_, result)| result),
                 },
