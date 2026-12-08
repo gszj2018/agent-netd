@@ -17,11 +17,11 @@ fn generated_root_loads_and_rejects_unrelated_keys() {
 
 #[test]
 fn rejects_non_ca_and_invalid_validity() {
-    let key = Zeroizing::new(KeyPair::generate().unwrap());
-    let pem = Zeroizing::new(key.serialize_pem());
+    let key = KeyPair::generate().unwrap();
+    let pem = key.serialize_pem();
     let now = OffsetDateTime::now_utc();
     let mut params = CertificateParams::default();
-    let non_ca = params.self_signed(&*key).unwrap();
+    let non_ca = params.self_signed(&key).unwrap();
     assert!(Authority::load(non_ca.pem().as_bytes(), pem.as_bytes()).is_err());
     params.is_ca = IsCa::Ca(BasicConstraints::Constrained(0));
     params.key_usages = vec![KeyUsagePurpose::KeyCertSign];
@@ -31,7 +31,7 @@ fn rejects_non_ca_and_invalid_validity() {
     ] {
         params.not_before = start;
         params.not_after = end;
-        let invalid = params.self_signed(&*key).unwrap();
+        let invalid = params.self_signed(&key).unwrap();
         assert!(matches!(
             Authority::load(invalid.pem().as_bytes(), pem.as_bytes()),
             Err(Error::Tls("CA certificate is not currently valid"))

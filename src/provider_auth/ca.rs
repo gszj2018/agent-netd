@@ -68,7 +68,7 @@ pub(crate) fn certificates(pem: &[u8]) -> Result<Vec<CertificateDer<'static>>> {
 
 /// The fixed signing identity and its bounded in-memory leaf cache.
 pub struct Authority {
-    issuer: Issuer<'static, SigningIdentity>,
+    issuer: Issuer<'static, KeyPair>,
     not_before: OffsetDateTime,
     not_after: OffsetDateTime,
     cache: Cache<DomainName, Arc<CachedCertificate>>,
@@ -100,7 +100,7 @@ impl Authority {
             let _extra = extra.map(Zeroizing::new);
             return Err(Error::Tls("expected exactly one CA private key"));
         }
-        let key_pair = Zeroizing::new(KeyPair::try_from(&*key).map_err(|_| Error::Tls("invalid CA private key"))?);
+        let key_pair = KeyPair::try_from(&*key).map_err(|_| Error::Tls("invalid CA private key"))?;
         let (_, parsed) = parse_x509_certificate(&cert).map_err(|_| Error::Tls("invalid CA certificate"))?;
         parsed
             .extensions_map()
@@ -136,8 +136,8 @@ impl Authority {
         parsed
             .verify_signature(None)
             .map_err(|_| Error::Tls("invalid CA self-signature"))?;
-        let issuer = Issuer::from_ca_cert_der(&cert, SigningIdentity(key_pair))
-            .map_err(|_| Error::Tls("cannot load CA signing identity"))?;
+        let issuer =
+            Issuer::from_ca_cert_der(&cert, key_pair).map_err(|_| Error::Tls("cannot load CA signing identity"))?;
         Ok(Self {
             issuer,
             not_before: parsed.validity().not_before.to_datetime(),
@@ -205,26 +205,6 @@ impl Authority {
             not_before: params.not_before,
             not_after: params.not_after,
         }))
-    }
-}
-
-// rcgen's Zeroize implementation clears the retained DER representation.
-// Its signing backend retains its own internal key material.
-struct SigningIdentity(Zeroizing<KeyPair>);
-
-impl PublicKeyData for SigningIdentity {
-    fn der_bytes(&self) -> &[u8] {
-        self.0.der_bytes()
-    }
-
-    fn algorithm(&self) -> &'static rcgen::SignatureAlgorithm {
-        self.0.algorithm()
-    }
-}
-
-impl rcgen::SigningKey for SigningIdentity {
-    fn sign(&self, message: &[u8]) -> std::result::Result<Vec<u8>, rcgen::Error> {
-        self.0.sign(message)
     }
 }
 
