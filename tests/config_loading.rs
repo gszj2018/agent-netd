@@ -225,7 +225,7 @@ fn loads_referenced_credentials() {
     fixture.main(&fixture.with_secrets(fixture.config(), "credentials.yaml"));
     fixture.write(
         "credentials.yaml",
-        "api_keys: {}\nupstream_auths:\n  demo:\n    username: fictional-user\n    password: fictional-password",
+        "upstream_auths:\n  demo:\n    username: fictional-user\n    password: fictional-password",
         0o600,
     );
     let candidate = load_config(&fixture.main).unwrap();

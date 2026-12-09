@@ -7,13 +7,12 @@ server:
 policy:
   file: "/etc/agent-netd/policy.yaml"
 
-provider_auth: {}
-# Replace the empty mapping above with the following configuration for credential injection:
+# TLS configuration for credential injection:
 # provider_auth:
 #   ca:
 #     cert_file: "/etc/agent-netd/ca.crt"
 #     key_file: "/etc/agent-netd/ca.key"
-#   # Optional additional trust anchor for the upstream API:
+#   # Additional trust anchor for the upstream API:
 #   upstream_ca_file: "/etc/agent-netd/trusted-upstream-ca.pem"
 
 # Required when a credential is referenced. The file must be private.

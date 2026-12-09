@@ -24,21 +24,34 @@ fn compile_config(main: &Value, policy: &Value, secrets: &str) -> Result<Arc<Run
 }
 
 #[test]
-fn sample_compiles_into_deny_policy() {
-    let config = compile_config(
-        &sample_config(),
-        &sample_policy(),
-        include_str!("../../../configs/secrets.yaml"),
-    )
-    .unwrap();
+fn empty_config_sections_use_acl_default() {
     let host = Host::Domain(DomainName::parse("api.example.com").unwrap());
-    assert!(!config.acl.decide(&host).allowed);
-    assert!(!config.udp_enabled);
-    assert!(config.upstream.socks.is_none());
-    assert!(!config.provider_auth.has_targets());
-    assert_eq!(config.static_config.listen, "127.0.0.1:1080".parse().unwrap());
-    let candidate = ConfigCandidate { config };
-    assert!(candidate.check_ca_required().is_ok());
+    for explicit in [false, true] {
+        let mut main = sample_config();
+        let mut policy = sample_policy();
+        if explicit {
+            main["provider_auth"] = yaml_serde::from_str("{}").unwrap();
+            policy["acl"]["rules"] = yaml_serde::from_str("[]").unwrap();
+            policy["upstream"] = yaml_serde::from_str("exclude: []").unwrap();
+            policy["provider_auth"]["targets"] = yaml_serde::from_str("{}").unwrap();
+        }
+        let credentials = include_str!("../../../configs/secrets.yaml");
+        for (default, allowed) in [("deny", false), ("allow", true)] {
+            policy["acl"]["default"] = default.into();
+            let config = compile_config(&main, &policy, credentials).unwrap();
+            assert_eq!(config.acl.decide(&host).allowed, allowed);
+            assert!(!config.udp_enabled);
+            assert!(config.upstream.socks.is_none());
+            assert!(config.upstream.auth.is_none());
+            assert!(!config.upstream.exclude.matches(&host));
+            assert!(!config.provider_auth.has_targets());
+            assert!(config.static_config.provider_tls.ca.is_none());
+            assert!(config.static_config.provider_tls.upstream_ca_file.is_none());
+            assert_eq!(config.static_config.listen, "127.0.0.1:1080".parse().unwrap());
+            let candidate = ConfigCandidate { config };
+            assert!(candidate.check_ca_required().is_ok());
+        }
+    }
 }
 
 #[test]
@@ -157,6 +170,7 @@ fn upstream_socks_endpoint_is_optional() {
             Some(Destination::parse_endpoint(endpoint).unwrap())
         );
         assert!(config.upstream.auth.is_none());
+        assert!(!config.upstream.exclude.matches(&Host::Ip("127.0.0.1".parse().unwrap())));
     }
 }
 

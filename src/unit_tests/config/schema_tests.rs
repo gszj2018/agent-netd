@@ -37,7 +37,6 @@ fn requires_all_non_optional_config_fields() {
             &["server", "listen"],
             &["policy"],
             &["policy", "file"],
-            &["provider_auth"],
             &["logging"],
             &["logging", "error"],
             &["logging", "error", "level"],
@@ -52,18 +51,16 @@ fn requires_all_non_optional_config_fields() {
             &["limits", "max_http_header_bytes"],
         ],
     );
+    let mut policy = sample_policy();
+    policy["provider_auth"]["targets"] = yaml_serde::from_str("{}").unwrap();
     requires_fields::<PolicyFile>(
-        &sample_policy(),
+        &policy,
         FileRole::Policy,
         &[
             &["acl"],
             &["acl", "default"],
-            &["acl", "rules"],
             &["udp"],
             &["udp", "enabled"],
-            &["upstream"],
-            &["upstream", "exclude"],
-            &["provider_auth"],
             &["provider_auth", "targets"],
         ],
     );

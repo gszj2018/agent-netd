@@ -32,7 +32,7 @@ async fn reload_transaction_and_busy_admission() {
     main["provider_auth"]["ca"]["key_file"] = key_path.to_str().unwrap().into();
     write(&main_path, &yaml_serde::to_string(&main).unwrap());
     let mut policy = sample_policy();
-    let credentials = |value: &str| format!("api_keys: {{demo: {{value: {value}}}}}\nupstream_auths: {{}}\n");
+    let credentials = |value: &str| format!("api_keys: {{demo: {{value: {value}}}}}\n");
     write(&policy_path, &yaml_serde::to_string(&policy).unwrap());
     write(&secrets_path, &credentials("fixture-one"));
     let without_ca = load_config(&main_path).unwrap().into_config();
@@ -75,7 +75,7 @@ async fn reload_transaction_and_busy_admission() {
                     .to_owned()
             };
             assert_eq!(key(&second), "fixture-one");
-            write(&secrets_path, "api_keys: {}\nupstream_auths: {}\n");
+            write(&secrets_path, "{}");
             assert_eq!(coordinator.request().await, Err(ReloadError::Failed));
             assert!(Arc::ptr_eq(&second, &coordinator.snapshot()));
             write(&secrets_path, &credentials("fixture-two"));

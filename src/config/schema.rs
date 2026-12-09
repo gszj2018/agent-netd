@@ -21,6 +21,7 @@ mod tests;
 pub(super) struct ConfigFile {
     pub(super) server: Server,
     pub(super) policy: FileReference,
+    #[serde(default)]
     pub(super) provider_auth: ProviderTls,
     pub(super) secrets: Option<FileReference>,
     pub(super) logging: LoggingConfig,
@@ -55,7 +56,9 @@ pub(super) struct Server {
 pub(super) struct PolicyFile {
     pub(super) acl: Acl,
     pub(super) udp: Udp,
+    #[serde(default)]
     pub(super) upstream: Upstream,
+    #[serde(default)]
     pub(super) provider_auth: ProviderAuth,
 }
 
@@ -63,6 +66,7 @@ pub(super) struct PolicyFile {
 #[serde(deny_unknown_fields)]
 pub(super) struct Acl {
     pub(super) default: AccessAction,
+    #[serde(default)]
     pub(super) rules: Vec<AclRule>,
 }
 
@@ -105,22 +109,23 @@ pub(super) struct Udp {
     pub(super) enabled: bool,
 }
 
-#[derive(Deserialize)]
+#[derive(Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Upstream {
     pub(super) socks: Option<String>,
     pub(super) auth: Option<String>,
+    #[serde(default)]
     pub(super) exclude: Vec<ExcludeRule>,
 }
 
-#[derive(Deserialize)]
+#[derive(Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct ProviderTls {
     pub(super) ca: Option<CaConfig>,
     pub(super) upstream_ca_file: Option<PathBuf>,
 }
 
-#[derive(Deserialize)]
+#[derive(Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct ProviderAuth {
     pub(super) targets: HashMap<String, ProviderTarget>,

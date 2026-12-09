@@ -51,7 +51,9 @@ impl UpstreamAuth {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Credentials {
+    #[serde(default)]
     pub(super) api_keys: HashMap<String, ApiKey>,
+    #[serde(default)]
     pub(super) upstream_auths: HashMap<String, UpstreamAuth>,
 }
 
