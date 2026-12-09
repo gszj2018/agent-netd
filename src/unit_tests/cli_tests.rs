@@ -91,15 +91,19 @@ fn ca_accepts_config_argument() {
 
 #[cfg(unix)]
 #[test]
-fn unix_endpoint_requires_absolute_path() {
+fn unix_endpoint_accepts_relative_and_absolute_paths() {
     let cli = Cli::try_parse_from(["agent-netd", "reload", "--rpc-unix", "rpc.sock"]).unwrap();
     let Command::Reload { rpc } = cli.command else {
         panic!("expected reload");
     };
-    assert!(matches!(
-        rpc.endpoint(false),
-        Err(Error::Config("path must be absolute"))
-    ));
+    assert_eq!(rpc.endpoint(false).unwrap(), Some(RpcEndpoint::Unix("rpc.sock".into())));
+
+    let rpc = RpcOptions {
+        rpc_tcp: None,
+        rpc_unix: Some(PathBuf::new()),
+        rpc_named_pipe: None,
+    };
+    assert!(rpc.endpoint(false).is_err());
 
     let cli = Cli::try_parse_from(["agent-netd", "reload", "--rpc-unix", "/run/agent-netd.sock"]).unwrap();
     let Command::Reload { rpc } = cli.command else {

@@ -34,7 +34,7 @@ mod tests;
 
 const MAX_CONFIG_BYTES: usize = 1024 * 1024;
 
-pub(crate) fn check_absolute_path(path: &Path) -> Result<()> {
+fn check_absolute_path(path: &Path) -> Result<()> {
     if !path.is_absolute() {
         return Err(Error::Config("path must be absolute"));
     }

@@ -4,7 +4,7 @@ use clap::{Args, Parser, Subcommand};
 
 use crate::{
     app,
-    config::{check_absolute_path, load_config},
+    config::load_config,
     diagnostics,
     error::{Error, Result},
     rpc::{self, RpcEndpoint},
@@ -50,7 +50,7 @@ enum Command {
 struct RpcOptions {
     #[arg(long)]
     rpc_tcp: Option<SocketAddr>,
-    #[arg(long, help = "Absolute path to the RPC Unix socket")]
+    #[arg(long, help = "Path to the RPC Unix socket")]
     rpc_unix: Option<PathBuf>,
     #[arg(long)]
     rpc_named_pipe: Option<String>,
@@ -68,7 +68,9 @@ impl RpcOptions {
             if !cfg!(unix) {
                 return Err(Error::Unsupported("AF_UNIX RPC on this platform"));
             }
-            check_absolute_path(&path)?;
+            if path.as_os_str().is_empty() {
+                return Err(Error::Config("empty RPC Unix socket path"));
+            }
             return Ok(Some(RpcEndpoint::Unix(path)));
         }
         if let Some(name) = self.rpc_named_pipe {
