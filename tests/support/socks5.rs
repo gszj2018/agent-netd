@@ -71,6 +71,7 @@ impl Server {
             .args(extra_args)
             .env_remove("LISTEN_PID")
             .env_remove("LISTEN_FDS")
+            .env_remove("LISTEN_FDS_FIRST_FD")
             .env_remove("LISTEN_FDNAMES")
             .stdout(File::create(&stdout).unwrap())
             .stderr(File::create(&stderr).unwrap());

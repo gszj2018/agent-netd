@@ -14,6 +14,7 @@ pub(crate) fn run_cli(cwd: &Path, args: &[&str]) -> Output {
         .stdin(Stdio::null())
         .env_remove("LISTEN_PID")
         .env_remove("LISTEN_FDS")
+        .env_remove("LISTEN_FDS_FIRST_FD")
         .env_remove("LISTEN_FDNAMES");
     run_command(command)
 }
