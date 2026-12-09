@@ -21,6 +21,7 @@ use self::{
 };
 
 mod files;
+pub(crate) mod reload;
 pub mod runtime;
 mod schema;
 pub mod secrets;
@@ -56,12 +57,7 @@ impl ConfigCandidate {
     }
 
     pub(crate) fn check_ca_required(&self) -> Result<()> {
-        if self.config.provider_auth.has_targets() && self.config.static_config.provider_tls.authority.is_none() {
-            return Err(Error::Config(
-                "provider credential injection requires an existing CA; run agent-netd ca --config PATH first",
-            ));
-        }
-        Ok(())
+        check_ca_required(&self.config)
     }
 
     pub(crate) fn check_ca_creation(&self) -> Result<()> {
@@ -87,16 +83,7 @@ pub fn load_config(path: &Path) -> Result<ConfigCandidate> {
     let mut main = files::open_main(path)?;
     let raw: ConfigFile = parse(&files::read_text(&mut main, MAX_CONFIG_BYTES)?, FileRole::MainConfig)?;
     raw.check_paths()?;
-    let mut policy_file = files::open_required(FileRole::Policy, &raw.policy.file, Protection::Trusted)?;
-    let policy: PolicyFile = parse(&files::read_text(&mut policy_file, MAX_CONFIG_BYTES)?, FileRole::Policy)?;
-
-    let credentials = if let Some(reference) = raw.secrets.as_ref() {
-        let mut file = files::open_required(FileRole::Credentials, &reference.file, Protection::Private)?;
-        parse_credentials(&files::read_sensitive_text(&mut file, MAX_CONFIG_BYTES)?)?
-    } else {
-        Credentials::empty()
-    };
-    credentials.validate()?;
+    let (policy, credentials) = read_policy_files(&raw.policy.file, raw.secrets.as_ref().map(|r| r.file.as_path()))?;
     let authority = if let Some(paths) = &raw.provider_auth.ca {
         let cert = files::open_optional(FileRole::CaCertificate, &paths.cert_file, Protection::Trusted)?;
         let key = files::open_optional(FileRole::CaPrivateKey, &paths.key_file, Protection::Private)?;
@@ -124,8 +111,42 @@ pub fn load_config(path: &Path) -> Result<ConfigCandidate> {
         None
     };
     let static_config = build_static_config(raw, authority, upstream_client)?;
-    let config = build_runtime_config(static_config, policy, credentials)?;
+    let config = build_runtime_config(static_config, policy, credentials, 1)?;
     Ok(ConfigCandidate { config })
+}
+
+fn read_policy_files(policy_path: &Path, secrets_path: Option<&Path>) -> Result<(PolicyFile, Credentials)> {
+    let mut policy_file = files::open_required(FileRole::Policy, policy_path, Protection::Trusted)?;
+    let policy = parse(&files::read_text(&mut policy_file, MAX_CONFIG_BYTES)?, FileRole::Policy)?;
+    let credentials = if let Some(path) = secrets_path {
+        let mut file = files::open_required(FileRole::Credentials, path, Protection::Private)?;
+        parse_credentials(&files::read_sensitive_text(&mut file, MAX_CONFIG_BYTES)?)?
+    } else {
+        Credentials::empty()
+    };
+    credentials.validate()?;
+    Ok((policy, credentials))
+}
+
+fn check_ca_required(config: &RuntimeConfig) -> Result<()> {
+    if config.provider_auth.has_targets() && config.static_config.provider_tls.authority.is_none() {
+        return Err(Error::Config(
+            "provider credential injection requires an existing CA; run agent-netd ca --config PATH first",
+        ));
+    }
+    Ok(())
+}
+
+fn prepare_reload(current: &RuntimeConfig) -> Result<Arc<RuntimeConfig>> {
+    let generation = current
+        .generation
+        .checked_add(1)
+        .ok_or(Error::Config("configuration generation exhausted"))?;
+    let static_config = current.static_config.clone();
+    let (policy, credentials) = read_policy_files(&static_config.policy_file, static_config.secrets_file.as_deref())?;
+    let candidate = build_runtime_config(static_config, policy, credentials, generation)?;
+    check_ca_required(&candidate)?;
+    Ok(candidate)
 }
 
 fn resolve_provider_target(
@@ -190,6 +211,7 @@ fn build_runtime_config(
     static_config: Arc<StaticConfig>,
     policy: PolicyFile,
     credentials: Credentials,
+    generation: u64,
 ) -> Result<Arc<RuntimeConfig>> {
     if static_config.provider_tls.ca.is_none() && !policy.provider_auth.targets.is_empty() {
         return Err(Error::Config(
@@ -252,7 +274,7 @@ fn build_runtime_config(
         }
     }
     Ok(Arc::new(RuntimeConfig {
-        generation: 1,
+        generation,
         static_config,
         acl,
         udp_enabled: policy.udp.enabled,

@@ -26,6 +26,25 @@ pub(crate) struct Server {
 
 impl Server {
     pub(crate) async fn start(root: &Path, customize: impl FnOnce(&mut YamlValue, &mut YamlValue)) -> Self {
+        Self::start_with_args(root, customize, &[]).await
+    }
+
+    pub(crate) async fn start_with_args(
+        root: &Path,
+        customize: impl FnOnce(&mut YamlValue, &mut YamlValue),
+        extra_args: &[&str],
+    ) -> Self {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_agent-netd"));
+        command.stdin(Stdio::null());
+        Self::start_with_command(root, customize, extra_args, command).await
+    }
+
+    pub(crate) async fn start_with_command(
+        root: &Path,
+        customize: impl FnOnce(&mut YamlValue, &mut YamlValue),
+        extra_args: &[&str],
+        mut command: Command,
+    ) -> Self {
         let reservation = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let address = reservation.local_addr().unwrap();
         let config = root.join("config.yaml");
@@ -46,14 +65,13 @@ impl Server {
             fs::set_permissions(&config, fs::Permissions::from_mode(0o600)).unwrap();
             fs::set_permissions(&policy, fs::Permissions::from_mode(0o600)).unwrap();
         }
-        let mut command = Command::new(env!("CARGO_BIN_EXE_agent-netd"));
         command
             .current_dir(root)
             .args(["serve", "--config", "config.yaml"])
+            .args(extra_args)
             .env_remove("LISTEN_PID")
             .env_remove("LISTEN_FDS")
             .env_remove("LISTEN_FDNAMES")
-            .stdin(Stdio::null())
             .stdout(File::create(&stdout).unwrap())
             .stderr(File::create(&stderr).unwrap());
         drop(reservation);
@@ -63,6 +81,9 @@ impl Server {
             stdout,
             address,
         };
+        let rpc_enabled = extra_args
+            .iter()
+            .any(|arg| matches!(*arg, "--rpc-tcp" | "--rpc-unix" | "--rpc-named-pipe" | "--rpc-systemd"));
         timeout(Duration::from_secs(10), async {
             loop {
                 let text = fs::read_to_string(&server.stderr).unwrap_or_default();
@@ -70,7 +91,7 @@ impl Server {
                     server.child.try_wait().unwrap().is_none(),
                     "server exited before readiness: {text}"
                 );
-                if text.contains("SOCKS5 listener ready") {
+                if text.contains("SOCKS5 listener ready") && (!rpc_enabled || text.contains("RPC listener ready")) {
                     break;
                 }
                 sleep(Duration::from_millis(10)).await;
@@ -110,6 +131,29 @@ impl Server {
         })
         .await
         .unwrap_or_else(|_| panic!("missing end event {result} for {client}: {:?}", self.records()))
+    }
+
+    #[cfg(unix)]
+    pub(crate) async fn hangup(&mut self, generation: u64) {
+        assert!(self.child.try_wait().unwrap().is_none());
+        use rustix::process::{Pid, Signal, kill_process};
+        kill_process(Pid::from_raw(self.child.id().try_into().unwrap()).unwrap(), Signal::HUP).unwrap();
+        timeout(Duration::from_secs(5), async {
+            loop {
+                let text = fs::read_to_string(&self.stderr).unwrap();
+                assert!(self.child.try_wait().unwrap().is_none(), "service exited: {text}");
+                if text.lines().any(|line| {
+                    line.contains("Configuration reload committed")
+                        && line.contains("source=\"sighup\"")
+                        && line.contains(&format!("generation={generation}"))
+                }) {
+                    break;
+                }
+                sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("SIGHUP reload deadline");
     }
 
     #[cfg(unix)]

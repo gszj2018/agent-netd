@@ -20,7 +20,7 @@ fn compile_config(main: &Value, policy: &Value, secrets: &str) -> Result<Arc<Run
     let credentials = parse_credentials(secrets)?;
     credentials.validate()?;
     let static_config = build_static_config(raw, None, None)?;
-    build_runtime_config(static_config, policy, credentials)
+    build_runtime_config(static_config, policy, credentials, 1)
 }
 
 #[test]

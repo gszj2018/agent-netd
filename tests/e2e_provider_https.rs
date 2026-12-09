@@ -35,7 +35,7 @@ use tokio::{
 };
 use tokio_rustls::{TlsAcceptor, TlsConnector, client::TlsStream};
 
-use support::{config::path_value, socks5::Server};
+use support::{config::path_value, e2e::run_cli, socks5::Server};
 
 mod support;
 
@@ -224,23 +224,30 @@ async fn provider_https_service() {
                     });
                 }
             });
-            let server = Server::start(&root, |main, policy| {
-                main["provider_auth"]["ca"]["cert_file"] = path_value(&root.join("downstream.crt"));
-                main["provider_auth"]["ca"]["key_file"] = path_value(&root.join("downstream.key"));
-                main["provider_auth"]["upstream_ca_file"] = path_value(&root.join("upstream.crt"));
-                main["secrets"]["file"] = path_value(&root.join("secrets.yaml"));
-                main["logging"]["error"]["level"] = "trace".into();
-                policy["acl"]["default"] = "allow".into();
-                if let Some(port) = socks_port {
-                    policy["upstream"]["socks"] = format!("127.0.0.1:{port}").into();
-                }
-                policy["provider_auth"]["targets"][domain] = yaml_serde::from_str(if via_socks {
-                    "auth: {kind: header, header: x-api-key}\nmapping: {placeholder: demo}"
-                } else {
-                    "auth: {kind: bearer}\nmapping: {placeholder: demo}"
-                })
-                .unwrap();
-            })
+            let rpc_reservation = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let rpc = rpc_reservation.local_addr().unwrap().to_string();
+            let server = Server::start_with_args(
+                &root,
+                |main, policy| {
+                    drop(rpc_reservation);
+                    main["provider_auth"]["ca"]["cert_file"] = path_value(&root.join("downstream.crt"));
+                    main["provider_auth"]["ca"]["key_file"] = path_value(&root.join("downstream.key"));
+                    main["provider_auth"]["upstream_ca_file"] = path_value(&root.join("upstream.crt"));
+                    main["secrets"]["file"] = path_value(&root.join("secrets.yaml"));
+                    main["logging"]["error"]["level"] = "trace".into();
+                    policy["acl"]["default"] = "allow".into();
+                    if let Some(port) = socks_port {
+                        policy["upstream"]["socks"] = format!("127.0.0.1:{port}").into();
+                    }
+                    policy["provider_auth"]["targets"][domain] = yaml_serde::from_str(if via_socks {
+                        "auth: {kind: header, header: x-api-key}\nmapping: {placeholder: demo}"
+                    } else {
+                        "auth: {kind: bearer}\nmapping: {placeholder: demo}"
+                    })
+                    .unwrap();
+                },
+                &["--rpc-tcp", &rpc],
+            )
             .await;
             let tls = connect(&server, domain, port, &root, downstream_h2).await;
             let mut client_tasks = JoinSet::new();
@@ -278,6 +285,41 @@ async fn provider_https_service() {
                     body.frame().await.unwrap().unwrap().into_data().unwrap(),
                     b"data: first\n\n".as_slice()
                 );
+                // Commit new credentials while an HTTP/2 SSE stream is active.
+                write_file(
+                    &root,
+                    "secrets.yaml",
+                    "api_keys: {demo: {value: fictional-new-key}}\nupstream_auths: {}\n",
+                );
+                let output = run_cli(&root, &["reload", "--rpc-tcp", &rpc]);
+                assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+                assert!(String::from_utf8_lossy(&output.stdout).contains("generation 2"));
+                let response = sender
+                    .send_request(request("/old-session", Some("placeholder")))
+                    .await
+                    .unwrap();
+                assert_eq!(response.status(), StatusCode::ACCEPTED);
+                assert_eq!(
+                    response.into_body().collect().await.unwrap().to_bytes(),
+                    b"response".as_slice()
+                );
+                let second = connect(&server, domain, port, &root, true).await;
+                let (mut second_sender, connection) =
+                    hyper::client::conn::http2::handshake(TokioExecutor::new(), TokioIo::new(second))
+                        .await
+                        .unwrap();
+                client_tasks.spawn(async move {
+                    let _ = connection.await;
+                });
+                let response = second_sender
+                    .send_request(request("/new-session", Some("placeholder")))
+                    .await
+                    .unwrap();
+                assert_eq!(response.status(), StatusCode::ACCEPTED);
+                assert_eq!(
+                    response.into_body().collect().await.unwrap().to_bytes(),
+                    b"response".as_slice()
+                );
                 let response = sender.send_request(request("/plain", None)).await.unwrap();
                 assert_eq!(response.status(), StatusCode::ACCEPTED);
                 assert_eq!(
@@ -297,10 +339,20 @@ async fn provider_https_service() {
                         Bytes::from_static(b"payload")
                     )
                 );
-                assert_eq!(
-                    requests.recv().await.unwrap().1,
-                    ("/plain".into(), None, Bytes::from_static(b"payload"))
-                );
+                for (path, credential) in [
+                    ("/old-session", Some("fictional-api-key")),
+                    ("/new-session", Some("fictional-new-key")),
+                    ("/plain", None),
+                ] {
+                    assert_eq!(
+                        requests.recv().await.unwrap().1,
+                        (
+                            path.into(),
+                            credential.map(str::to_owned),
+                            Bytes::from_static(b"payload")
+                        )
+                    );
+                }
             } else {
                 let (mut sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(tls)).await.unwrap();
                 client_tasks.spawn(async move {
@@ -368,7 +420,7 @@ async fn provider_https_service() {
             timeout(Duration::from_secs(5), async {
                 loop {
                     let records = server.records();
-                    let (sessions, requests) = if downstream_h2 { (1, 3) } else { (2, 4) };
+                    let (sessions, requests) = if downstream_h2 { (2, 5) } else { (2, 4) };
                     if records.iter().filter(|record| record["event"] == "end").count() == sessions {
                         assert_eq!(
                             records.iter().filter(|r| r["event"] == "http_decision").count(),
@@ -385,6 +437,7 @@ async fn provider_https_service() {
             for path in [&server.stdout, &server.stderr] {
                 let text = fs::read_to_string(path).unwrap();
                 assert!(!text.contains("fictional-api-key"));
+                assert!(!text.contains("fictional-new-key"));
                 assert!(!text.contains("placeholder"));
             }
             upstream_tasks.shutdown().await;

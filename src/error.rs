@@ -56,6 +56,8 @@ pub enum Error {
     Audit,
     #[error("TLS: {0}")]
     Tls(&'static str),
-    #[error("not implemented in this development stage: {0}")]
+    #[error("RPC: {0}")]
+    Rpc(&'static str),
+    #[error("unsupported: {0}")]
     Unsupported(&'static str),
 }

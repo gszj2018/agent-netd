@@ -7,6 +7,7 @@ use crate::{
     config::{check_absolute_path, load_config},
     diagnostics,
     error::{Error, Result},
+    rpc::{self, RpcEndpoint},
 };
 
 #[cfg(test)]
@@ -53,14 +54,6 @@ struct RpcOptions {
     rpc_unix: Option<PathBuf>,
     #[arg(long)]
     rpc_named_pipe: Option<String>,
-}
-
-#[derive(Debug, PartialEq, Eq)]
-enum RpcEndpoint {
-    Tcp(SocketAddr),
-    Unix(PathBuf),
-    NamedPipe(String),
-    Systemd,
 }
 
 impl RpcOptions {
@@ -114,54 +107,24 @@ impl Cli {
                 rpc,
                 rpc_systemd,
             } => {
-                let endpoint = rpc.endpoint(rpc_systemd)?;
-                #[cfg(target_os = "linux")]
-                check_inactive_systemd(std::env::var_os("LISTEN_PID"), std::env::var_os("LISTEN_FDS"))?;
-                if endpoint.is_some() {
-                    return Err(Error::Unsupported("RPC service"));
-                }
+                let endpoint = rpc::transport::prepare(rpc.endpoint(rpc_systemd)?)?;
                 let candidate = load_config(&config)?;
                 diagnostics::init(&candidate.config().static_config.logging.error)?;
                 candidate.check_ca_required()?;
-                app::serve(candidate)
+                app::serve(candidate, endpoint)
             }
             Command::Ca { config } => {
                 let candidate = load_config(&config)?;
                 candidate.create_ca()
             }
             Command::Reload { rpc } => {
-                rpc.endpoint(false)?
+                let endpoint = rpc
+                    .endpoint(false)?
                     .ok_or(Error::Config("reload requires an RPC endpoint"))?;
-                Err(Error::Unsupported("RPC reload client"))
+                rpc::reload(endpoint)
             }
         }
     }
-}
-
-// RPC activation is not implemented yet. Reject activation for this process before
-// starting any service resources. The full descriptor checks belong to stage six.
-#[cfg(target_os = "linux")]
-fn check_inactive_systemd(pid: Option<std::ffi::OsString>, fds: Option<std::ffi::OsString>) -> Result<()> {
-    let Some(pid) = pid else {
-        return Ok(());
-    };
-    let pid = pid
-        .to_str()
-        .and_then(|pid| pid.parse::<u32>().ok())
-        .filter(|pid| *pid != 0)
-        .ok_or(Error::Config("invalid systemd activation PID"))?;
-    if pid != std::process::id() {
-        return Ok(());
-    }
-    let fds = fds
-        .as_deref()
-        .and_then(|fds| fds.to_str())
-        .and_then(|fds| fds.parse::<u32>().ok())
-        .ok_or(Error::Config("invalid systemd activation FD count"))?;
-    if fds != 0 {
-        return Err(Error::Unsupported("systemd socket activation"));
-    }
-    Ok(())
 }
 
 pub(super) fn run() -> ExitCode {

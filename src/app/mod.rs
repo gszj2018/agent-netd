@@ -12,8 +12,12 @@ use tokio::{
 
 use crate::{
     audit::{AuditLog, SessionContext},
-    config::{ConfigCandidate, runtime::RuntimeConfig},
+    config::{ConfigCandidate, reload::Coordinator, runtime::RuntimeConfig},
     error::{Error, Result},
+    rpc::{
+        self,
+        transport::{Listener as RpcListener, PreparedEndpoint},
+    },
     socks5,
 };
 
@@ -21,7 +25,7 @@ use self::accept::{ACCEPT_BACKOFF, AcceptErrorAction, classify_accept_error, wai
 
 mod accept;
 
-pub(super) fn serve(candidate: ConfigCandidate) -> Result<()> {
+pub(super) fn serve(candidate: ConfigCandidate, endpoint: Option<PreparedEndpoint>) -> Result<()> {
     let runtime = runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
@@ -40,9 +44,21 @@ pub(super) fn serve(candidate: ConfigCandidate) -> Result<()> {
                 operation: "bind SOCKS5 listener",
                 source,
             })?;
+        tracing::info!(listen = %candidate.config().static_config.listen, generation = candidate.config().generation, "SOCKS5 listener ready");
+        let rpc_listener = match endpoint {
+            Some(endpoint) => {
+                let listener = RpcListener::bind(endpoint).await.map_err(|source| Error::Service {
+                    operation: "bind RPC listener",
+                    source,
+                })?;
+                tracing::info!("RPC listener ready");
+                Some(listener)
+            }
+            None => None,
+        };
         let config = candidate.into_config();
         let (audit, writer) = AuditLog::start(io::stdout());
-        let result = run(listener, config, audit, signals).await;
+        let result = run(listener, rpc_listener, config, audit, signals).await;
         let log_result = writer
             .await
             .map_err(|_| Error::Audit)
@@ -57,6 +73,7 @@ pub(super) fn serve(candidate: ConfigCandidate) -> Result<()> {
 
 async fn run(
     listener: TcpListener,
+    mut rpc_listener: Option<RpcListener>,
     config: Arc<RuntimeConfig>,
     audit: AuditLog,
     mut signals: ShutdownSignals,
@@ -69,13 +86,53 @@ async fn run(
     let mut sessions = JoinSet::new();
     let mut session_id = 0u64;
     let mut accept_retry_at = None;
-    tracing::info!(listen = %config.static_config.listen, generation = config.generation, "SOCKS5 listener ready");
+    let coordinator = Arc::new(Coordinator::new(config));
+    let mut reload_worker = tokio::spawn({
+        let coordinator = coordinator.clone();
+        async move { coordinator.run().await }
+    });
+    let mut worker_finished = false;
+    let mut rpc_sessions = JoinSet::new();
+    let mut rpc_retry_at = None;
     let result = loop {
         tokio::select! {
             biased;
-            () = signals.wait() => break Ok(()),
+            signal = signals.wait() => match signal {
+                Signal::Shutdown => break Ok(()),
+                #[cfg(unix)]
+                Signal::Reload => coordinator.signal(),
+            },
+            result = &mut reload_worker => {
+                worker_finished = true;
+                tracing::error!(panicked = result.is_err(), "Reload worker stopped unexpectedly");
+                break Err(Error::Service { operation: "supervise reload worker", source: io::Error::other("reload worker stopped") });
+            }
             Some(result) = sessions.join_next(), if !sessions.is_empty() => {
                 report_session_join(result);
+            }
+            Some(result) = rpc_sessions.join_next(), if !rpc_sessions.is_empty() => {
+                if let Err(error) = result {
+                    tracing::error!(panicked = error.is_panic(), "RPC connection task failed");
+                }
+            }
+            incoming = async {
+                wait_for_accept_retry(rpc_retry_at).await;
+                rpc_listener.as_mut().unwrap().accept().await
+            }, if rpc_listener.is_some() => {
+                rpc_retry_at = None;
+                match incoming {
+                    Ok(stream) => {
+                        rpc_sessions.spawn(rpc::serve(stream, coordinator.clone(), stop_receiver.clone()));
+                    }
+                    Err(source) => match classify_accept_error(&source) {
+                        AcceptErrorAction::Retry => continue,
+                        AcceptErrorAction::Backoff => {
+                            rpc_retry_at = Some(Instant::now() + ACCEPT_BACKOFF);
+                            tracing::warn!(kind = ?source.kind(), os_error = source.raw_os_error(), "RPC accept failed; backing off");
+                        }
+                        AcceptErrorAction::Fatal => break Err(Error::Service { operation: "accept RPC connection", source }),
+                    },
+                }
             }
             incoming = async {
                 wait_for_accept_retry(accept_retry_at).await;
@@ -95,9 +152,10 @@ async fn run(
                             });
                         };
                         session_id = next_id;
+                        let config = coordinator.snapshot();
                         let context = SessionContext { session_id, generation: config.generation, client: peer };
                         let session_audit = audit.for_session(config.static_config.logging.access.enabled);
-                        sessions.spawn(socks5::serve(client, context, config.clone(), session_audit, stop_receiver.clone(), udp_slots.clone()));
+                        sessions.spawn(socks5::serve(client, context, config, session_audit, stop_receiver.clone(), udp_slots.clone()));
                     }
                     Err(source) => match classify_accept_error(&source) {
                         AcceptErrorAction::Retry => continue,
@@ -111,16 +169,36 @@ async fn run(
             }
         }
     };
+    coordinator.close();
     drop(listener);
     tracing::info!(
         remaining = sessions.len(),
         "SOCKS5 listener stopped; cancelling sessions"
     );
+    if let Some(listener) = rpc_listener {
+        drop(listener);
+        tracing::info!("RPC listener stopped");
+    }
     force_stop.send_replace(true);
     drain(&mut sessions).await;
+    while let Some(result) = rpc_sessions.join_next().await {
+        if let Err(error) = result {
+            tracing::error!(panicked = error.is_panic(), "RPC connection task failed");
+        }
+    }
+    // A blocking file read cannot be forcibly cancelled. Wait for the worker
+    // to finish and discard any candidate not published before close().
+    let reload_result = if worker_finished {
+        Ok(())
+    } else {
+        reload_worker.await.map_err(|_| Error::Service {
+            operation: "join reload worker",
+            source: io::Error::other("reload worker failed"),
+        })
+    };
     drop(audit);
     tracing::info!("SOCKS5 sessions stopped");
-    result
+    result.and(reload_result)
 }
 
 async fn drain(sessions: &mut JoinSet<()>) {
@@ -135,11 +213,19 @@ fn report_session_join(result: std::result::Result<(), tokio::task::JoinError>) 
     }
 }
 
+enum Signal {
+    Shutdown,
+    #[cfg(unix)]
+    Reload,
+}
+
 struct ShutdownSignals {
     #[cfg(unix)]
     interrupt: tokio::signal::unix::Signal,
     #[cfg(unix)]
     terminate: tokio::signal::unix::Signal,
+    #[cfg(unix)]
+    hangup: tokio::signal::unix::Signal,
     #[cfg(windows)]
     interrupt: tokio::signal::windows::CtrlC,
 }
@@ -152,6 +238,7 @@ impl ShutdownSignals {
             Ok(Self {
                 interrupt: signal(SignalKind::interrupt())?,
                 terminate: signal(SignalKind::terminate())?,
+                hangup: signal(SignalKind::hangup())?,
             })
         }
         #[cfg(windows)]
@@ -162,15 +249,18 @@ impl ShutdownSignals {
         }
     }
 
-    async fn wait(&mut self) {
+    async fn wait(&mut self) -> Signal {
         #[cfg(unix)]
         tokio::select! {
-            _ = self.interrupt.recv() => {},
-            _ = self.terminate.recv() => {},
+            biased;
+            _ = self.interrupt.recv() => Signal::Shutdown,
+            _ = self.terminate.recv() => Signal::Shutdown,
+            _ = self.hangup.recv() => Signal::Reload,
         }
         #[cfg(windows)]
         {
             self.interrupt.recv().await;
+            Signal::Shutdown
         }
     }
 }

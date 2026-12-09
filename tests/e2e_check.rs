@@ -58,9 +58,15 @@ fn check_is_read_only() {
     reservation.set_nonblocking(true).unwrap();
     assert_eq!(reservation.accept().unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
     fs::write(&policy, &policy_text).unwrap();
+    let socks = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let socks_addr = socks.local_addr().unwrap();
+    service_config["server"]["listen"] = socks_addr.to_string().into();
+    fs::write(&config, yaml_text(&service_config)).unwrap();
+    drop(socks);
     let output = run_cli(&root, &["serve", "--config", config_arg, "--rpc-tcp", &listen]);
     assert_eq!(output.status.code(), Some(1));
-    assert!(String::from_utf8_lossy(&output.stderr).contains("RPC service"));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("bind RPC listener"));
+    assert!(std::net::TcpListener::bind(socks_addr).is_ok());
     drop(reservation);
     assert_eq!(fs::read_dir(&project).unwrap().count(), 2);
 

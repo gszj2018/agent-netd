@@ -7,12 +7,21 @@ use std::{
 };
 
 pub(crate) fn run_cli(cwd: &Path, args: &[&str]) -> Output {
-    let mut stdout = tempfile::tempfile().expect("create stdout capture");
-    let mut stderr = tempfile::tempfile().expect("create stderr capture");
-    let mut child = Command::new(env!("CARGO_BIN_EXE_agent-netd"))
+    let mut command = Command::new(env!("CARGO_BIN_EXE_agent-netd"));
+    command
         .current_dir(cwd)
         .args(args)
         .stdin(Stdio::null())
+        .env_remove("LISTEN_PID")
+        .env_remove("LISTEN_FDS")
+        .env_remove("LISTEN_FDNAMES");
+    run_command(command)
+}
+
+pub(crate) fn run_command(mut command: Command) -> Output {
+    let mut stdout = tempfile::tempfile().expect("create stdout capture");
+    let mut stderr = tempfile::tempfile().expect("create stderr capture");
+    let mut child = command
         .stdout(stdout.try_clone().expect("duplicate stdout capture"))
         .stderr(stderr.try_clone().expect("duplicate stderr capture"))
         .spawn()

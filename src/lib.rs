@@ -11,6 +11,7 @@ pub mod error;
 pub mod outbound;
 pub mod provider_auth;
 pub mod relay;
+mod rpc;
 pub mod socks5;
 
 #[cfg(test)]
