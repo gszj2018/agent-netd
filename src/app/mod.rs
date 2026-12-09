@@ -122,7 +122,7 @@ async fn run(
                 rpc_retry_at = None;
                 match incoming {
                     Ok(stream) => {
-                        rpc_sessions.spawn(rpc::serve(stream, coordinator.clone(), stop_receiver.clone()));
+                        rpc_sessions.spawn(rpc::server::serve(stream, coordinator.clone(), stop_receiver.clone()));
                     }
                     Err(source) => match classify_accept_error(&source) {
                         AcceptErrorAction::Retry => continue,

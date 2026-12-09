@@ -123,7 +123,7 @@ impl Cli {
                 let endpoint = rpc
                     .endpoint(false)?
                     .ok_or(Error::Config("reload requires an RPC endpoint"))?;
-                rpc::reload(endpoint)
+                rpc::client::reload(endpoint)
             }
         }
     }
