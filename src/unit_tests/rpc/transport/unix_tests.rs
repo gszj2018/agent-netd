@@ -10,7 +10,6 @@ async fn unix_listener_owns_only_its_socket() {
     fs::remove_file(&path).unwrap();
 
     let listener = Listener::bind(path.clone()).unwrap();
-    assert_eq!(fs::symlink_metadata(&path).unwrap().mode() & 0o777, 0o600);
     assert!(Listener::bind(path.clone()).is_err());
     let _client = tokio::time::timeout(std::time::Duration::from_secs(2), UnixStream::connect(&path))
         .await

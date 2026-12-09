@@ -1,13 +1,9 @@
 use std::{
     fs, io,
-    os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt},
+    os::unix::fs::{FileTypeExt, MetadataExt},
     path::PathBuf,
 };
 
-use rustix::{
-    io::{FdFlags, fcntl_setfd},
-    net::{self, AddressFamily, SocketAddrUnix, SocketType},
-};
 use tokio::net::{UnixListener, UnixStream};
 
 #[cfg(test)]
@@ -21,12 +17,7 @@ pub(super) struct Listener {
 
 impl Listener {
     pub(super) fn bind(path: PathBuf) -> io::Result<Self> {
-        let address = SocketAddrUnix::new(&path)?;
-        let fd = net::socket(AddressFamily::UNIX, SocketType::STREAM, None)?;
-        fcntl_setfd(&fd, FdFlags::CLOEXEC)?;
-        // Bind without listening: install restrictive permissions before any
-        // client can connect. The parent directory must be trusted.
-        net::bind(&fd, &address)?;
+        let listener = UnixListener::bind(&path)?;
         let metadata = fs::symlink_metadata(&path)?;
         if !metadata.file_type().is_socket() {
             return Err(io::Error::other("RPC socket path changed during bind"));
@@ -36,12 +27,8 @@ impl Listener {
             device: metadata.dev(),
             inode: metadata.ino(),
         };
-        fs::set_permissions(&owned.path, fs::Permissions::from_mode(0o600))?;
-        net::listen(&fd, 128)?;
-        let listener = std::os::unix::net::UnixListener::from(fd);
-        listener.set_nonblocking(true)?;
         Ok(Self {
-            listener: UnixListener::from_std(listener)?,
+            listener,
             _path: Some(owned),
         })
     }

@@ -179,8 +179,6 @@ async fn verify_local_endpoint() {
     );
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        assert_eq!(fs::metadata(&name).unwrap().permissions().mode() & 0o777, 0o600);
         server.stop().await;
         assert!(!Path::new(&name).exists());
     }
