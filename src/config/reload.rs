@@ -20,7 +20,7 @@ pub(crate) enum ReloadError {
     ShuttingDown,
 }
 
-type Outcome = std::result::Result<u64, ReloadError>;
+type Outcome = Result<u64, ReloadError>;
 
 enum Trigger {
     Rpc(oneshot::Sender<Outcome>),
@@ -92,7 +92,7 @@ impl Coordinator {
         reply.await.unwrap_or(Err(ReloadError::ShuttingDown))
     }
 
-    fn admit(&self) -> std::result::Result<oneshot::Receiver<Outcome>, ReloadError> {
+    fn admit(&self) -> Result<oneshot::Receiver<Outcome>, ReloadError> {
         let mut state = self.state.lock().unwrap();
         match state.phase {
             Phase::Closed => return Err(ReloadError::ShuttingDown),

@@ -92,8 +92,8 @@ pub struct Endpoint {
     pub port: u16,
 }
 
-impl From<std::net::SocketAddr> for Endpoint {
-    fn from(address: std::net::SocketAddr) -> Self {
+impl From<SocketAddr> for Endpoint {
+    fn from(address: SocketAddr) -> Self {
         Self {
             host: Host::Ip(address.ip()),
             port: address.port(),
@@ -117,8 +117,8 @@ impl Destination {
 
     /// Parse a textual host and port, not a typed SOCKS5 address.
     pub fn parse_endpoint(input: &str) -> Result<Self> {
-        if let Ok(addr) = input.parse::<std::net::SocketAddr>() {
-            if let std::net::SocketAddr::V6(v6) = addr
+        if let Ok(addr) = input.parse::<SocketAddr>() {
+            if let SocketAddr::V6(v6) = addr
                 && v6.scope_id() != 0
             {
                 return Err(Error::Address("scoped IPv6 destination address"));

@@ -164,7 +164,7 @@ async fn request(client: &mut TcpStream, address: &[u8]) -> (u8, SocketAddr) {
         1 => {
             let mut bytes = [0; 4];
             client.read_exact(&mut bytes).await.unwrap();
-            std::net::Ipv4Addr::from(bytes).into()
+            Ipv4Addr::from(bytes).into()
         }
         4 => {
             let mut bytes = [0; 16];
