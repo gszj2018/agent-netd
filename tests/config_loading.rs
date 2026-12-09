@@ -18,6 +18,7 @@ use yaml_serde::Value;
 
 mod support;
 
+#[cfg(unix)]
 const EMPTY_CREDENTIALS: &str = "api_keys: {}\nupstream_auths: {}\n";
 
 fn set_mode(_path: &Path, _mode: u32) {
