@@ -48,13 +48,17 @@ impl Trigger {
     }
 }
 
-#[derive(Default)]
+enum Phase {
+    Idle,
+    Queued(Trigger),
+    Running,
+    Closed,
+}
+
 struct State {
-    queued: Option<Trigger>,
-    running: bool,
+    phase: Phase,
     #[cfg(unix)]
     pending_signal: bool,
-    closed: bool,
 }
 
 /// Shared configuration snapshots and reload admission state. The mutex protects
@@ -70,7 +74,11 @@ impl Coordinator {
     pub(crate) fn new(config: Arc<RuntimeConfig>) -> Self {
         Self {
             config: ArcSwap::from(config),
-            state: Mutex::new(State::default()),
+            state: Mutex::new(State {
+                phase: Phase::Idle,
+                #[cfg(unix)]
+                pending_signal: false,
+            }),
             ready: Notify::new(),
         }
     }
@@ -86,14 +94,13 @@ impl Coordinator {
 
     fn admit(&self) -> std::result::Result<oneshot::Receiver<Outcome>, ReloadError> {
         let mut state = self.state.lock().unwrap();
-        if state.closed {
-            return Err(ReloadError::ShuttingDown);
-        }
-        if state.running || state.queued.is_some() {
-            return Err(ReloadError::Busy);
+        match state.phase {
+            Phase::Closed => return Err(ReloadError::ShuttingDown),
+            Phase::Queued(_) | Phase::Running => return Err(ReloadError::Busy),
+            Phase::Idle => {}
         }
         let (reply, receiver) = oneshot::channel();
-        state.queued = Some(Trigger::Rpc(reply));
+        state.phase = Phase::Queued(Trigger::Rpc(reply));
         self.ready.notify_one();
         Ok(receiver)
     }
@@ -101,22 +108,24 @@ impl Coordinator {
     #[cfg(unix)]
     pub(crate) fn signal(&self) {
         let mut state = self.state.lock().unwrap();
-        if state.closed {
-            return;
-        }
-        if state.running || state.queued.is_some() {
-            state.pending_signal = true;
-        } else {
-            state.queued = Some(Trigger::Signal);
-            self.ready.notify_one();
+        match state.phase {
+            Phase::Closed => {}
+            Phase::Queued(_) | Phase::Running => state.pending_signal = true,
+            Phase::Idle => {
+                state.phase = Phase::Queued(Trigger::Signal);
+                self.ready.notify_one();
+            }
         }
     }
 
     pub(crate) fn close(&self) {
         let mut state = self.state.lock().unwrap();
-        state.closed = true;
-        if let Some(trigger) = state.queued.take() {
+        if let Phase::Queued(trigger) = std::mem::replace(&mut state.phase, Phase::Closed) {
             trigger.respond(Err(ReloadError::ShuttingDown));
+        }
+        #[cfg(unix)]
+        {
+            state.pending_signal = false;
         }
         self.ready.notify_one();
     }
@@ -125,12 +134,17 @@ impl Coordinator {
         loop {
             let trigger = {
                 let mut state = self.state.lock().unwrap();
-                if state.closed {
-                    return;
+                match state.phase {
+                    Phase::Idle => None,
+                    Phase::Queued(_) => {
+                        let Phase::Queued(trigger) = std::mem::replace(&mut state.phase, Phase::Running) else {
+                            unreachable!("reload worker has no queued trigger");
+                        };
+                        Some(trigger)
+                    }
+                    Phase::Closed => return,
+                    Phase::Running => unreachable!("reload worker already running"),
                 }
-                let trigger = state.queued.take();
-                state.running = trigger.is_some();
-                trigger
             };
             let Some(trigger) = trigger else {
                 self.ready.notified().await;
@@ -141,15 +155,16 @@ impl Coordinator {
             let candidate = tokio::task::spawn_blocking(move || prepare_reload(&current)).await;
             let source = trigger.source();
             let mut state = self.state.lock().unwrap();
-            let outcome = if state.closed {
-                tracing::info!(
-                    source,
-                    generation = previous,
-                    "Configuration reload cancelled during shutdown"
-                );
-                Err(ReloadError::ShuttingDown)
-            } else {
-                match candidate {
+            let outcome = match state.phase {
+                Phase::Closed => {
+                    tracing::info!(
+                        source,
+                        generation = previous,
+                        "Configuration reload cancelled during shutdown"
+                    );
+                    Err(ReloadError::ShuttingDown)
+                }
+                Phase::Running => match candidate {
                     Ok(Ok(candidate)) => {
                         let generation = candidate.generation;
                         self.config.store(candidate);
@@ -164,13 +179,18 @@ impl Coordinator {
                         tracing::error!(source, generation = previous, "Configuration reload worker failed");
                         Err(ReloadError::Failed)
                     }
-                }
+                },
+                Phase::Idle | Phase::Queued(_) => unreachable!("reload worker is not running"),
             };
             trigger.respond(outcome);
-            state.running = false;
+            if matches!(state.phase, Phase::Closed) {
+                return;
+            }
+            state.phase = Phase::Idle;
             #[cfg(unix)]
-            if !state.closed && std::mem::take(&mut state.pending_signal) {
-                state.queued = Some(Trigger::Signal);
+            if state.pending_signal {
+                state.pending_signal = false;
+                state.phase = Phase::Queued(Trigger::Signal);
             }
         }
     }
