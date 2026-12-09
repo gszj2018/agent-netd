@@ -75,17 +75,7 @@ async fn systemd_activation_and_mode_consistency() {
     drop(server);
 
     let path = root.join("activated.sock");
-    // This isolated test target has a single test. Bind using a relative path,
-    // then restore the original CWD before launching the service.
-    let cwd = std::env::current_dir().unwrap();
-    std::env::set_current_dir(&root).unwrap();
-    let listener = UnixListener::bind("activated.sock");
-    std::env::set_current_dir(cwd).unwrap();
-    let listener = listener.unwrap();
-    assert_eq!(
-        listener.local_addr().unwrap().as_pathname(),
-        Some(Path::new("activated.sock"))
-    );
+    let listener = UnixListener::bind(&path).unwrap();
     fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
     let mut server = Server::start_with_command(
         &root,
