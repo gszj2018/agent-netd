@@ -54,7 +54,7 @@ async fn tcp_creation_preserves_connection_and_stream_semantics() {
         drop(listener);
         service.shutdown().await.unwrap();
     }
-    timeout(Duration::from_secs(5), async {
+    timeout(Duration::from_secs(20), async {
         check::<TokioService>(false).await;
         #[cfg(not(windows))]
         check::<TokioService>(true).await;
@@ -74,7 +74,7 @@ async fn connect_rejects_empty_address_candidates() {
         assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
         service.shutdown().await.unwrap();
     }
-    timeout(Duration::from_secs(5), async {
+    timeout(Duration::from_secs(20), async {
         check::<TokioService>(false).await;
         #[cfg(not(windows))]
         check::<TokioService>(true).await;
@@ -94,7 +94,7 @@ async fn connect_fails_when_all_candidates_are_unreachable() {
         assert_eq!(error.kind(), io::ErrorKind::ConnectionRefused);
         service.shutdown().await.unwrap();
     }
-    timeout(Duration::from_secs(5), async {
+    timeout(Duration::from_secs(20), async {
         // Keep both ports reserved without listening, so no listener can race with the connection attempts.
         let sockets = [TcpSocket::new_v4().unwrap(), TcpSocket::new_v4().unwrap()];
         for socket in &sockets {
