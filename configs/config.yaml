@@ -38,6 +38,5 @@ optimize:
   io:
     # Enable platform-specific I/O optimizations (currently Linux TCP splice).
     enabled: true
-    splice:
-      # Requested capacity in bytes per pipe.
-      pipe_size: 1048576
+    # Requested buffer capacity in bytes per direction.
+    buffer_size: 131072

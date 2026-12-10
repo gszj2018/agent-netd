@@ -42,7 +42,7 @@ pub async fn transfer_tcp(
 ) -> io::Result<()> {
     #[cfg(target_os = "linux")]
     if optimize_io.enabled {
-        return splice::transfer(client, target, stats, optimize_io.splice.pipe_size as usize).await;
+        return splice::transfer(client, target, stats, optimize_io.buffer_size as usize).await;
     }
     #[cfg(not(target_os = "linux"))]
     let _ = optimize_io;

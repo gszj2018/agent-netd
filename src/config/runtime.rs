@@ -150,20 +150,14 @@ pub struct OptimizeConfig {
 #[serde(deny_unknown_fields)]
 pub struct IoOptimizeConfig {
     pub enabled: bool,
-    pub splice: SpliceConfig,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct SpliceConfig {
-    pub pipe_size: u32,
+    pub buffer_size: u32,
 }
 
 impl OptimizeConfig {
     pub(super) fn check(&self) -> Result<()> {
-        if self.io.splice.pipe_size == 0 || self.io.splice.pipe_size > i32::MAX as u32 {
+        if self.io.buffer_size == 0 || self.io.buffer_size > i32::MAX as u32 {
             return Err(Error::Config(
-                "splice pipe size must be positive and fit in a signed 32-bit integer",
+                "I/O buffer size must be positive and fit in a signed 32-bit integer",
             ));
         }
         Ok(())
