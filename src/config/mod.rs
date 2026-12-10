@@ -192,6 +192,7 @@ fn build_static_config(
         return Err(Error::Config("server.listen port must be nonzero"));
     }
     raw.limits.check()?;
+    raw.optimize.check()?;
     Ok(Arc::new(StaticConfig {
         listen: raw.server.listen,
         policy_file: raw.policy.file,

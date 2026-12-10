@@ -8,6 +8,18 @@ use tokio::{
     time::timeout,
 };
 
+const TEST_PIPE_SIZE: usize = 16 * 1024;
+
+#[test]
+fn pipe_uses_kernel_adjusted_capacity() {
+    let (reference, _write) = pipe_with(PipeFlags::NONBLOCK | PipeFlags::CLOEXEC).unwrap();
+    // Shrink to the kernel's minimum capacity without assuming a page size.
+    let expected = fcntl_setpipe_size(&reference, 1).unwrap();
+    let pipe = Pipe::new(1).unwrap();
+    assert_eq!(pipe.capacity, expected);
+    assert_eq!(fcntl_getpipe_size(&pipe.read).unwrap(), expected);
+}
+
 async fn tcp_pair(listener: &TcpListener) -> (TcpStream, TcpStream) {
     let (peer, accepted) = tokio::join!(TcpStream::connect(listener.local_addr().unwrap()), listener.accept());
     (peer.unwrap(), accepted.unwrap().0)
@@ -37,7 +49,7 @@ async fn splice_preserves_large_transfers_and_half_close() {
             target.shutdown().await.unwrap();
         };
         let (result, (), ()) = tokio::join!(
-            transfer(&downstream, &upstream, &mut stats),
+            transfer(&downstream, &upstream, &mut stats, TEST_PIPE_SIZE),
             exchange_client,
             exchange_target
         );
@@ -82,7 +94,7 @@ async fn splice_transfers_both_directions_under_backpressure() {
             assert_eq!(received, request);
         };
         let (result, (), (), (), ()) = tokio::join!(
-            transfer(&downstream, &upstream, &mut stats),
+            transfer(&downstream, &upstream, &mut stats, TEST_PIPE_SIZE),
             send_client,
             send_target,
             recv_client,
@@ -114,7 +126,7 @@ async fn splice_cancellation_preserves_partial_counts() {
             assert_eq!(&bytes, b"reply");
         };
         tokio::select! {
-            result = transfer(&downstream, &upstream, &mut stats) => panic!("relay ended unexpectedly: {result:?}"),
+            result = transfer(&downstream, &upstream, &mut stats, TEST_PIPE_SIZE) => panic!("relay ended unexpectedly: {result:?}"),
             () = exchange => {},
         }
         assert_eq!(stats.client_to_target, 7);
@@ -141,7 +153,7 @@ async fn splice_write_failure_preserves_counts_and_ends_both_directions() {
             shutdown(&upstream, Shutdown::Write).unwrap();
             client.write_all(b"not delivered").await.unwrap();
         };
-        let (result, ()) = tokio::join!(transfer(&downstream, &upstream, &mut stats), exchange);
+        let (result, ()) = tokio::join!(transfer(&downstream, &upstream, &mut stats, TEST_PIPE_SIZE), exchange);
         assert_eq!(result.unwrap_err().kind(), io::ErrorKind::BrokenPipe);
         assert_eq!(stats.client_to_target, 9);
         assert_eq!(stats.target_to_client, 0);

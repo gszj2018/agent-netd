@@ -104,12 +104,20 @@ fn strict_schema_and_bounds() {
 }
 
 #[test]
-fn optimization_configuration_preserves_explicit_switch() {
+fn optimization_configuration_validates_and_preserves_values() {
     for enabled in [true, false] {
         let mut main = sample_config();
-        main["optimize"]["io"] = enabled.into();
-        let config = compile_config(&main, &sample_policy(), EMPTY_CREDENTIALS).unwrap();
-        assert_eq!(config.static_config.optimize.io, enabled);
+        main["optimize"]["io"]["enabled"] = enabled.into();
+        for pipe_size in [1u32, 65536, 1048576, i32::MAX as u32] {
+            main["optimize"]["io"]["splice"]["pipe_size"] = pipe_size.into();
+            let config = compile_config(&main, &sample_policy(), EMPTY_CREDENTIALS).unwrap();
+            assert_eq!(config.static_config.optimize.io.enabled, enabled);
+            assert_eq!(config.static_config.optimize.io.splice.pipe_size, pipe_size);
+        }
+        for pipe_size in [0u32, i32::MAX as u32 + 1] {
+            main["optimize"]["io"]["splice"]["pipe_size"] = pipe_size.into();
+            assert!(compile_config(&main, &sample_policy(), EMPTY_CREDENTIALS).is_err());
+        }
     }
 }
 

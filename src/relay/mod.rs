@@ -11,6 +11,8 @@ use tokio::{
     net::TcpStream,
 };
 
+use crate::config::runtime::IoOptimizeConfig;
+
 #[cfg(target_os = "linux")]
 mod splice;
 pub(crate) mod udp;
@@ -36,11 +38,11 @@ pub async fn transfer_tcp(
     client: &mut TcpStream,
     target: &mut TcpStream,
     stats: &mut TransferStats,
-    optimize_io: bool,
+    optimize_io: &IoOptimizeConfig,
 ) -> io::Result<()> {
     #[cfg(target_os = "linux")]
-    if optimize_io {
-        return splice::transfer(client, target, stats).await;
+    if optimize_io.enabled {
+        return splice::transfer(client, target, stats, optimize_io.splice.pipe_size as usize).await;
     }
     #[cfg(not(target_os = "linux"))]
     let _ = optimize_io;

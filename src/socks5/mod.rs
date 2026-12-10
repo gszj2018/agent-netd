@@ -200,7 +200,7 @@ impl Session {
             client,
             &mut target_stream,
             &mut self.stats,
-            self.config.static_config.optimize.io,
+            &self.config.static_config.optimize.io,
         )
         .await
         {

@@ -5,7 +5,7 @@ use std::io;
 use rustix::{
     fd::OwnedFd,
     net::{Shutdown, shutdown},
-    pipe::{PipeFlags, SpliceFlags, pipe_with, splice},
+    pipe::{PipeFlags, SpliceFlags, fcntl_getpipe_size, fcntl_setpipe_size, pipe_with, splice},
 };
 use tokio::{io::Interest, net::TcpStream};
 
@@ -15,23 +15,38 @@ use super::TransferStats;
 #[path = "../unit_tests/relay/splice_tests.rs"]
 mod tests;
 
-const SPLICE_CHUNK: usize = 64 * 1024;
-
 struct Pipe {
     read: OwnedFd,
     write: OwnedFd,
+    capacity: usize,
 }
 
 impl Pipe {
-    fn new() -> io::Result<Self> {
+    fn new(pipe_size: usize) -> io::Result<Self> {
         let (read, write) = pipe_with(PipeFlags::NONBLOCK | PipeFlags::CLOEXEC)?;
-        Ok(Self { read, write })
+        let capacity = match fcntl_setpipe_size(&read, pipe_size) {
+            Ok(capacity) => capacity,
+            Err(error) => {
+                tracing::warn!(
+                    requested_pipe_size = pipe_size,
+                    os_error = error.raw_os_error(),
+                    "Failed to set splice pipe capacity; retaining existing capacity"
+                );
+                fcntl_getpipe_size(&read)?
+            }
+        };
+        Ok(Self { read, write, capacity })
     }
 }
 
-pub(super) async fn transfer(client: &TcpStream, target: &TcpStream, stats: &mut TransferStats) -> io::Result<()> {
-    let forward = Pipe::new()?;
-    let reverse = Pipe::new()?;
+pub(super) async fn transfer(
+    client: &TcpStream,
+    target: &TcpStream,
+    stats: &mut TransferStats,
+    pipe_size: usize,
+) -> io::Result<()> {
+    let forward = Pipe::new(pipe_size)?;
+    let reverse = Pipe::new(pipe_size)?;
     tokio::try_join!(
         transfer_direction(client, target, forward, &mut stats.client_to_target),
         transfer_direction(target, client, reverse, &mut stats.target_to_client),
@@ -57,7 +72,7 @@ async fn transfer_direction(source: &TcpStream, target: &TcpStream, pipe: Pipe, 
     loop {
         // The pipe is empty here, so WouldBlock refers to source readiness.
         let mut pending = splice_io(source, Interest::READABLE, || {
-            splice(source, None, &pipe.write, None, SPLICE_CHUNK, SpliceFlags::NONBLOCK)
+            splice(source, None, &pipe.write, None, pipe.capacity, SpliceFlags::NONBLOCK)
         })
         .await?;
         if pending == 0 {

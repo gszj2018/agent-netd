@@ -143,7 +143,31 @@ pub enum LogLevel {
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct OptimizeConfig {
-    pub io: bool,
+    pub io: IoOptimizeConfig,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct IoOptimizeConfig {
+    pub enabled: bool,
+    pub splice: SpliceConfig,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SpliceConfig {
+    pub pipe_size: u32,
+}
+
+impl OptimizeConfig {
+    pub(super) fn check(&self) -> Result<()> {
+        if self.io.splice.pipe_size == 0 || self.io.splice.pipe_size > i32::MAX as u32 {
+            return Err(Error::Config(
+                "splice pipe size must be positive and fit in a signed 32-bit integer",
+            ));
+        }
+        Ok(())
+    }
 }
 
 /// Limits must be positive before a runtime snapshot is created.

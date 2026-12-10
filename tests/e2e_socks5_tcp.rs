@@ -328,7 +328,7 @@ async fn verify_disabled_access_log() {
     let root = temp.path().canonicalize().unwrap();
     let server = Server::start(&root, |main, _| {
         main["logging"]["access"]["enabled"] = false.into();
-        main["optimize"]["io"] = false.into();
+        main["optimize"]["io"]["enabled"] = false.into();
     })
     .await;
     #[cfg(unix)]

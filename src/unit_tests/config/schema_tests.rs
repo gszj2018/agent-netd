@@ -51,6 +51,9 @@ fn requires_all_non_optional_config_fields() {
             &["limits", "max_http_header_bytes"],
             &["optimize"],
             &["optimize", "io"],
+            &["optimize", "io", "enabled"],
+            &["optimize", "io", "splice"],
+            &["optimize", "io", "splice", "pipe_size"],
         ],
     );
     let mut policy = sample_policy();
@@ -119,7 +122,14 @@ fn rejects_invalid_logging_values() {
 
 #[test]
 fn rejects_invalid_optimization_values() {
-    for invalid in ["io: invalid", "io: true\nunknown: false", "io: true\nio: false"] {
+    for invalid in [
+        "io: {enabled: invalid, splice: {pipe_size: 65536}}",
+        "io: {enabled: true, splice: {pipe_size: invalid}}",
+        "io: {enabled: true, splice: {pipe_size: -1}}",
+        "io: {enabled: true, splice: {pipe_size: 65536, unknown: 1}}",
+        "io: {enabled: true, splice: {pipe_size: 65536}, unknown: false}",
+        "io: {enabled: true, enabled: false, splice: {pipe_size: 65536}}",
+    ] {
         assert!(matches!(
             parse::<OptimizeConfig>(invalid, FileRole::MainConfig),
             Err(Error::Yaml { .. })

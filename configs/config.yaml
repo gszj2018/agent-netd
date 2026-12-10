@@ -35,5 +35,9 @@ limits:
   max_http_header_bytes: 65536
 
 optimize:
-  # Enable platform-specific I/O optimizations (currently Linux TCP splice).
-  io: true
+  io:
+    # Enable platform-specific I/O optimizations (currently Linux TCP splice).
+    enabled: true
+    splice:
+      # Requested capacity in bytes per pipe.
+      pipe_size: 1048576
