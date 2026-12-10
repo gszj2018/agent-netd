@@ -35,6 +35,24 @@ async fn relay_preserves_half_close_and_counts_both_directions() {
     .unwrap();
 }
 
+#[test]
+fn connection_closed_classification_preserves_other_errors() {
+    for (kind, closed) in [
+        (io::ErrorKind::ConnectionReset, true),
+        (io::ErrorKind::BrokenPipe, true),
+        (io::ErrorKind::ConnectionAborted, true),
+        (io::ErrorKind::NotConnected, false),
+        (io::ErrorKind::TimedOut, false),
+        (io::ErrorKind::WriteZero, false),
+        (io::ErrorKind::UnexpectedEof, false),
+        (io::ErrorKind::ConnectionRefused, false),
+        (io::ErrorKind::Interrupted, false),
+        (io::ErrorKind::Other, false),
+    ] {
+        assert_eq!(is_connection_closed(&kind.into()), closed, "{kind:?}");
+    }
+}
+
 #[tokio::test]
 async fn cancellation_preserves_partial_transfer_counts() {
     timeout(Duration::from_secs(5), async {

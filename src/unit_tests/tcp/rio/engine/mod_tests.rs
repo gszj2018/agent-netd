@@ -12,6 +12,8 @@ use tokio::{
     time::timeout,
 };
 
+use crate::relay::is_connection_closed;
+
 use super::super::stream::{RioListener, RioStream};
 
 const BUFFER_SIZE: u32 = 16 * 1024;
@@ -193,25 +195,37 @@ async fn cancellation_drains_completions_and_releases_session_capacity() {
 }
 
 #[tokio::test]
-async fn connection_error_ends_both_directions_with_completed_counts() {
+async fn connection_closure_ends_both_directions_with_completed_counts() {
     timeout(Duration::from_secs(10), async {
         let (mut listener, worker) = listener_and_worker(1).await;
         let service = worker.client();
-        let (mut client, downstream, outbound, mut target) = socket_pairs(&mut listener, &service).await;
-        let mut transfer = service.transfer(downstream, outbound).await.unwrap();
-        client.write_all(b"delivered").await.unwrap();
-        client.shutdown().await.unwrap();
-        let mut data = Vec::new();
-        target.read_to_end(&mut data).await.unwrap();
-        assert_eq!(data, b"delivered");
-        socket2::SockRef::from(&target)
-            .set_linger(Some(Duration::ZERO))
-            .unwrap();
-        drop(target);
-        let outcome = transfer.wait().await;
-        assert!(outcome.result.is_err());
-        assert_eq!(outcome.stats.client_to_target, 9);
-        assert_eq!(outcome.stats.target_to_client, 0);
+        for downstream_closed in [false, true] {
+            let (client, downstream, outbound, target) = socket_pairs(&mut listener, &service).await;
+            let scope = downstream.scope();
+            let mut transfer = service.transfer(downstream, outbound).await.unwrap();
+            let (mut sender, mut receiver) = if downstream_closed {
+                (target, client)
+            } else {
+                (client, target)
+            };
+            sender.write_all(b"delivered").await.unwrap();
+            sender.shutdown().await.unwrap();
+            let mut data = Vec::new();
+            receiver.read_to_end(&mut data).await.unwrap();
+            assert_eq!(data, b"delivered");
+            receiver.set_zero_linger().unwrap();
+            drop(receiver);
+            let outcome = transfer.wait().await;
+            let error = outcome.result.unwrap_err();
+            assert!(is_connection_closed(&error), "{error:?}");
+            assert_eq!(outcome.stats.client_to_target, if downstream_closed { 0 } else { 9 });
+            assert_eq!(outcome.stats.target_to_client, if downstream_closed { 9 } else { 0 });
+            assert!(
+                pin!(scope.wait())
+                    .poll(&mut Context::from_waker(Waker::noop()))
+                    .is_ready()
+            );
+        }
         drop(listener);
         worker.shutdown().await.unwrap();
     })

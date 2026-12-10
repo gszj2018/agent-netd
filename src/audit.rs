@@ -55,6 +55,7 @@ impl Target {
 #[serde(rename_all = "snake_case")]
 pub enum Outcome {
     Completed,
+    ConnectionClosed,
     Denied,
     UnsupportedCommand,
     InvalidRequest,

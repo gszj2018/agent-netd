@@ -1,8 +1,8 @@
 use std::{
     fs,
-    io::{self, Write},
+    io::{self, Read, Seek, SeekFrom, Write},
     net::SocketAddr,
-    sync::Arc,
+    sync::{Arc, Mutex},
     time::Duration,
 };
 
@@ -12,6 +12,8 @@ use tokio::{
     sync::{Semaphore, watch},
     time::timeout,
 };
+
+use tracing::instrument::WithSubscriber;
 
 use agent_netd::{
     audit::{AuditLog, Event, Outcome, SessionContext},
@@ -377,11 +379,127 @@ async fn check_audit_failure<S: Service>() {
     .unwrap();
 }
 
+#[tokio::test]
+async fn transparent_connection_termination_is_audited_without_io_diagnostics() {
+    for optimize_io in [false, true] {
+        let mut policy = sample_policy();
+        policy["acl"]["default"] = "allow".into();
+        let config = load_policy(policy, optimize_io);
+        #[cfg(windows)]
+        if optimize_io {
+            check_relay_termination::<tcp::RioService>(config).await;
+            continue;
+        }
+        check_relay_termination::<tcp::TokioService>(config).await;
+    }
+}
+
+async fn check_relay_termination<S: Service>(config: Arc<agent_netd::config::runtime::RuntimeConfig>) {
+    timeout(Duration::from_secs(20), async {
+        let service = S::start(&config.static_config.optimize.io, 1).await.unwrap();
+        let mut listener = service.bind("127.0.0.1:0".parse().unwrap()).await.unwrap();
+        let target = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = target.local_addr().unwrap();
+        let mut records = tempfile::tempfile().unwrap();
+        let (audit, writer) = AuditLog::start(records.try_clone().unwrap());
+        let mut diagnostics = tempfile::tempfile().unwrap();
+        let subscriber = tracing::Dispatch::new(
+            tracing_subscriber::fmt()
+                .with_max_level(tracing::Level::DEBUG)
+                .with_ansi(false)
+                .with_writer(Mutex::new(diagnostics.try_clone().unwrap()))
+                .finish(),
+        );
+        let (_force, stop) = watch::channel(false);
+        // Graceful close, downstream reset, and upstream reset.
+        let cases = [None, Some(true), Some(false)];
+        for (index, reset_downstream) in cases.into_iter().enumerate() {
+            let (client, accepted) =
+                tokio::join!(TcpStream::connect(listener.local_addr().unwrap()), listener.accept(),);
+            let mut client = client.unwrap();
+            let (stream, peer) = accepted.unwrap();
+            let task = tokio::spawn(
+                serve(
+                    stream,
+                    SessionContext {
+                        session_id: index as u64 + 1,
+                        generation: config.generation,
+                        client: peer,
+                    },
+                    config.clone(),
+                    audit.clone(),
+                    stop.clone(),
+                    Arc::new(Semaphore::new(1)),
+                    service.session(),
+                )
+                .with_subscriber(subscriber.clone()),
+            );
+            assert_eq!(request(&mut client, address).await, 0);
+            let (mut target, _) = target.accept().await.unwrap();
+            client.write_all(b"request").await.unwrap();
+            let mut received = [0; 7];
+            target.read_exact(&mut received).await.unwrap();
+            assert_eq!(&received, b"request");
+            target.write_all(b"reply").await.unwrap();
+            let mut received = [0; 5];
+            client.read_exact(&mut received).await.unwrap();
+            assert_eq!(&received, b"reply");
+            if reset_downstream == Some(true) {
+                target.shutdown().await.unwrap();
+                assert_eq!(client.read_u8().await.unwrap_err().kind(), io::ErrorKind::UnexpectedEof);
+                client.set_zero_linger().unwrap();
+                drop(client);
+            } else {
+                client.shutdown().await.unwrap();
+                assert_eq!(target.read_u8().await.unwrap_err().kind(), io::ErrorKind::UnexpectedEof);
+                if reset_downstream == Some(false) {
+                    target.set_zero_linger().unwrap();
+                    drop(target);
+                } else {
+                    target.shutdown().await.unwrap();
+                    assert_eq!(client.read_u8().await.unwrap_err().kind(), io::ErrorKind::UnexpectedEof);
+                }
+            }
+            task.await.unwrap();
+        }
+        drop(listener);
+        service.shutdown().await.unwrap();
+        drop(audit);
+        writer.await.unwrap().unwrap();
+        records.seek(SeekFrom::Start(0)).unwrap();
+        let mut text = String::new();
+        records.read_to_string(&mut text).unwrap();
+        let ends: Vec<_> = text
+            .lines()
+            .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+            .filter(|event| event["event"] == "end")
+            .collect();
+        assert_eq!(ends.len(), cases.len());
+        for (index, (event, reset_downstream)) in ends.iter().zip(cases).enumerate() {
+            assert_eq!(event["session_id"], index as u64 + 1);
+            assert_eq!(
+                event["result"],
+                if reset_downstream.is_some() {
+                    "connection_closed"
+                } else {
+                    "completed"
+                }
+            );
+            assert_eq!(event["bytes"]["client_to_target"], 7);
+            assert_eq!(event["bytes"]["target_to_client"], 5);
+        }
+        diagnostics.seek(SeekFrom::Start(0)).unwrap();
+        let mut text = String::new();
+        diagnostics.read_to_string(&mut text).unwrap();
+        assert!(!text.contains("SOCKS5 session I/O failed"), "{text}");
+    })
+    .await
+    .unwrap();
+}
+
 #[cfg(windows)]
 #[tokio::test]
 async fn rio_session_shutdown_drains_before_final_audit() {
-    use std::io::{Read, Seek, SeekFrom};
-
     let mut policy = sample_policy();
     policy["acl"]["default"] = "allow".into();
     let config = load_policy(policy, true);

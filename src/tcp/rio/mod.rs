@@ -6,7 +6,7 @@ use tokio::net::ToSocketAddrs;
 
 use crate::{
     config::runtime::IoOptimizeConfig,
-    relay::TransferStats,
+    relay::{self, TransferStats},
     tcp::{Connector, Listener, Service, Session, Stream},
 };
 
@@ -133,7 +133,10 @@ impl Session for RioSession {
             transfer.cancel();
             let outcome = transfer.wait().await;
             *stats = outcome.stats;
-            outcome.result
+            match outcome.result {
+                Err(error) if relay::is_connection_closed(&error) => Ok(()),
+                result => result,
+            }
         } else {
             Ok(())
         };

@@ -202,6 +202,7 @@ impl<S: tcp::Session> Session<S> {
         }
         match self.tcp.transfer(client, connected.stream, &mut self.stats).await {
             Ok(()) => Outcome::Completed,
+            Err(error) if relay::is_connection_closed(&error) => Outcome::ConnectionClosed,
             Err(error) => {
                 self.diagnose_io("relay", &error);
                 Outcome::IoError

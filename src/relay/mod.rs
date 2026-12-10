@@ -26,6 +26,13 @@ pub struct TransferStats {
     pub target_to_client: u64,
 }
 
+pub(crate) fn is_connection_closed(error: &io::Error) -> bool {
+    matches!(
+        error.kind(),
+        io::ErrorKind::ConnectionReset | io::ErrorKind::BrokenPipe | io::ErrorKind::ConnectionAborted
+    )
+}
+
 /// Count bytes actually written, including partial progress before an error or cancellation.
 struct Metered<'a, S> {
     stream: &'a mut S,
