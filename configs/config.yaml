@@ -33,3 +33,7 @@ limits:
   max_udp_associations: 64
   max_http_streams_per_connection: 32
   max_http_header_bytes: 65536
+
+optimize:
+  # Enable platform-specific I/O optimizations (currently Linux TCP splice).
+  io: true

@@ -196,7 +196,14 @@ impl Session {
             self.diagnose_io("reply", &error);
             return Outcome::IoError;
         }
-        match relay::transfer(client, &mut target_stream, &mut self.stats).await {
+        match relay::transfer_tcp(
+            client,
+            &mut target_stream,
+            &mut self.stats,
+            self.config.static_config.optimize.io,
+        )
+        .await
+        {
             Ok(()) => Outcome::Completed,
             Err(error) => {
                 self.diagnose_io("relay", &error);

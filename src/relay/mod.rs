@@ -1,4 +1,4 @@
-//! Portable transparent TCP relay.
+//! Transparent TCP relay and platform-specific I/O selection.
 
 use std::{
     io,
@@ -6,8 +6,13 @@ use std::{
     task::{Context, Poll},
 };
 
-use tokio::io::{AsyncRead, AsyncWrite, ReadBuf, copy_bidirectional};
+use tokio::{
+    io::{AsyncRead, AsyncWrite, ReadBuf, copy_bidirectional},
+    net::TcpStream,
+};
 
+#[cfg(target_os = "linux")]
+mod splice;
 pub(crate) mod udp;
 
 #[cfg(test)]
@@ -25,6 +30,21 @@ pub enum RelayMode {
 pub struct TransferStats {
     pub client_to_target: u64,
     pub target_to_client: u64,
+}
+
+pub async fn transfer_tcp(
+    client: &mut TcpStream,
+    target: &mut TcpStream,
+    stats: &mut TransferStats,
+    optimize_io: bool,
+) -> io::Result<()> {
+    #[cfg(target_os = "linux")]
+    if optimize_io {
+        return splice::transfer(client, target, stats).await;
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = optimize_io;
+    transfer(client, target, stats).await
 }
 
 /// Count bytes actually written, including partial progress before an error or cancellation.

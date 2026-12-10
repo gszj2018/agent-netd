@@ -204,6 +204,7 @@ fn build_static_config(
         },
         logging: raw.logging,
         limits: raw.limits,
+        optimize: raw.optimize,
     }))
 }
 

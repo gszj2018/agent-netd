@@ -9,7 +9,7 @@ use crate::{
 
 use super::{
     check_absolute_path,
-    runtime::{CaConfig, Limits, LoggingConfig},
+    runtime::{CaConfig, Limits, LoggingConfig, OptimizeConfig},
 };
 
 #[cfg(test)]
@@ -26,6 +26,7 @@ pub(super) struct ConfigFile {
     pub(super) secrets: Option<FileReference>,
     pub(super) logging: LoggingConfig,
     pub(super) limits: Limits,
+    pub(super) optimize: OptimizeConfig,
 }
 
 impl ConfigFile {

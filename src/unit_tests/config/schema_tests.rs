@@ -49,6 +49,8 @@ fn requires_all_non_optional_config_fields() {
             &["limits", "max_udp_associations"],
             &["limits", "max_http_streams_per_connection"],
             &["limits", "max_http_header_bytes"],
+            &["optimize"],
+            &["optimize", "io"],
         ],
     );
     let mut policy = sample_policy();
@@ -113,6 +115,16 @@ fn rejects_invalid_logging_values() {
         parse::<ConfigFile>(&yaml_serde::to_string(&sample).unwrap(), FileRole::MainConfig),
         Err(Error::Yaml { .. })
     ));
+}
+
+#[test]
+fn rejects_invalid_optimization_values() {
+    for invalid in ["io: invalid", "io: true\nunknown: false", "io: true\nio: false"] {
+        assert!(matches!(
+            parse::<OptimizeConfig>(invalid, FileRole::MainConfig),
+            Err(Error::Yaml { .. })
+        ));
+    }
 }
 
 #[test]

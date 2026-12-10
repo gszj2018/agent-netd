@@ -31,6 +31,7 @@ pub struct StaticConfig {
     pub provider_tls: ProviderTlsConfig,
     pub logging: LoggingConfig,
     pub limits: Limits,
+    pub optimize: OptimizeConfig,
 }
 
 #[derive(Debug)]
@@ -137,6 +138,12 @@ pub enum LogLevel {
     Info,
     Debug,
     Trace,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OptimizeConfig {
+    pub io: bool,
 }
 
 /// Limits must be positive before a runtime snapshot is created.

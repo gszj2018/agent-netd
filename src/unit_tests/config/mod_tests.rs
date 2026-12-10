@@ -104,6 +104,16 @@ fn strict_schema_and_bounds() {
 }
 
 #[test]
+fn optimization_configuration_preserves_explicit_switch() {
+    for enabled in [true, false] {
+        let mut main = sample_config();
+        main["optimize"]["io"] = enabled.into();
+        let config = compile_config(&main, &sample_policy(), EMPTY_CREDENTIALS).unwrap();
+        assert_eq!(config.static_config.optimize.io, enabled);
+    }
+}
+
+#[test]
 fn ordered_acl_and_exclusion_rules_are_compiled() {
     let mut sample = sample_policy();
     sample["acl"]["rules"] = yaml_serde::from_str("- { domain: api.example.com, action: allow }\n- { domain: .example.com, action: deny }\n- { cidr: '192.0.2.1', action: deny }\n- { cidr: '192.0.2.0/24', action: allow }\n- { cidr: '2001:db8::1', action: allow }").unwrap();

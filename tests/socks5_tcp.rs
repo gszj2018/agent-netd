@@ -130,12 +130,13 @@ async fn request(client: &mut TcpStream, target: SocketAddr) -> u8 {
     reply[1]
 }
 
-fn load_policy(policy: yaml_serde::Value) -> Arc<agent_netd::config::runtime::RuntimeConfig> {
+fn load_policy(policy: yaml_serde::Value, optimize_io: bool) -> Arc<agent_netd::config::runtime::RuntimeConfig> {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().canonicalize().unwrap();
     let config_file = root.join("config.yaml");
     let policy_file = root.join("policy.yaml");
-    let config = sample_config(&policy_file);
+    let mut config = sample_config(&policy_file);
+    config["optimize"]["io"] = optimize_io.into();
     fs::write(&config_file, yaml_text(&config)).unwrap();
     fs::write(&policy_file, yaml_text(&policy)).unwrap();
     #[cfg(unix)]
@@ -155,7 +156,7 @@ async fn mapped_connect_uses_ipv4_policy_and_upstream_address_type() {
         let target = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = target.local_addr().unwrap();
         let mapped = SocketAddr::new("::ffff:127.0.0.1".parse().unwrap(), address.port());
-        for direct in [true, false] {
+        for (direct, optimize_io) in [(true, true), (true, false), (false, true), (false, false)] {
             let mut policy = sample_policy();
             policy["acl"]["default"] = "deny".into();
             policy["acl"]["rules"] =
@@ -168,7 +169,7 @@ async fn mapped_connect_uses_ipv4_policy_and_upstream_address_type() {
                 "[{cidr: '::ffff:127.0.0.1'}]"
             })
             .unwrap();
-            let config = load_policy(policy);
+            let config = load_policy(policy, optimize_io);
             let (audit, writer) = AuditLog::start(io::sink());
             let (_force, stop) = watch::channel(false);
             let mut client = TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
@@ -224,7 +225,7 @@ async fn mapped_connect_uses_ipv4_policy_and_upstream_address_type() {
 async fn audit_failure_prevents_new_connections_without_interrupting_existing_relay() {
     let mut policy = sample_policy();
     policy["acl"]["default"] = "allow".into();
-    let config = load_policy(policy);
+    let config = load_policy(policy, true);
     timeout(Duration::from_secs(5), async {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let target = TcpListener::bind("127.0.0.1:0").await.unwrap();

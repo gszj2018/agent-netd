@@ -46,7 +46,8 @@ async fn reload_transaction_and_busy_admission() {
     // Even an on-disk CA created after startup cannot enable targets.
     assert!(prepare_reload(&without_ca).is_err());
     // The running service must not reread static files.
-    write(&main_path, "invalid main configuration");
+    main["optimize"]["io"] = false.into();
+    write(&main_path, &yaml_serde::to_string(&main).unwrap());
     write(&cert_path, "invalid CA certificate");
     write(&key_path, "invalid CA key");
 
@@ -63,6 +64,7 @@ async fn reload_transaction_and_busy_admission() {
             assert!(second.acl.decide(&Host::Domain(domain.clone())).allowed);
             assert!(second.udp_enabled);
             assert!(Arc::ptr_eq(&original.static_config, &second.static_config));
+            assert!(second.static_config.optimize.io);
             let key = |snapshot: &RuntimeConfig| {
                 snapshot
                     .provider_auth
@@ -75,6 +77,7 @@ async fn reload_transaction_and_busy_admission() {
                     .to_owned()
             };
             assert_eq!(key(&second), "fixture-one");
+            write(&main_path, "invalid main configuration");
             write(&secrets_path, "{}");
             assert_eq!(coordinator.request().await, Err(ReloadError::Failed));
             assert!(Arc::ptr_eq(&second, &coordinator.snapshot()));
