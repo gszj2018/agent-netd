@@ -15,7 +15,7 @@ use windows_sys::{
         Foundation::{ERROR_CONNECTION_REFUSED, INVALID_HANDLE_VALUE, WAIT_TIMEOUT},
         Networking::WinSock::{
             LPFN_ACCEPTEX, LPFN_CONNECTEX, RIO_BUF, RIO_BUFFERID, RIO_CORRUPT_CQ, RIO_CQ, RIO_EXTENSION_FUNCTION_TABLE,
-            RIO_IOCP_COMPLETION, RIO_MAX_CQ_SIZE, RIO_NOTIFICATION_COMPLETION, RIO_NOTIFICATION_COMPLETION_0,
+            RIO_IOCP_COMPLETION, RIO_NOTIFICATION_COMPLETION, RIO_NOTIFICATION_COMPLETION_0,
             RIO_NOTIFICATION_COMPLETION_0_1, RIO_RQ, RIORESULT, SIO_GET_EXTENSION_FUNCTION_POINTER,
             SIO_GET_MULTIPLE_EXTENSION_FUNCTION_POINTER, SO_UPDATE_ACCEPT_CONTEXT, SO_UPDATE_CONNECT_CONTEXT,
             SOCKADDR_STORAGE, SOCKET, SOCKET_ERROR, SOL_SOCKET, WSA_IO_INCOMPLETE, WSA_IO_PENDING, WSAECONNREFUSED,
@@ -90,7 +90,6 @@ impl Api {
             || table.RIODeregisterBuffer.is_none()
             || table.RIONotify.is_none()
             || table.RIORegisterBuffer.is_none()
-            || table.RIOResizeCompletionQueue.is_none()
         {
             return Err(io::Error::new(
                 io::ErrorKind::Unsupported,
@@ -416,8 +415,7 @@ pub(super) struct CompletionQueue {
     id: RIO_CQ,
     notification: *mut OVERLAPPED,
     armed: bool,
-    capacity: u32,
-    reserved: u32,
+    live_queues: u32,
 }
 
 impl CompletionQueue {
@@ -448,26 +446,12 @@ impl CompletionQueue {
             id,
             notification,
             armed: false,
-            capacity,
-            reserved: 0,
+            live_queues: 0,
         })
     }
 
     pub(super) fn request_queue(&mut self, socket: &Socket, context: usize) -> io::Result<RIO_RQ> {
-        let reserved = self
-            .reserved
-            .checked_add(2)
-            .filter(|&size| size <= RIO_MAX_CQ_SIZE)
-            .ok_or_else(|| io::Error::new(io::ErrorKind::OutOfMemory, "RIO completion queue capacity exhausted"))?;
-        if reserved > self.capacity {
-            let size = self.capacity.saturating_mul(2).max(reserved).min(RIO_MAX_CQ_SIZE);
-            // SAFETY: The worker exclusively owns the live CQ. Resize preserves queued
-            // completions and the original queue on failure. No other thread accesses it.
-            if unsafe { self.api.0.RIOResizeCompletionQueue.unwrap()(self.id, size) } == 0 {
-                return Err(last_socket_error());
-            }
-            self.capacity = size;
-        }
+        // Winsock enforces the actual fixed CQ capacity, including queues still closing.
         // SAFETY: Both socket and CQ are live and worker-owned. The context is opaque,
         // never dereferenced. The RQ's lifetime is bounded by the socket.
         let rq = unsafe {
@@ -485,13 +469,13 @@ impl CompletionQueue {
         if rq == 0 {
             return Err(last_socket_error());
         }
-        self.reserved = reserved;
+        self.live_queues += 1;
         Ok(rq)
     }
 
     pub(super) fn release(&mut self) {
         // The socket has been closed and all submitted RQ completions have been consumed.
-        self.reserved = self.reserved.checked_sub(2).expect("RIO queue reservation underflow");
+        self.live_queues = self.live_queues.checked_sub(1).expect("RIO queue count underflow");
     }
 
     pub(super) fn arm(&mut self) -> io::Result<()> {
@@ -530,7 +514,7 @@ impl CompletionQueue {
 
 impl Drop for CompletionQueue {
     fn drop(&mut self) {
-        if self.reserved != 0 || self.armed {
+        if self.live_queues != 0 || self.armed {
             // Fatal exit: the queue or its notification may still be referenced by
             // outstanding operations. Retain the native queue, allocation and port.
             mem::forget(self.port.clone());

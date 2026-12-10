@@ -17,9 +17,10 @@ use crate::relay::is_connection_closed;
 use super::super::stream::{RioListener, RioStream};
 
 const BUFFER_SIZE: u32 = 16 * 1024;
+const QUEUE_SIZE: u32 = 10_000;
 
 async fn listener_and_worker(slots: u32) -> (RioListener, Worker) {
-    let worker = Worker::start(slots, BUFFER_SIZE).await.unwrap();
+    let worker = Worker::start(slots, BUFFER_SIZE, QUEUE_SIZE).await.unwrap();
     let listener = worker.client().bind("127.0.0.1:0".parse().unwrap()).await.unwrap();
     (listener, worker)
 }
@@ -234,10 +235,9 @@ async fn connection_closure_ends_both_directions_with_completed_counts() {
 }
 
 #[tokio::test]
-async fn ordinary_streams_expand_shared_queue_and_recover_scope_resources() {
+async fn ordinary_streams_share_queue_and_recover_scope_resources() {
     timeout(Duration::from_secs(10), async {
-        // The initial CQ reserves four entries. Four live outbound RQs require eight.
-        let worker = Worker::start(1, BUFFER_SIZE).await.unwrap();
+        let worker = Worker::start(1, BUFFER_SIZE, QUEUE_SIZE).await.unwrap();
         let service = worker.client();
         let scope = service.scope();
         let target = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -247,7 +247,7 @@ async fn ordinary_streams_expand_shared_queue_and_recover_scope_resources() {
             let mut stream = stream.unwrap();
             if index == 0 {
                 let mut pending = [0; 16];
-                // Grow the CQ while another socket already has a pending receive.
+                // Keep a pending receive while creating additional request queues.
                 assert!(
                     timeout(Duration::from_millis(20), stream.read(&mut pending))
                         .await

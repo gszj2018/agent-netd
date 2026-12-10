@@ -38,5 +38,7 @@ optimize:
   io:
     # Enable platform-specific I/O optimizations (Linux splice, Windows RIO).
     enabled: true
-    # Requested buffer capacity in bytes per direction.
+    # Requested buffer capacity in bytes per direction; required for enabled Linux or Windows optimization.
     buffer_size: 131072
+    # Shared RIO completion queue slots; required for enabled Windows optimization.
+    queue_size: 4096

@@ -198,7 +198,7 @@ impl TransferState {
     pub(super) fn close(&mut self, result: io::Result<()>) {
         if self.closing.is_none() {
             self.closing = Some(result);
-            // RQs close with their sockets. Keep buffers and reservations until all
+            // RQs close with their sockets. Keep buffers and queue tracking until all
             // accepted operations have been dequeued, including cancellation completions.
             for connection in &mut self.connections {
                 connection.close(stopped_error());

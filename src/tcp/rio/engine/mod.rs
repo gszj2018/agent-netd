@@ -11,8 +11,6 @@ use std::{
 
 use tokio::sync::{Semaphore, mpsc, oneshot};
 
-use crate::config::platform::rio_completion_capacity;
-
 use self::driver::Engine;
 use super::{
     control::{Client, Control, stopped_error},
@@ -35,15 +33,7 @@ pub(super) struct Worker {
 }
 
 impl Worker {
-    pub(super) async fn start(max_connections: u32, buffer_size: u32) -> io::Result<Self> {
-        if !(1..=i32::MAX as u32).contains(&buffer_size) {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "invalid RIO buffer capacity",
-            ));
-        }
-        let capacity = rio_completion_capacity(max_connections)
-            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "invalid RIO completion queue capacity"))?;
+    pub(super) async fn start(max_connections: u32, buffer_size: u32, queue_size: u32) -> io::Result<Self> {
         let api = Api::load()?;
         let control = Arc::new(Control {
             port: Arc::new(CompletionPort::new()?),
@@ -57,7 +47,7 @@ impl Worker {
         let thread = thread::Builder::new().name("agent-netd-rio".into()).spawn({
             let control = control.clone();
             move || {
-                let result = match Engine::new(api, control.clone(), capacity, buffer_size, receiver) {
+                let result = match Engine::new(api, control.clone(), queue_size, buffer_size, receiver) {
                     Ok(engine) => {
                         if ready.send(Ok(())).is_ok() {
                             engine.run()

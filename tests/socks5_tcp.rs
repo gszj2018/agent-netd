@@ -38,7 +38,8 @@ async fn direct_connector_establishes_loopback_tcp() {
         let service = tcp::TokioService::start(
             &IoOptimizeConfig {
                 enabled: false,
-                buffer_size: 131072,
+                buffer_size: None,
+                queue_size: None,
             },
             1,
         )
@@ -92,7 +93,8 @@ async fn no_auth_upstream_connector_preserves_bound_address_and_buffered_payload
         let service = tcp::TokioService::start(
             &IoOptimizeConfig {
                 enabled: false,
-                buffer_size: 131072,
+                buffer_size: None,
+                queue_size: None,
             },
             1,
         )

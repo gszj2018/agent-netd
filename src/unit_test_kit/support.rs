@@ -7,6 +7,7 @@ pub(crate) fn config_root() -> &'static str {
 pub(crate) fn sample_config() -> Value {
     let mut config: Value = yaml_serde::from_str(include_str!("../../configs/config.yaml")).unwrap();
     config["policy"]["file"] = format!("{}/policy.yaml", config_root()).into();
+    config["optimize"]["io"]["queue_size"] = 10_000.into();
     config
 }
 

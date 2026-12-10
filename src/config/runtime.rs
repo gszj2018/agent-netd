@@ -153,16 +153,12 @@ pub struct OptimizeConfig {
 #[serde(deny_unknown_fields)]
 pub struct IoOptimizeConfig {
     pub enabled: bool,
-    pub buffer_size: u32,
+    pub buffer_size: Option<u32>,
+    pub queue_size: Option<u32>,
 }
 
 impl OptimizeConfig {
     pub(super) fn check(&self, max_connections: u32) -> Result<()> {
-        if self.io.buffer_size == 0 || self.io.buffer_size > i32::MAX as u32 {
-            return Err(Error::Config(
-                "I/O buffer size must be positive and fit in a signed 32-bit integer",
-            ));
-        }
         platform::check_io_optimization(&self.io, max_connections)
     }
 }

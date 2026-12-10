@@ -74,11 +74,11 @@ impl Engine {
     pub(super) fn new(
         api: Api,
         control: Arc<Control>,
-        capacity: u32,
+        queue_size: u32,
         buffer_size: u32,
         commands: mpsc::Receiver<Command>,
     ) -> io::Result<Self> {
-        let queue = CompletionQueue::new(api, control.port.clone(), capacity)?;
+        let queue = CompletionQueue::new(api, control.port.clone(), queue_size)?;
         Ok(Self {
             listeners: HashMap::new(),
             native: HashMap::new(),

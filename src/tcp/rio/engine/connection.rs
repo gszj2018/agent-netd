@@ -210,7 +210,7 @@ impl Connection {
         let ticket = self.ticket.take();
         drop(self);
         cq.release();
-        // Publish the scope drain only after the native resources and CQ capacity are free.
+        // Publish the scope drain only after retiring the connection resources and updating CQ tracking.
         drop(ticket);
     }
 }

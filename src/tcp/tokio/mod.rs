@@ -16,9 +16,7 @@ mod splice;
 
 pub struct TokioService {
     #[cfg(target_os = "linux")]
-    optimize: bool,
-    #[cfg(target_os = "linux")]
-    buffer_size: u32,
+    buffer_size: Option<u32>,
 }
 
 impl Service for TokioService {
@@ -29,11 +27,18 @@ impl Service for TokioService {
     async fn start(config: &IoOptimizeConfig, _max_connections: u32) -> io::Result<Self> {
         #[cfg(not(target_os = "linux"))]
         let _ = config;
+        #[cfg(target_os = "linux")]
+        let buffer_size = if config.enabled {
+            Some(
+                crate::config::platform::buffer_size(config)
+                    .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?,
+            )
+        } else {
+            None
+        };
         Ok(Self {
             #[cfg(target_os = "linux")]
-            optimize: config.enabled,
-            #[cfg(target_os = "linux")]
-            buffer_size: config.buffer_size,
+            buffer_size,
         })
     }
 
@@ -44,8 +49,6 @@ impl Service for TokioService {
     fn session(&self) -> Self::Session {
         TokioSession {
             connector: TokioConnector,
-            #[cfg(target_os = "linux")]
-            optimize: self.optimize,
             #[cfg(target_os = "linux")]
             buffer_size: self.buffer_size,
         }
@@ -96,9 +99,7 @@ impl Connector for TokioConnector {
 pub struct TokioSession {
     connector: TokioConnector,
     #[cfg(target_os = "linux")]
-    optimize: bool,
-    #[cfg(target_os = "linux")]
-    buffer_size: u32,
+    buffer_size: Option<u32>,
 }
 
 impl Session for TokioSession {
@@ -118,8 +119,8 @@ impl Session for TokioSession {
         stats: &mut TransferStats,
     ) -> io::Result<()> {
         #[cfg(target_os = "linux")]
-        if self.optimize {
-            return splice::transfer(&client, &target, stats, self.buffer_size as usize).await;
+        if let Some(buffer_size) = self.buffer_size {
+            return splice::transfer(&client, &target, stats, buffer_size as usize).await;
         }
         relay::transfer(&mut client, &mut target, stats).await
     }

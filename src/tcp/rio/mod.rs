@@ -5,7 +5,7 @@ use std::{io, net::SocketAddr};
 use tokio::net::ToSocketAddrs;
 
 use crate::{
-    config::runtime::IoOptimizeConfig,
+    config::{platform, runtime::IoOptimizeConfig},
     relay::{self, TransferStats},
     tcp::{Connector, Listener, Service, Session, Stream},
 };
@@ -29,7 +29,9 @@ impl Service for RioService {
     type Session = RioSession;
 
     async fn start(config: &IoOptimizeConfig, max_connections: u32) -> io::Result<Self> {
-        Worker::start(max_connections, config.buffer_size).await.map(Self)
+        let (buffer_size, queue_size) = platform::rio_settings(config, max_connections)
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
+        Worker::start(max_connections, buffer_size, queue_size).await.map(Self)
     }
 
     async fn bind(&self, address: SocketAddr) -> io::Result<Self::Listener> {
