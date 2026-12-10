@@ -86,8 +86,7 @@ impl IoState {
     }
 
     fn lock(&self) -> MutexGuard<'_, State> {
-        // Cleanup must still notify a waiting task if the completion worker unwinds.
-        self.state.lock().unwrap_or_else(|error| error.into_inner())
+        self.state.lock().expect("RIO I/O state mutex poisoned")
     }
 
     pub(super) fn poll_read(
