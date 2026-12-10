@@ -121,6 +121,25 @@ fn optimization_configuration_validates_and_preserves_values() {
     }
 }
 
+#[cfg(windows)]
+#[test]
+fn rio_completion_queue_capacity_limits_optimized_connections() {
+    use windows_sys::Win32::Networking::WinSock::RIO_MAX_CQ_SIZE;
+
+    let mut main = sample_config();
+    let policy = sample_policy();
+    for enabled in [false, true] {
+        main["optimize"]["io"]["enabled"] = enabled.into();
+        for limit in [RIO_MAX_CQ_SIZE / 4, RIO_MAX_CQ_SIZE / 4 + 1, u32::MAX] {
+            main["limits"]["max_connections"] = limit.into();
+            assert_eq!(
+                compile_config(&main, &policy, EMPTY_CREDENTIALS).is_ok(),
+                !enabled || limit <= RIO_MAX_CQ_SIZE / 4
+            );
+        }
+    }
+}
+
 #[test]
 fn ordered_acl_and_exclusion_rules_are_compiled() {
     let mut sample = sample_policy();

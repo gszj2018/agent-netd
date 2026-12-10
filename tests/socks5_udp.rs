@@ -9,6 +9,7 @@ use agent_netd::{
     audit::{AuditLog, SessionContext},
     config::{load_config, runtime::RuntimeConfig},
     socks5::serve,
+    tcp::{Listener, Service},
 };
 use serde_json::Value;
 use tokio::{
@@ -20,6 +21,10 @@ use tokio::{
 };
 use yaml_serde::Value as Yaml;
 
+#[cfg(windows)]
+use agent_netd::tcp::RioService as TestService;
+#[cfg(not(windows))]
+use agent_netd::tcp::TokioService as TestService;
 use support::config::{path_value, sample_config, sample_policy, yaml_text};
 
 mod support;
@@ -27,8 +32,8 @@ mod support;
 const WAIT: Duration = Duration::from_secs(5);
 const QUIET: Duration = Duration::from_millis(100);
 
-struct Fixture {
-    listener: TcpListener,
+struct Fixture<S: Service> {
+    listener: S::Listener,
     config: Arc<RuntimeConfig>,
     slots: Arc<Semaphore>,
     audit: AuditLog,
@@ -36,6 +41,7 @@ struct Fixture {
     records: Arc<Mutex<Vec<u8>>>,
     writer: JoinHandle<std::io::Result<()>>,
     next_id: u64,
+    tcp_service: S,
 }
 
 struct Capture(Arc<Mutex<Vec<u8>>>);
@@ -50,12 +56,8 @@ impl std::io::Write for Capture {
     }
 }
 
-impl Fixture {
+impl<S: Service> Fixture<S> {
     async fn new(listen: &str, customize: impl FnOnce(&mut Yaml, &mut Yaml)) -> Self {
-        Self::with_listener(TcpListener::bind(listen).await.unwrap(), customize)
-    }
-
-    fn with_listener(listener: TcpListener, customize: impl FnOnce(&mut Yaml, &mut Yaml)) -> Self {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().canonicalize().unwrap();
         let config_file = root.join("config.yaml");
@@ -77,6 +79,13 @@ impl Fixture {
             }
         }
         let config = load_config(&config_file).unwrap().into_config();
+        let tcp_service = S::start(
+            &config.static_config.optimize.io,
+            config.static_config.limits.max_connections,
+        )
+        .await
+        .unwrap();
+        let listener = tcp_service.bind(listen.parse().unwrap()).await.unwrap();
         let records = Arc::new(Mutex::new(Vec::new()));
         let (audit, writer) = AuditLog::start(Capture(records.clone()));
         let (stop, _) = watch::channel(false);
@@ -91,6 +100,7 @@ impl Fixture {
             records,
             writer,
             next_id: 0,
+            tcp_service,
         }
     }
 
@@ -114,11 +124,14 @@ impl Fixture {
             self.audit.for_session(self.config.static_config.logging.access.enabled),
             self.stop.subscribe(),
             self.slots.clone(),
+            self.tcp_service.session(),
         ));
         (client, task)
     }
 
     async fn finish(self) -> Vec<Value> {
+        drop(self.listener);
+        self.tcp_service.shutdown().await.unwrap();
         drop(self.audit);
         self.writer.await.unwrap().unwrap();
         let bytes = self.records.lock().unwrap();
@@ -205,7 +218,7 @@ async fn direct_round_trip(client: &UdpSocket, relay: SocketAddr, target: &UdpSo
 #[tokio::test]
 async fn direct_udp_source_binding_acl_limits_and_cleanup() {
     timeout(WAIT, async {
-        let mut fixture = Fixture::new("127.0.0.1:0", |_, _| {}).await;
+        let mut fixture = Fixture::<TestService>::new("127.0.0.1:0", |_, _| {}).await;
         let first = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let second = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let target = UdpSocket::bind("127.0.0.1:0").await.unwrap();
@@ -309,7 +322,7 @@ async fn mixed_udp_routes_validate_upstream_and_do_not_fall_back() {
         let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let upstream_relay = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let target = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        let mut fixture = Fixture::new("127.0.0.1:0", |_, policy| {
+        let mut fixture = Fixture::<TestService>::new("127.0.0.1:0", |_, policy| {
             policy["acl"]["rules"]
                 .as_sequence_mut()
                 .unwrap()
@@ -403,7 +416,7 @@ async fn udp_provider_target_rejected_and_disabled_audit_is_noop() {
     timeout(WAIT, async {
         let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let target = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        let mut fixture = Fixture::new("127.0.0.1:0", |main, policy| {
+        let mut fixture = Fixture::<TestService>::new("127.0.0.1:0", |main, policy| {
             // No CA files are loaded for this in-process UDP-only snapshot test.
             let path = std::path::Path::new(main["policy"]["file"].as_str().unwrap())
                 .parent()
@@ -453,7 +466,7 @@ async fn direct_udp_resolves_allowed_domain_and_encodes_actual_ip_response() {
             "localhost fixture must resolve to loopback"
         );
         let target = UdpSocket::bind(resolved).await.unwrap();
-        let mut fixture = Fixture::new("127.0.0.1:0", |_, policy| {
+        let mut fixture = Fixture::<TestService>::new("127.0.0.1:0", |_, policy| {
             policy["acl"]["rules"]
                 .as_sequence_mut()
                 .unwrap()
@@ -500,7 +513,7 @@ async fn mapped_udp_round_trip(client: &UdpSocket, relay: SocketAddr, target: &U
 #[tokio::test]
 async fn mapped_udp_destination_uses_ipv4_policy() {
     timeout(WAIT, async {
-        let mut fixture = Fixture::new("127.0.0.1:0", |_, policy| {
+        let mut fixture = Fixture::<TestService>::new("127.0.0.1:0", |_, policy| {
             policy["acl"]["default"] = "deny".into();
             policy["acl"]["rules"] =
                 yaml_serde::from_str("[{cidr: '::ffff:127.0.0.1', action: deny}, {cidr: 127.0.0.1, action: allow}]")
@@ -532,20 +545,25 @@ async fn mapped_udp_destination_uses_ipv4_policy() {
 async fn dual_stack_listener_accepts_ipv4_udp_associations_when_supported() {
     timeout(WAIT, async {
         // Probe the actual listener, preserving the platform's default V6ONLY setting.
-        let Ok(listener) = TcpListener::bind("[::]:0").await else {
+        let Ok(probe) = TcpListener::bind("[::]:0").await else {
             eprintln!("IPv6 listener not available");
             return;
         };
-        let address = SocketAddr::new(Ipv4Addr::LOCALHOST.into(), listener.local_addr().unwrap().port());
+        drop(probe);
+        let mut fixture = Fixture::<TestService>::new("[::]:0", |_, _| {}).await;
+        let address = SocketAddr::new(
+            Ipv4Addr::LOCALHOST.into(),
+            fixture.listener.local_addr().unwrap().port(),
+        );
         let control = match TcpStream::connect(address).await {
             Ok(control) => control,
             Err(error) if error.kind() == std::io::ErrorKind::ConnectionRefused => {
                 eprintln!("Listener does not accept IPv4 connections: {error}");
+                fixture.finish().await;
                 return;
             }
             Err(error) => panic!("IPv4 loopback connect failed: {error}"),
         };
-        let mut fixture = Fixture::with_listener(listener, |_, _| {});
         let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let target = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let (mut control, task) = fixture.accept_session(control).await;
@@ -573,7 +591,7 @@ async fn ipv6_udp_association_and_direct_path_when_supported() {
         return;
     };
     timeout(WAIT, async {
-        let mut fixture = Fixture::new("[::1]:0", |_, _| {}).await;
+        let mut fixture = Fixture::<TestService>::new("[::1]:0", |_, _| {}).await;
         let (mut control, task) = fixture.session().await;
         let (code, relay) = request(&mut control, &address_bytes("[::]:0".parse().unwrap())).await;
         assert_eq!(code, 0);

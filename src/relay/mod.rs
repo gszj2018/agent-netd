@@ -1,4 +1,4 @@
-//! Transparent TCP relay and platform-specific I/O selection.
+//! Relay modes, transfer statistics and generic bidirectional copying.
 
 use std::{
     io,
@@ -6,15 +6,7 @@ use std::{
     task::{Context, Poll},
 };
 
-use tokio::{
-    io::{AsyncRead, AsyncWrite, ReadBuf, copy_bidirectional},
-    net::TcpStream,
-};
-
-use crate::config::runtime::IoOptimizeConfig;
-
-#[cfg(target_os = "linux")]
-mod splice;
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf, copy_bidirectional};
 pub(crate) mod udp;
 
 #[cfg(test)]
@@ -32,21 +24,6 @@ pub enum RelayMode {
 pub struct TransferStats {
     pub client_to_target: u64,
     pub target_to_client: u64,
-}
-
-pub async fn transfer_tcp(
-    client: &mut TcpStream,
-    target: &mut TcpStream,
-    stats: &mut TransferStats,
-    optimize_io: &IoOptimizeConfig,
-) -> io::Result<()> {
-    #[cfg(target_os = "linux")]
-    if optimize_io.enabled {
-        return splice::transfer(client, target, stats, optimize_io.buffer_size as usize).await;
-    }
-    #[cfg(not(target_os = "linux"))]
-    let _ = optimize_io;
-    transfer(client, target, stats).await
 }
 
 /// Count bytes actually written, including partial progress before an error or cancellation.

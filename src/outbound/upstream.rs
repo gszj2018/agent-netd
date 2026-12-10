@@ -46,6 +46,7 @@ async fn request_command(
     request[..3].copy_from_slice(&[5, command, 0]);
     let length = encode_address(host, port, &mut request[3..]);
     stream.write_all(&request[..3 + length]).await?;
+    stream.flush().await?;
 
     let mut header = [0; 4];
     stream.read_exact(&mut header).await?;
@@ -70,6 +71,7 @@ async fn negotiate(
     // Only offer the configured method; never downgrade authenticated connections.
     let method = if auth.is_some() { 2 } else { 0 };
     stream.write_all(&[5, 1, method]).await?;
+    stream.flush().await?;
     let mut response = [0; 2];
     stream.read_exact(&mut response).await?;
     if response[0] != 5 {
@@ -88,6 +90,7 @@ async fn negotiate(
         stream.write_all(username).await?;
         stream.write_all(&[password.len() as u8]).await?;
         stream.write_all(password).await?;
+        stream.flush().await?;
         stream.read_exact(&mut response).await?;
         if response[0] != 1 {
             return Err(ConnectError::Protocol("invalid upstream authentication response"));

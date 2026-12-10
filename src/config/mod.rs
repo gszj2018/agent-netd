@@ -21,6 +21,7 @@ use self::{
 };
 
 mod files;
+pub(crate) mod platform;
 pub(crate) mod reload;
 pub mod runtime;
 mod schema;
@@ -192,7 +193,7 @@ fn build_static_config(
         return Err(Error::Config("server.listen port must be nonzero"));
     }
     raw.limits.check()?;
-    raw.optimize.check()?;
+    raw.optimize.check(raw.limits.max_connections)?;
     Ok(Arc::new(StaticConfig {
         listen: raw.server.listen,
         policy_file: raw.policy.file,

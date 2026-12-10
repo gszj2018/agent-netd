@@ -2,7 +2,10 @@ use super::*;
 
 use std::time::Duration;
 
-use tokio::{io::duplex, time::timeout};
+use tokio::{
+    io::{BufWriter, duplex},
+    time::timeout,
+};
 
 use crate::destination::Host;
 
@@ -33,7 +36,8 @@ async fn connects_with_both_methods_and_all_address_types_without_reading_payloa
             timeout(Duration::from_secs(2), async {
                 let target = Destination::parse_endpoint(target).unwrap();
                 let auth = credentials();
-                let (mut client, mut server) = duplex(1024);
+                let (client, mut server) = duplex(1024);
+                let mut client = BufWriter::new(client);
                 let peer = async {
                     let method = if authenticated { 2 } else { 0 };
                     let mut greeting = [0; 3];
@@ -76,7 +80,8 @@ async fn connects_with_both_methods_and_all_address_types_without_reading_payloa
 #[tokio::test]
 async fn authenticated_udp_associate_uses_the_same_negotiation_and_reply_framing() {
     timeout(Duration::from_secs(2), async {
-        let (mut client, mut server) = duplex(1024);
+        let (client, mut server) = duplex(1024);
+        let mut client = BufWriter::new(client);
         let auth = credentials();
         let source = Endpoint::from("[::]:0".parse::<std::net::SocketAddr>().unwrap());
         let peer = async {

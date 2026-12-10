@@ -16,10 +16,7 @@ use hyper::{
 };
 use hyper_util::rt::{TokioIo, TokioTimer};
 use rustls::ServerConfig;
-use tokio::{
-    net::TcpStream,
-    sync::{Semaphore, mpsc},
-};
+use tokio::sync::{Semaphore, mpsc};
 use tokio_rustls::TlsAcceptor;
 
 use crate::{
@@ -28,6 +25,7 @@ use crate::{
     destination::{Destination, Host},
     outbound::{Route, SelectedRoute},
     relay::TransferStats,
+    tcp::Connector,
 };
 
 use super::{
@@ -37,20 +35,20 @@ use super::{
     http::{prepare_request, prepare_response},
 };
 
-pub(crate) struct ProviderSession {
+pub(crate) struct ProviderSession<C: Connector> {
     tasks: Tasks,
     completed: mpsc::UnboundedReceiver<Completion>,
     pending_completion: Option<Completion>,
-    state: Arc<State>,
+    state: Arc<State<C>>,
 }
 
-struct State {
+struct State<C: Connector> {
     context: SessionContext,
     config: Arc<RuntimeConfig>,
     target: Destination,
     route: Route,
     audit: AuditLog,
-    client: HttpsClient,
+    client: HttpsClient<C>,
     next_id: AtomicU64,
     slots: Arc<Semaphore>,
     completed: mpsc::UnboundedSender<Completion>,
@@ -58,17 +56,18 @@ struct State {
     received: Arc<AtomicU64>,
 }
 
-impl ProviderSession {
+impl<C: Connector> ProviderSession<C> {
     pub(crate) fn new(
         config: Arc<RuntimeConfig>,
         target: Destination,
         route: SelectedRoute,
         context: SessionContext,
         audit: AuditLog,
+        tcp: C,
     ) -> Self {
         let tasks = Tasks::new();
         let route_kind = route.kind();
-        let client = connector::client(&config, target.clone(), route, tasks.executor());
+        let client = connector::client(&config, target.clone(), route, tasks.executor(), tcp);
         let slots = Arc::new(Semaphore::new(
             config.static_config.limits.max_http_streams_per_connection as usize,
         ));
@@ -93,7 +92,7 @@ impl ProviderSession {
         }
     }
 
-    pub(crate) async fn run(&mut self, client: &mut TcpStream, server: Arc<ServerConfig>) -> Outcome {
+    pub(crate) async fn run(&mut self, client: &mut C::Stream, server: Arc<ServerConfig>) -> Outcome {
         let tls = match TlsAcceptor::from(server).accept(client).await {
             Ok(tls) => tls,
             Err(_) => {
@@ -163,7 +162,7 @@ impl ProviderSession {
     }
 }
 
-impl State {
+impl<C: Connector> State<C> {
     async fn handle(&self, mut request: Request<Incoming>) -> Response<ProxyBody> {
         let version = request.version();
         // Completed records retain their permits until the session drains them,

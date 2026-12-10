@@ -36,7 +36,7 @@ limits:
 
 optimize:
   io:
-    # Enable platform-specific I/O optimizations (currently Linux TCP splice).
+    # Enable platform-specific I/O optimizations (Linux splice, Windows RIO).
     enabled: true
     # Requested buffer capacity in bytes per direction.
     buffer_size: 131072

@@ -5,11 +5,12 @@ use std::{
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
 };
 
-use tokio::net::{TcpStream, UdpSocket, lookup_host};
+use tokio::net::{UdpSocket, lookup_host};
 
 use crate::{
     config::secrets::UpstreamAuth,
     destination::{Destination, Endpoint, Host},
+    tcp::{Connector, Stream},
 };
 
 use super::{ConnectError, connect_tcp, upstream};
@@ -33,17 +34,18 @@ pub(crate) async fn bind(ipv4: bool) -> io::Result<UdpSocket> {
     UdpSocket::bind(SocketAddr::new(ip, 0)).await
 }
 
-pub(crate) struct UpstreamAssociation {
-    pub(crate) control: TcpStream,
+pub(crate) struct UpstreamAssociation<S: Stream> {
+    pub(crate) control: S,
     pub(crate) socket: UdpSocket,
     pub(crate) relay: SocketAddr,
 }
 
-pub(crate) async fn associate(
+pub(crate) async fn associate<C: Connector>(
     server: &Destination,
     auth: Option<&UpstreamAuth>,
-) -> Result<UpstreamAssociation, ConnectError> {
-    let mut control = connect_tcp(server).await?;
+    connector: &C,
+) -> Result<UpstreamAssociation<C::Stream>, ConnectError> {
+    let mut control = connect_tcp(server, connector).await?;
     // The UDP socket depends on the returned relay's address family. Advertise an unknown source.
     let source = Endpoint::from(SocketAddr::new(
         if control.local_addr()?.is_ipv4() {

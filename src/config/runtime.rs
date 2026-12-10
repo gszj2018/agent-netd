@@ -11,7 +11,10 @@ use crate::{
     provider_auth::ca::Authority,
 };
 
-use super::secrets::{ApiKey, UpstreamAuth};
+use super::{
+    platform,
+    secrets::{ApiKey, UpstreamAuth},
+};
 
 #[derive(Debug)]
 pub struct RuntimeConfig {
@@ -154,13 +157,13 @@ pub struct IoOptimizeConfig {
 }
 
 impl OptimizeConfig {
-    pub(super) fn check(&self) -> Result<()> {
+    pub(super) fn check(&self, max_connections: u32) -> Result<()> {
         if self.io.buffer_size == 0 || self.io.buffer_size > i32::MAX as u32 {
             return Err(Error::Config(
                 "I/O buffer size must be positive and fit in a signed 32-bit integer",
             ));
         }
-        Ok(())
+        platform::check_io_optimization(&self.io, max_connections)
     }
 }
 

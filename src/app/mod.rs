@@ -3,7 +3,6 @@
 use std::{io, sync::Arc};
 
 use tokio::{
-    net::TcpListener,
     runtime,
     sync::{Semaphore, watch},
     task::JoinSet,
@@ -19,6 +18,7 @@ use crate::{
         transport::{Listener as RpcListener, PreparedEndpoint},
     },
     socks5,
+    tcp::{self, Listener, Service},
 };
 
 use self::accept::{ACCEPT_BACKOFF, AcceptErrorAction, classify_accept_error, wait_for_accept_retry};
@@ -38,13 +38,36 @@ pub(super) fn serve(candidate: ConfigCandidate, endpoint: Option<PreparedEndpoin
             operation: "register shutdown signals",
             source,
         })?;
-        let listener = TcpListener::bind(candidate.config().static_config.listen)
-            .await
-            .map_err(|source| Error::Service {
-                operation: "bind SOCKS5 listener",
-                source,
-            })?;
-        tracing::info!(listen = %candidate.config().static_config.listen, generation = candidate.config().generation, "SOCKS5 listener ready");
+        #[cfg(windows)]
+        if candidate.config().static_config.optimize.io.enabled {
+            return serve_with::<tcp::RioService>(candidate, endpoint, signals).await;
+        }
+        serve_with::<tcp::TokioService>(candidate, endpoint, signals).await
+    });
+    // All network sessions and the audit writer have been joined. A system DNS call
+    // belonging to a cancelled session may still be running; do not wait on it at process exit.
+    runtime.shutdown_background();
+    result
+}
+
+async fn serve_with<S: Service>(
+    candidate: ConfigCandidate,
+    endpoint: Option<PreparedEndpoint>,
+    signals: ShutdownSignals,
+) -> Result<()> {
+    let static_config = &candidate.config().static_config;
+    let tcp_service = S::start(&static_config.optimize.io, static_config.limits.max_connections)
+        .await
+        .map_err(|source| Error::Service {
+            operation: "initialize TCP service",
+            source,
+        })?;
+    let listeners = async {
+        let listener = tcp_service.bind(static_config.listen).await.map_err(|source| Error::Service {
+            operation: "bind SOCKS5 listener",
+            source,
+        })?;
+        tracing::info!(listen = %static_config.listen, generation = candidate.config().generation, "SOCKS5 listener ready");
         let rpc_listener = match endpoint {
             Some(endpoint) => {
                 let listener = RpcListener::bind(endpoint).await.map_err(|source| Error::Service {
@@ -56,27 +79,34 @@ pub(super) fn serve(candidate: ConfigCandidate, endpoint: Option<PreparedEndpoin
             }
             None => None,
         };
-        let config = candidate.into_config();
-        let (audit, writer) = AuditLog::start(io::stdout());
-        let result = run(listener, rpc_listener, config, audit, signals).await;
-        let log_result = writer
-            .await
-            .map_err(|_| Error::Audit)
-            .and_then(|result| result.map_err(|_| Error::Audit));
-        result.and(log_result)
-    });
-    // All network sessions and the audit writer have been joined. A system DNS call
-    // belonging to a cancelled session may still be running; do not wait on it at process exit.
-    runtime.shutdown_background();
-    result
+        Ok::<_, Error>((listener, rpc_listener))
+    }.await;
+    let (listener, rpc_listener) = match listeners {
+        Ok(listeners) => listeners,
+        Err(error) => {
+            if let Err(source) = tcp_service.shutdown().await {
+                tracing::error!(kind = ?source.kind(), os_error = source.raw_os_error(), "TCP worker shutdown failed");
+            }
+            return Err(error);
+        }
+    };
+    let config = candidate.into_config();
+    let (audit, writer) = AuditLog::start(io::stdout());
+    let result = run(listener, rpc_listener, config, audit, signals, tcp_service).await;
+    let log_result = writer
+        .await
+        .map_err(|_| Error::Audit)
+        .and_then(|result| result.map_err(|_| Error::Audit));
+    result.and(log_result)
 }
 
-async fn run(
-    listener: TcpListener,
+async fn run<S: Service>(
+    mut listener: S::Listener,
     mut rpc_listener: Option<RpcListener>,
     config: Arc<RuntimeConfig>,
     audit: AuditLog,
     mut signals: ShutdownSignals,
+    mut tcp_service: S,
 ) -> Result<()> {
     let max_connections = config.static_config.limits.max_connections as usize;
     let udp_slots = Arc::new(Semaphore::new(
@@ -102,6 +132,10 @@ async fn run(
                 #[cfg(unix)]
                 Signal::Reload => coordinator.signal(),
             },
+            _ = tcp_service.stopped() => {
+                tracing::error!("TCP worker stopped unexpectedly");
+                break Err(Error::Service { operation: "supervise TCP service", source: io::Error::other("TCP worker stopped") });
+            }
             result = &mut reload_worker => {
                 worker_finished = true;
                 tracing::error!(panicked = result.is_err(), "Reload worker stopped unexpectedly");
@@ -155,7 +189,7 @@ async fn run(
                         let config = coordinator.snapshot();
                         let context = SessionContext { session_id, generation: config.generation, client: peer };
                         let session_audit = audit.for_session(config.static_config.logging.access.enabled);
-                        sessions.spawn(socks5::serve(client, context, config, session_audit, stop_receiver.clone(), udp_slots.clone()));
+                        sessions.spawn(socks5::serve(client, context, config, session_audit, stop_receiver.clone(), udp_slots.clone(), tcp_service.session()));
                     }
                     Err(source) => match classify_accept_error(&source) {
                         AcceptErrorAction::Retry => continue,
@@ -181,6 +215,13 @@ async fn run(
     }
     force_stop.send_replace(true);
     drain(&mut sessions).await;
+    let tcp_result = tcp_service.shutdown().await.map_err(|source| {
+        tracing::error!(kind = ?source.kind(), os_error = source.raw_os_error(), "TCP worker shutdown failed");
+        Error::Service {
+            operation: "join TCP worker",
+            source,
+        }
+    });
     while let Some(result) = rpc_sessions.join_next().await {
         if let Err(error) = result {
             tracing::error!(panicked = error.is_panic(), "RPC connection task failed");
@@ -198,7 +239,7 @@ async fn run(
     };
     drop(audit);
     tracing::info!("SOCKS5 sessions stopped");
-    result.and(reload_result)
+    result.and(reload_result).and(tcp_result)
 }
 
 async fn drain(sessions: &mut JoinSet<()>) {

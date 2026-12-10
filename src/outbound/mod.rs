@@ -2,12 +2,11 @@
 
 use std::{io, net::SocketAddr, sync::Arc};
 
-use tokio::net::TcpStream;
-
 use crate::{
     config::{runtime::UpstreamConfig, secrets::UpstreamAuth},
     destination::{Destination, Endpoint, Host},
     socks5::reply::Reply,
+    tcp::{Connector, Stream},
 };
 
 pub(crate) mod udp;
@@ -75,20 +74,24 @@ impl From<io::Error> for ConnectError {
     }
 }
 
-pub struct ConnectedTcp {
-    pub stream: TcpStream,
+pub struct ConnectedTcp<S: Stream> {
+    pub stream: S,
     pub bound: Option<Endpoint>,
 }
 
-pub async fn connect(target: &Destination, route: &SelectedRoute) -> Result<ConnectedTcp, ConnectError> {
+pub async fn connect<C: Connector>(
+    target: &Destination,
+    route: &SelectedRoute,
+    connector: &C,
+) -> Result<ConnectedTcp<C::Stream>, ConnectError> {
     match route {
         SelectedRoute::Direct => {
-            let stream = connect_tcp(target).await?;
+            let stream = connect_tcp(target, connector).await?;
             let bound = stream.local_addr().ok().map(Endpoint::from);
             Ok(ConnectedTcp { stream, bound })
         }
         SelectedRoute::Upstream { server, auth } => {
-            let mut stream = connect_tcp(server).await?;
+            let mut stream = connect_tcp(server, connector).await?;
             let bound = upstream::connect(&mut stream, target, auth.as_deref()).await?;
             Ok(ConnectedTcp {
                 stream,
@@ -98,9 +101,9 @@ pub async fn connect(target: &Destination, route: &SelectedRoute) -> Result<Conn
     }
 }
 
-async fn connect_tcp(target: &Destination) -> io::Result<TcpStream> {
+async fn connect_tcp<C: Connector>(target: &Destination, connector: &C) -> io::Result<C::Stream> {
     match &target.host {
-        Host::Ip(ip) => TcpStream::connect(SocketAddr::new(*ip, target.port.get())).await,
-        Host::Domain(name) => TcpStream::connect((name.as_str(), target.port.get())).await,
+        Host::Ip(ip) => connector.connect(SocketAddr::new(*ip, target.port.get())).await,
+        Host::Domain(name) => connector.connect((name.as_str(), target.port.get())).await,
     }
 }

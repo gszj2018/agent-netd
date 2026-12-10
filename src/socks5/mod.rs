@@ -2,10 +2,7 @@
 
 use std::{sync::Arc, time::Instant};
 
-use tokio::{
-    net::TcpStream,
-    sync::{Semaphore, watch},
-};
+use tokio::sync::{Semaphore, watch};
 
 use crate::{
     audit::{AuditLog, Event, Outcome, SessionContext, Target},
@@ -14,6 +11,7 @@ use crate::{
     outbound::{self, ConnectError, SelectedRoute},
     provider_auth::session::ProviderSession,
     relay::{self, RelayMode, TransferStats},
+    tcp::{self, Stream},
 };
 
 use self::{
@@ -35,14 +33,16 @@ pub enum Command {
     Unknown,
 }
 
-pub async fn serve(
-    mut client: TcpStream,
+pub async fn serve<S: tcp::Session>(
+    client: S::Stream,
     context: SessionContext,
     config: Arc<RuntimeConfig>,
     audit: AuditLog,
     mut force_stop: watch::Receiver<bool>,
     udp_slots: Arc<Semaphore>,
+    mut tcp: S,
 ) {
+    tcp.track_downstream(&client);
     let start = Instant::now();
     let mut session = Session {
         context,
@@ -51,15 +51,18 @@ pub async fn serve(
         target: None,
         stats: TransferStats::default(),
         provider: None,
+        tcp,
     };
     let outcome = tokio::select! {
         biased;
         _ = force_stop.wait_for(|stop| *stop) => Outcome::Shutdown,
-        outcome = session.run(&mut client, &audit, &udp_slots) => outcome,
+        outcome = session.run(client, &audit, &udp_slots) => outcome,
     };
-    drop(client);
     if let Some(provider) = session.provider.take() {
         provider.finish(&mut session.stats, outcome).await;
+    }
+    if let Err(error) = session.tcp.finish(&mut session.stats).await {
+        session.diagnose_io("TCP cleanup", &error);
     }
     audit
         .record(
@@ -75,18 +78,19 @@ pub async fn serve(
         .await;
 }
 
-struct Session {
+struct Session<S: tcp::Session> {
     context: SessionContext,
     config: Arc<RuntimeConfig>,
     command: Option<Command>,
     target: Option<Target>,
     stats: TransferStats,
-    provider: Option<ProviderSession>,
+    provider: Option<ProviderSession<S::Connector>>,
+    tcp: S,
 }
 
-impl Session {
-    async fn run(&mut self, client: &mut TcpStream, audit: &AuditLog, udp_slots: &Semaphore) -> Outcome {
-        let request = match handshake(client).await {
+impl<S: tcp::Session> Session<S> {
+    async fn run(&mut self, mut client: S::Stream, audit: &AuditLog, udp_slots: &Semaphore) -> Outcome {
+        let request = match handshake(&mut client).await {
             Ok(request) => request,
             Err(HandshakeError::NoAcceptableMethod) => return Outcome::NoAcceptableMethod,
             Err(HandshakeError::InvalidMessage) => {
@@ -103,7 +107,7 @@ impl Session {
         if request.command == Command::UdpAssociate && self.config.udp_enabled {
             return self
                 .associate(
-                    client,
+                    &mut client,
                     audit,
                     udp_slots,
                     Endpoint {
@@ -115,12 +119,12 @@ impl Session {
         }
         if request.command != Command::Connect {
             return self
-                .reject(client, Reply::CommandNotSupported, Outcome::UnsupportedCommand)
+                .reject(&mut client, Reply::CommandNotSupported, Outcome::UnsupportedCommand)
                 .await;
         }
         let Ok(target) = Destination::new(request.host, request.port) else {
             return self
-                .reject(client, Reply::GeneralFailure, Outcome::InvalidRequest)
+                .reject(&mut client, Reply::GeneralFailure, Outcome::InvalidRequest)
                 .await;
         };
         let acl = self.config.acl.decide(&target.host);
@@ -148,24 +152,24 @@ impl Session {
             )
             .await;
         let Some(route) = route else {
-            return self.reject(client, Reply::NotAllowed, Outcome::Denied).await;
+            return self.reject(&mut client, Reply::NotAllowed, Outcome::Denied).await;
         };
         if !logged || !audit.is_available() {
             return self
-                .reject(client, Reply::GeneralFailure, Outcome::AuditUnavailable)
+                .reject(&mut client, Reply::GeneralFailure, Outcome::AuditUnavailable)
                 .await;
         }
 
         if let Some(domain) = provider_domain {
             let tls = &self.config.static_config.provider_tls;
             let (Some(authority), Some(_)) = (&tls.authority, &tls.upstream_client) else {
-                return self.reject(client, Reply::GeneralFailure, Outcome::TlsError).await;
+                return self.reject(&mut client, Reply::GeneralFailure, Outcome::TlsError).await;
             };
             let server = match authority.server_config(domain).await {
                 Ok(server) => server,
-                Err(_) => return self.reject(client, Reply::GeneralFailure, Outcome::TlsError).await,
+                Err(_) => return self.reject(&mut client, Reply::GeneralFailure, Outcome::TlsError).await,
             };
-            if let Err(error) = send_reply(client, Reply::Succeeded, None).await {
+            if let Err(error) = send_reply(&mut client, Reply::Succeeded, None).await {
                 self.diagnose_io("reply", &error);
                 return Outcome::IoError;
             }
@@ -175,11 +179,12 @@ impl Session {
                 route,
                 self.context,
                 audit.clone(),
+                self.tcp.connector().clone(),
             ));
-            return provider.run(client, server).await;
+            return provider.run(&mut client, server).await;
         }
 
-        let connected = match outbound::connect(&target, &route).await {
+        let connected = match outbound::connect(&target, &route, self.tcp.connector()).await {
             Ok(connected) => connected,
             Err(error) => {
                 match &error {
@@ -188,22 +193,14 @@ impl Session {
                         tracing::debug!(session_id = self.context.session_id, generation = self.context.generation, stage = "connect", result = ?error, "Upstream SOCKS5 connection failed")
                     }
                 }
-                return self.reject(client, error.reply(), Outcome::ConnectFailed).await;
+                return self.reject(&mut client, error.reply(), Outcome::ConnectFailed).await;
             }
         };
-        let mut target_stream = connected.stream;
-        if let Err(error) = send_reply(client, Reply::Succeeded, connected.bound.as_ref()).await {
+        if let Err(error) = send_reply(&mut client, Reply::Succeeded, connected.bound.as_ref()).await {
             self.diagnose_io("reply", &error);
             return Outcome::IoError;
         }
-        match relay::transfer_tcp(
-            client,
-            &mut target_stream,
-            &mut self.stats,
-            &self.config.static_config.optimize.io,
-        )
-        .await
-        {
+        match self.tcp.transfer(client, connected.stream, &mut self.stats).await {
             Ok(()) => Outcome::Completed,
             Err(error) => {
                 self.diagnose_io("relay", &error);
@@ -214,7 +211,7 @@ impl Session {
 
     async fn associate(
         &mut self,
-        client: &mut TcpStream,
+        client: &mut S::Stream,
         audit: &AuditLog,
         slots: &Semaphore,
         request: Endpoint,
@@ -255,11 +252,18 @@ impl Session {
             return Outcome::IoError;
         }
         association
-            .run(client, &self.config, self.context, audit, &mut self.stats)
+            .run(
+                client,
+                self.tcp.connector(),
+                &self.config,
+                self.context,
+                audit,
+                &mut self.stats,
+            )
             .await
     }
 
-    async fn reject(&self, client: &mut TcpStream, reply: Reply, outcome: Outcome) -> Outcome {
+    async fn reject(&self, client: &mut S::Stream, reply: Reply, outcome: Outcome) -> Outcome {
         if let Err(error) = send_reply(client, reply, None).await {
             self.diagnose_io("reply", &error);
         }

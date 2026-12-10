@@ -46,9 +46,11 @@ pub(super) async fn handshake(stream: &mut (impl AsyncRead + AsyncWrite + Unpin)
     stream.read_exact(methods).await?;
     if !methods.contains(&0) {
         stream.write_all(&[5, 0xff]).await?;
+        stream.flush().await?;
         return Err(HandshakeError::NoAcceptableMethod);
     }
     stream.write_all(&[5, 0]).await?;
+    stream.flush().await?;
 
     let mut header = [0; 4];
     stream.read_exact(&mut header).await?;
@@ -91,5 +93,6 @@ pub(super) async fn send_reply(
     bytes[0] = 5;
     bytes[1] = reply as u8;
     let length = encode_address(&bound.host, bound.port, &mut bytes[3..]);
-    stream.write_all(&bytes[..3 + length]).await
+    stream.write_all(&bytes[..3 + length]).await?;
+    stream.flush().await
 }

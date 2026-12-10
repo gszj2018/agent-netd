@@ -5,7 +5,10 @@ use std::{
     time::Duration,
 };
 
-use tokio::{io::duplex, time::timeout};
+use tokio::{
+    io::{BufWriter, duplex},
+    time::timeout,
+};
 
 use crate::destination::DomainName;
 
@@ -40,7 +43,8 @@ async fn parses_typed_requests_without_consuming_application_bytes() {
     ];
     for (address, expected) in cases {
         timeout(Duration::from_secs(2), async {
-            let (mut client, mut server) = duplex(1024);
+            let (mut client, server) = duplex(1024);
+            let mut server = BufWriter::new(server);
             let mut packet = vec![5, 2, 2, 0, 5, 1, 0];
             packet.extend(address);
             packet.extend([0x01, 0xbb]);
@@ -82,7 +86,8 @@ async fn negotiation_rejects_invalid_and_incomplete_messages() {
         (vec![5, 1, 0, 5, 1, 0, 4, 0, 0], vec![5, 0]),
     ] {
         timeout(Duration::from_secs(2), async {
-            let (mut client, mut server) = duplex(1024);
+            let (mut client, server) = duplex(1024);
+            let mut server = BufWriter::new(server);
             client.write_all(&packet).await.unwrap();
             client.shutdown().await.unwrap();
             assert!(handshake(&mut server).await.is_err());
@@ -98,7 +103,8 @@ async fn negotiation_rejects_invalid_and_incomplete_messages() {
 
 #[tokio::test]
 async fn ipv6_success_reply_contains_bound_address() {
-    let (mut client, mut server) = duplex(32);
+    let (mut client, server) = duplex(32);
+    let mut server = BufWriter::new(server);
     let bound = Endpoint::from("[2001:db8::42]:8080".parse::<SocketAddr>().unwrap());
     timeout(Duration::from_secs(2), async {
         send_reply(&mut server, Reply::Succeeded, Some(&bound)).await.unwrap();

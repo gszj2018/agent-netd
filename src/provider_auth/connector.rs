@@ -13,27 +13,28 @@ use hyper_util::{
     client::legacy::Client,
     rt::{TokioIo, TokioTimer},
 };
-use tokio::net::TcpStream;
 use tower_service::Service;
 
 use crate::{
     config::runtime::RuntimeConfig,
     destination::Destination,
     outbound::{self, SelectedRoute},
+    tcp::Connector,
 };
 
 use super::{body::ProxyBody, executor::SessionExecutor, http::matches_authority};
 
-pub(super) type HttpsClient = Client<HttpsConnector<TargetConnector>, ProxyBody>;
+pub(super) type HttpsClient<C> = Client<HttpsConnector<TargetConnector<C>>, ProxyBody>;
 
 #[derive(Clone)]
-pub(super) struct TargetConnector {
+pub(super) struct TargetConnector<C: Connector> {
     target: Destination,
     route: SelectedRoute,
+    tcp: C,
 }
 
-impl Service<Uri> for TargetConnector {
-    type Response = TokioIo<TcpStream>;
+impl<C: Connector> Service<Uri> for TargetConnector<C> {
+    type Response = TokioIo<C::Stream>;
     type Error = io::Error;
     type Future = Pin<Box<dyn Future<Output = Result<Self::Response, Self::Error>> + Send>>;
 
@@ -54,7 +55,7 @@ impl Service<Uri> for TargetConnector {
                     "unexpected Provider destination",
                 ));
             }
-            let connected = outbound::connect(&this.target, &this.route)
+            let connected = outbound::connect(&this.target, &this.route, &this.tcp)
                 .await
                 .map_err(|_| io::Error::other("Provider connection failed"))?;
             Ok(TokioIo::new(connected.stream))
@@ -62,12 +63,13 @@ impl Service<Uri> for TargetConnector {
     }
 }
 
-pub(super) fn client(
+pub(super) fn client<C: Connector>(
     config: &RuntimeConfig,
     target: Destination,
     route: SelectedRoute,
     executor: SessionExecutor,
-) -> HttpsClient {
+    tcp: C,
+) -> HttpsClient<C> {
     let tls = config
         .static_config
         .provider_tls
@@ -82,7 +84,7 @@ pub(super) fn client(
         .https_only()
         .enable_http1()
         .enable_http2()
-        .wrap_connector(TargetConnector { target, route });
+        .wrap_connector(TargetConnector { target, route, tcp });
     Client::builder(executor)
         .pool_timer(TokioTimer::new())
         .retry_canceled_requests(false)

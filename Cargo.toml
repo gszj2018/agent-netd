@@ -36,7 +36,8 @@ listenfd = "1.0.2"
 rustix = { version = "1.1", features = ["pipe"] }
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Networking_WinSock"] }
+socket2 = { version = "0.6.5", features = ["all"] }
+windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Networking_WinSock", "Win32_System_IO"] }
 
 [dev-dependencies]
 tempfile = "3"

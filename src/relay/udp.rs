@@ -7,11 +7,7 @@ use std::{
     sync::{Mutex, OnceLock},
 };
 
-use tokio::{
-    io::AsyncReadExt,
-    net::{TcpStream, UdpSocket},
-    sync::mpsc,
-};
+use tokio::{io::AsyncReadExt, net::UdpSocket, sync::mpsc};
 
 use crate::{
     audit::{AuditLog, Event, Outcome, SessionContext, Target, UdpDirection},
@@ -19,6 +15,7 @@ use crate::{
     destination::{Destination, Endpoint, Host, SocketAddrExt},
     outbound::{self, Route, udp as outbound_udp},
     socks5::udp as framing,
+    tcp::{Connector, Stream},
 };
 
 use super::TransferStats;
@@ -67,9 +64,10 @@ impl Association {
         self.socket.local_addr()
     }
 
-    pub(crate) async fn run(
+    pub(crate) async fn run<C: Connector>(
         &self,
-        control: &mut TcpStream,
+        control: &mut C::Stream,
+        connector: &C,
         config: &RuntimeConfig,
         context: SessionContext,
         audit: &AuditLog,
@@ -96,7 +94,7 @@ impl Association {
             },
             outcome = dispatch(&shared, config, direct_tx, upstream_tx) => outcome,
             () = run_direct(&shared, direct_rx) => Outcome::IoError,
-            () = run_upstream(&shared, config, upstream_rx) => Outcome::IoError,
+            () = run_upstream(&shared, config, connector, upstream_rx) => Outcome::IoError,
         }
     }
 }
@@ -396,7 +394,12 @@ async fn direct_response(shared: &Shared<'_>, result: io::Result<(usize, SocketA
     }
 }
 
-async fn run_upstream(shared: &Shared<'_>, config: &RuntimeConfig, mut requests: mpsc::Receiver<Datagram>) {
+async fn run_upstream(
+    shared: &Shared<'_>,
+    config: &RuntimeConfig,
+    connector: &impl Connector,
+    mut requests: mpsc::Receiver<Datagram>,
+) {
     let mut buffer = vec![0; framing::RECEIVE_CAPACITY];
     loop {
         let Some(first) = requests.recv().await else {
@@ -412,7 +415,7 @@ async fn run_upstream(shared: &Shared<'_>, config: &RuntimeConfig, mut requests:
             first.record(shared, Route::Upstream, Outcome::ConnectFailed, 0).await;
             continue;
         };
-        let mut path = match outbound_udp::associate(server, config.upstream.auth.as_deref()).await {
+        let mut path = match outbound_udp::associate(server, config.upstream.auth.as_deref(), connector).await {
             Ok(path) => path,
             Err(error) => {
                 match &error {
@@ -455,7 +458,11 @@ async fn run_upstream(shared: &Shared<'_>, config: &RuntimeConfig, mut requests:
     }
 }
 
-async fn send_upstream(shared: &Shared<'_>, packet: &Datagram, path: &mut outbound_udp::UpstreamAssociation) -> bool {
+async fn send_upstream(
+    shared: &Shared<'_>,
+    packet: &Datagram,
+    path: &mut outbound_udp::UpstreamAssociation<impl Stream>,
+) -> bool {
     if !shared.audit.is_available() {
         packet
             .record(shared, Route::Upstream, Outcome::AuditUnavailable, 0)

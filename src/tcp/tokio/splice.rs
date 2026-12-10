@@ -9,10 +9,10 @@ use rustix::{
 };
 use tokio::{io::Interest, net::TcpStream};
 
-use super::TransferStats;
+use crate::relay::TransferStats;
 
 #[cfg(test)]
-#[path = "../unit_tests/relay/splice_tests.rs"]
+#[path = "../../unit_tests/tcp/tokio/splice_tests.rs"]
 mod tests;
 
 struct Pipe {
