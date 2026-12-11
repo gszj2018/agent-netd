@@ -26,7 +26,6 @@ use windows_sys::{
     },
     core::GUID,
 };
-use zeroize::{Zeroize, Zeroizing};
 
 // The SDK defines RIO_INVALID_BUFFERID as (RIO_BUFFERID)0xFFFFFFFF.
 const INVALID_BUFFER_ID: RIO_BUFFERID = u32::MAX as RIO_BUFFERID;
@@ -529,8 +528,8 @@ impl Drop for CompletionQueue {
     }
 }
 
-pub(super) fn copy_bytes(bytes: &[u8]) -> io::Result<Zeroizing<Vec<u8>>> {
-    let mut result = Zeroizing::new(Vec::new());
+pub(super) fn copy_bytes(bytes: &[u8]) -> io::Result<Vec<u8>> {
+    let mut result = Vec::new();
     result.try_reserve_exact(bytes.len()).map_err(io::Error::other)?;
     result.extend_from_slice(bytes);
     Ok(result)
@@ -638,7 +637,6 @@ impl Drop for RegisteredBuffer {
         } else {
             // SAFETY: No submitted request still refers to the registration.
             unsafe { self.api.0.RIODeregisterBuffer.unwrap()(self.id) };
-            self.memory.as_mut().unwrap().bytes.zeroize();
         }
     }
 }

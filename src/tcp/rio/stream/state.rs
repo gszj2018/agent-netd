@@ -7,7 +7,6 @@ use std::{
 };
 
 use tokio::io::ReadBuf;
-use zeroize::Zeroizing;
 
 use super::super::{control::Control, resources::copy_bytes};
 
@@ -26,13 +25,13 @@ enum ReadState {
     Idle,
     Requested(u32),
     InFlight,
-    Ready { bytes: Zeroizing<Vec<u8>>, offset: usize },
+    Ready { bytes: Vec<u8>, offset: usize },
     Eof,
 }
 
 enum WriteState {
     Idle,
-    Requested(Zeroizing<Vec<u8>>),
+    Requested(Vec<u8>),
     InFlight,
 }
 
@@ -55,13 +54,13 @@ struct State {
 
 pub(in crate::tcp::rio) struct Requests {
     pub(in crate::tcp::rio) read: Option<u32>,
-    pub(in crate::tcp::rio) write: Option<Zeroizing<Vec<u8>>>,
+    pub(in crate::tcp::rio) write: Option<Vec<u8>>,
     pub(in crate::tcp::rio) shutdown: bool,
 }
 
 pub(in crate::tcp::rio) enum Prefix {
     Empty,
-    Bytes { bytes: Zeroizing<Vec<u8>>, offset: usize },
+    Bytes { bytes: Vec<u8>, offset: usize },
     Eof,
 }
 
@@ -208,7 +207,7 @@ impl IoState {
         Requests { read, write, shutdown }
     }
 
-    pub(in crate::tcp::rio) fn received(&self, bytes: Zeroizing<Vec<u8>>) {
+    pub(in crate::tcp::rio) fn received(&self, bytes: Vec<u8>) {
         let mut state = self.lock();
         assert!(matches!(state.read, ReadState::InFlight));
         state.read = if bytes.is_empty() {
@@ -250,8 +249,8 @@ impl IoState {
         if state.failure.is_none() {
             state.failure = Some(error);
         }
-        // Drop queued, unsubmitted writes (including credential copies). A previously
-        // received result stays readable before returning a terminal error.
+        // Drop queued, unsubmitted writes. A previously received result stays
+        // readable before returning a terminal error.
         state.write = WriteState::Idle;
         let wakers = [state.read_waker.take(), state.write_waker.take()];
         drop(state);
