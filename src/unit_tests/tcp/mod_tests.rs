@@ -147,7 +147,7 @@ async fn connect_fails_when_all_candidates_are_unreachable() {
 }
 
 #[tokio::test]
-async fn recv_and_send_preserve_data_and_eof_after_cancelled_accept() {
+async fn read_and_write_preserve_data_and_eof_after_cancelled_accept() {
     async fn check<S: Service>(optimize: bool) {
         let service = service::<S>(optimize).await;
         let mut listener = service.bind("127.0.0.1:0".parse().unwrap()).await.unwrap();
@@ -155,19 +155,19 @@ async fn recv_and_send_preserve_data_and_eof_after_cancelled_accept() {
         let (client, accepted) = tokio::join!(TcpStream::connect(listener.local_addr().unwrap()), listener.accept());
         let mut client = client.unwrap();
         let (mut stream, _) = accepted.unwrap();
-        assert_eq!(stream.recv(&mut []).await.unwrap(), 0);
         let send = async {
             let mut remaining = b"request".as_slice();
             while !remaining.is_empty() {
-                let count = stream.send(remaining).await.unwrap();
+                let count = stream.write(remaining).await.unwrap();
                 assert!(count > 0);
+                stream.flush().await.unwrap();
                 remaining = &remaining[count..];
             }
             stream.shutdown().await.unwrap();
             let mut received = Vec::new();
             let mut buf = [0; 3];
             loop {
-                let count = stream.recv(&mut buf).await.unwrap();
+                let count = stream.read(&mut buf).await.unwrap();
                 if count == 0 {
                     break;
                 }

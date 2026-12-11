@@ -3,7 +3,7 @@
 use std::{fmt::Debug, future::Future, io, net::SocketAddr};
 
 use ::tokio::{
-    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
+    io::{AsyncRead, AsyncWrite},
     net::ToSocketAddrs,
 };
 use hyper_util::client::legacy::connect::Connection;
@@ -47,27 +47,6 @@ pub trait Listener: Send + 'static {
 pub trait Stream: AsyncRead + AsyncWrite + Unpin + Send + Sync + Debug + 'static {
     fn local_addr(&self) -> io::Result<SocketAddr>;
     fn peer_addr(&self) -> io::Result<SocketAddr>;
-
-    fn recv(&mut self, buf: &mut [u8]) -> impl Future<Output = io::Result<usize>> + Send {
-        async move {
-            if buf.is_empty() {
-                return Ok(0);
-            }
-            self.read(buf).await
-        }
-    }
-
-    /// Send a portion of the buffer and flush it. Cancellation during flush may leave accepted bytes in flight.
-    fn send(&mut self, buf: &[u8]) -> impl Future<Output = io::Result<usize>> + Send {
-        async move {
-            if buf.is_empty() {
-                return Ok(0);
-            }
-            let count = self.write(buf).await?;
-            self.flush().await?;
-            Ok(count)
-        }
-    }
 }
 
 pub trait Connector: Clone + Send + Sync + 'static {
