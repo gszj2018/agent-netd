@@ -235,7 +235,7 @@ async fn connection_closure_ends_both_directions_with_completed_counts() {
 }
 
 #[tokio::test]
-async fn ordinary_writes_grow_and_reuse_buffers_without_accepting_cancelled_slices() {
+async fn ordinary_writes_reuse_fixed_buffer_across_partial_writes() {
     timeout(Duration::from_secs(10), async {
         let worker = Worker::start(1, BUFFER_SIZE, QUEUE_SIZE).await.unwrap();
         let service = worker.client();
@@ -246,22 +246,11 @@ async fn ordinary_writes_grow_and_reuse_buffers_without_accepting_cancelled_slic
         let mut peer = peer.unwrap().0;
         let payload: Vec<u8> = (0..2 * BUFFER_SIZE as usize + 3).map(|i| (i % 251) as u8).collect();
         let send = async {
-            // Neither the initial preparation nor a later growth request accepts the
-            // borrowed slice until a subsequent write is ready to return its count.
-            assert!(
-                pin!(stream.write(b"x"))
-                    .poll(&mut Context::from_waker(Waker::noop()))
-                    .is_pending()
-            );
             stream.write_all(b"first").await.unwrap();
             stream.flush().await.unwrap();
-            let abandoned = [0xff; 128];
-            assert!(
-                pin!(stream.write(&abandoned))
-                    .poll(&mut Context::from_waker(Waker::noop()))
-                    .is_pending()
-            );
-            stream.write_all(&payload).await.unwrap();
+            let count = stream.write(&payload).await.unwrap();
+            assert_eq!(count, BUFFER_SIZE as usize);
+            stream.write_all(&payload[count..]).await.unwrap();
             stream.write_all(b"last").await.unwrap();
             stream.shutdown().await.unwrap();
         };

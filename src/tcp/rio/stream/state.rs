@@ -35,16 +35,8 @@ enum ReadState {
 
 enum WriteState {
     Idle,
-    Prepare(u32),
-    Preparing,
     Requested(u32),
     InFlight,
-}
-
-impl WriteState {
-    fn has_data(&self) -> bool {
-        matches!(self, Self::Requested(_) | Self::InFlight)
-    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -67,7 +59,6 @@ struct State {
 
 pub(in crate::tcp::rio) struct Requests {
     pub(in crate::tcp::rio) read: Option<u32>,
-    pub(in crate::tcp::rio) prepare_write: Option<u32>,
     pub(in crate::tcp::rio) write: Option<u32>,
     pub(in crate::tcp::rio) shutdown: bool,
 }
@@ -87,12 +78,12 @@ pub(in crate::tcp::rio) struct IoState {
 }
 
 impl IoState {
-    pub(in crate::tcp::rio) fn new(buffer_size: u32) -> Self {
+    pub(in crate::tcp::rio) fn new(buffer_size: u32, write_buffer: Arc<BufferSlot>) -> Self {
         Self {
             state: Mutex::new(State {
                 read: ReadState::Idle,
                 write: WriteState::Idle,
-                write_buffer: None,
+                write_buffer: Some(write_buffer),
                 shutdown: Shutdown::Open,
                 read_waker: None,
                 write_waker: None,
@@ -160,22 +151,11 @@ impl IoState {
             return Poll::Pending;
         }
         let count = bytes.len().min(self.buffer_size as usize);
-        let length = count as u32;
-        if let Some(buffer) = state.write_buffer.as_ref().filter(|buffer| buffer.capacity() >= length) {
-            buffer.copy_from(&bytes[..count]);
-            state.write = WriteState::Requested(length);
-            drop(state);
-            control.wake();
-            Poll::Ready(Ok(count))
-        } else {
-            // Preparation accepts no bytes. A later poll may supply a different slice
-            // or require another capacity after the original write was cancelled.
-            state.write = WriteState::Prepare(length);
-            state.write_waker = Some(cx.waker().clone());
-            drop(state);
-            control.wake();
-            Poll::Pending
-        }
+        state.write_buffer.as_ref().unwrap().copy_from(&bytes[..count]);
+        state.write = WriteState::Requested(count as u32);
+        drop(state);
+        control.wake();
+        Poll::Ready(Ok(count))
     }
 
     pub(super) fn poll_flush(&self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
@@ -183,7 +163,7 @@ impl IoState {
         if let Some(error) = &state.failure {
             return Poll::Ready(Err(clone_error(error)));
         }
-        if !state.write.has_data() {
+        if matches!(state.write, WriteState::Idle) {
             Poll::Ready(Ok(()))
         } else {
             state.write_waker = Some(cx.waker().clone());
@@ -220,27 +200,17 @@ impl IoState {
         } else {
             None
         };
-        let (prepare_write, write) = match state.write {
-            WriteState::Prepare(length) => {
-                state.write = WriteState::Preparing;
-                (Some(length), None)
-            }
-            WriteState::Requested(length) => {
-                state.write = WriteState::InFlight;
-                (None, Some(length))
-            }
-            _ => (None, None),
+        let write = if let WriteState::Requested(length) = state.write {
+            state.write = WriteState::InFlight;
+            Some(length)
+        } else {
+            None
         };
         let shutdown = state.shutdown == Shutdown::Requested;
         if shutdown {
             state.shutdown = Shutdown::InFlight;
         }
-        Requests {
-            read,
-            prepare_write,
-            write,
-            shutdown,
-        }
+        Requests { read, write, shutdown }
     }
 
     pub(in crate::tcp::rio) fn received(&self, data: Option<(Arc<BufferSlot>, usize)>) {
@@ -254,18 +224,6 @@ impl IoState {
             None => ReadState::Eof,
         };
         let waker = state.read_waker.take();
-        drop(state);
-        if let Some(waker) = waker {
-            waker.wake();
-        }
-    }
-
-    pub(in crate::tcp::rio) fn prepared(&self, buffer: Arc<BufferSlot>) {
-        let mut state = self.lock();
-        assert!(matches!(state.write, WriteState::Preparing));
-        state.write_buffer = Some(buffer);
-        state.write = WriteState::Idle;
-        let waker = state.write_waker.take();
         drop(state);
         if let Some(waker) = waker {
             waker.wake();
@@ -315,7 +273,7 @@ impl IoState {
         if let Some(error) = &state.failure {
             return Err(clone_error(error));
         }
-        if state.write.has_data()
+        if !matches!(state.write, WriteState::Idle)
             || state.shutdown != Shutdown::Open
             || matches!(state.read, ReadState::Requested(_) | ReadState::InFlight)
         {
@@ -324,9 +282,8 @@ impl IoState {
                 "RIO stream has unfinished protocol I/O",
             ));
         }
-        // No accepted protocol I/O is left in flight. Discard unused preparation
-        // requests and preserve even a partially consumed read result.
-        state.write = WriteState::Idle;
+        // No protocol I/O is left in flight. Release the ordinary send slot and
+        // preserve even a partially consumed read result.
         state.write_buffer = None;
         state.read_waker = None;
         state.write_waker = None;

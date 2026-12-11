@@ -532,23 +532,17 @@ impl Drop for CompletionQueue {
 // native registration retains a reference even when the stream drops its handle.
 pub(super) struct BufferSlot {
     bytes: Mutex<Option<Vec<u8>>>,
-    capacity: u32,
 }
 
 impl BufferSlot {
-    fn new(capacity: u32) -> Self {
+    fn new() -> Self {
         Self {
             bytes: Mutex::new(None),
-            capacity,
         }
     }
 
     fn lock(&self) -> MutexGuard<'_, Option<Vec<u8>>> {
         self.bytes.lock().expect("RIO buffer slot mutex poisoned")
-    }
-
-    pub(super) fn capacity(&self) -> u32 {
-        self.capacity
     }
 
     pub(super) fn copy_from(&self, bytes: &[u8]) {
@@ -578,7 +572,9 @@ pub(super) struct RegisteredBuffer {
 impl RegisteredBuffer {
     pub(super) fn new(api: Api, capacity: u32) -> io::Result<Self> {
         let mut bytes = Vec::new();
-        bytes.try_reserve_exact(capacity as usize).map_err(io::Error::other)?;
+        bytes
+            .try_reserve_exact(capacity as usize)
+            .map_err(|error| io::Error::new(io::ErrorKind::OutOfMemory, error))?;
         bytes.resize(capacity as usize, 0u8);
         // SAFETY: The buffer's allocation is stable, and registration is kept alive until
         // the worker has dequeued all completions that refer to it.
@@ -615,9 +611,7 @@ impl RegisteredBuffer {
 
     pub(super) fn share(&mut self) -> Arc<BufferSlot> {
         assert!(!self.pending);
-        let slot = self
-            .slot
-            .get_or_insert_with(|| Arc::new(BufferSlot::new(self.capacity)));
+        let slot = self.slot.get_or_insert_with(|| Arc::new(BufferSlot::new()));
         let mut available = slot.lock();
         assert!(available.is_none());
         *available = Some(self.memory.as_mut().unwrap().bytes.take().unwrap());

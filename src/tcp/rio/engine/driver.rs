@@ -414,7 +414,7 @@ impl Engine {
                 return Err(error);
             }
         };
-        let (connection, stream) = Connection::new(&mut self.queue, id, socket, client, ticket)?;
+        let (connection, stream) = Connection::new(&mut self.queue, self.api, id, socket, client, ticket)?;
         assert!(self.connections.insert(id, connection).is_none());
         Ok(stream)
     }

@@ -43,19 +43,21 @@ pub(super) struct Connection {
 impl Connection {
     pub(super) fn new(
         cq: &mut CompletionQueue,
+        api: Api,
         id: usize,
         socket: Socket,
         client: &Client,
         ticket: Ticket,
     ) -> io::Result<(Self, RioStream)> {
         let resources = (|| {
-            Ok::<_, io::Error>((
-                local_addr(&socket)?,
-                peer_addr(&socket)?,
-                cq.request_queue(&socket, id)?,
-            ))
+            let local = local_addr(&socket)?;
+            let peer = peer_addr(&socket)?;
+            let mut write = RegisteredBuffer::new(api, client.buffer_size)?;
+            let slot = write.share();
+            let queue = cq.request_queue(&socket, id)?;
+            Ok::<_, io::Error>((local, peer, write, slot, queue))
         })();
-        let (local, peer, queue) = match resources {
+        let (local, peer, write, slot, queue) = match resources {
             Ok(resources) => resources,
             Err(error) => {
                 drop(socket);
@@ -64,12 +66,12 @@ impl Connection {
             }
         };
         let lease = Lease::new(id, client.control.clone());
-        let shared = Arc::new(IoState::new(client.buffer_size));
+        let shared = Arc::new(IoState::new(client.buffer_size, slot));
         let stream = RioStream::new(lease, ticket.scope.clone(), local, peer, shared.clone());
         let connection = Self {
             socket: Some(socket),
             read: None,
-            write: None,
+            write: Some(write),
             reading: None,
             writing: None,
             id,
@@ -109,11 +111,6 @@ impl Connection {
             let buffer = prepare(&mut self.read, api, capacity, length)?;
             buffer.submit(self.queue, false, 0, length, RECEIVE)?;
             self.reading = Some(length);
-        }
-        if let Some(length) = requests.prepare_write {
-            assert!(self.writing.is_none());
-            let buffer = prepare(&mut self.write, api, capacity, length)?;
-            self.shared.prepared(buffer.share());
         }
         if let Some(length) = requests.write {
             assert!(self.writing.is_none());

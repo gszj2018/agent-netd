@@ -13,19 +13,18 @@ fn control() -> Control {
     }
 }
 
+fn state_with_buffer(capacity: u32) -> (IoState, RegisteredBuffer, Arc<BufferSlot>) {
+    let mut buffer = RegisteredBuffer::new(Api::load().unwrap(), capacity).unwrap();
+    let slot = buffer.share();
+    (IoState::new(capacity, slot.clone()), buffer, slot)
+}
+
 #[test]
 fn pending_write_does_not_accept_a_cancelled_callers_slice() {
     let control = control();
-    let stream = IoState::new(4);
+    let (stream, _buffer, slot) = state_with_buffer(4);
     let mut cx = Context::from_waker(Waker::noop());
-    assert!(stream.poll_write(&mut cx, b"old!", &control).is_pending());
-    let requests = stream.take_requests();
-    assert_eq!(requests.prepare_write, Some(4));
-    assert!(requests.write.is_none());
     assert!(matches!(stream.poll_flush(&mut cx), Poll::Ready(Ok(()))));
-    let mut buffer = RegisteredBuffer::new(Api::load().unwrap(), 4).unwrap();
-    let slot = buffer.share();
-    stream.prepared(slot.clone());
     assert!(matches!(
         stream.poll_write(&mut cx, b"first chunk", &control),
         Poll::Ready(Ok(4))
@@ -56,7 +55,7 @@ fn pending_write_does_not_accept_a_cancelled_callers_slice() {
 #[test]
 fn cancelled_read_preserves_unconsumed_result_for_transfer() {
     let control = control();
-    let stream = IoState::new(8);
+    let (stream, _write_buffer, _) = state_with_buffer(8);
     let mut cx = Context::from_waker(Waker::noop());
     let mut old = [0; 8];
     assert!(
@@ -87,22 +86,9 @@ fn cancelled_read_preserves_unconsumed_result_for_transfer() {
 }
 
 #[test]
-fn cancelled_preparation_does_not_block_transfer() {
-    let control = control();
-    let stream = IoState::new(8);
-    let mut cx = Context::from_waker(Waker::noop());
-    assert!(stream.poll_write(&mut cx, b"abandoned", &control).is_pending());
-    assert!(matches!(stream.poll_flush(&mut cx), Poll::Ready(Ok(()))));
-    assert!(matches!(stream.take_prefix().unwrap(), Prefix::Empty));
-    let requests = stream.take_requests();
-    assert!(requests.prepare_write.is_none());
-    assert!(requests.write.is_none());
-}
-
-#[test]
 fn completed_read_remains_available_after_failure_and_deregistration() {
     let control = control();
-    let stream = IoState::new(8);
+    let (stream, _write_buffer, _) = state_with_buffer(8);
     let mut cx = Context::from_waker(Waker::noop());
     let mut bytes = [0; 8];
     let mut output = ReadBuf::new(&mut bytes);
@@ -127,12 +113,8 @@ fn completed_read_remains_available_after_failure_and_deregistration() {
 #[test]
 fn asynchronous_send_failure_reaches_flush_and_later_writes() {
     let control = control();
-    let stream = IoState::new(8);
+    let (stream, _buffer, _) = state_with_buffer(8);
     let mut cx = Context::from_waker(Waker::noop());
-    assert!(stream.poll_write(&mut cx, b"data", &control).is_pending());
-    assert_eq!(stream.take_requests().prepare_write, Some(4));
-    let mut buffer = RegisteredBuffer::new(Api::load().unwrap(), 4).unwrap();
-    stream.prepared(buffer.share());
     assert!(matches!(
         stream.poll_write(&mut cx, b"data", &control),
         Poll::Ready(Ok(4))
