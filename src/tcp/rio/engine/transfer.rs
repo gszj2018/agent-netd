@@ -136,14 +136,15 @@ impl TransferState {
             for (direction, prefix) in prefixes.into_iter().enumerate() {
                 match prefix {
                     Prefix::Empty => self.receive(direction)?,
-                    Prefix::Bytes { bytes, offset } => {
-                        let data = &bytes[offset..];
-                        let length = u32::try_from(data.len()).map_err(io::Error::other)?;
-                        let buffer = &mut self.directions.as_mut().unwrap()[direction].buffer;
-                        if length == 0 || length > buffer.capacity() {
+                    Prefix::Bytes { buffer, remaining } => {
+                        let length = u32::try_from(remaining.len()).map_err(io::Error::other)?;
+                        let target = &mut self.directions.as_mut().unwrap()[direction].buffer;
+                        if length == 0 || length > target.capacity() {
                             return Err(invalid_completion());
                         }
-                        buffer.bytes_mut()[..data.len()].copy_from_slice(data);
+                        buffer.with_bytes(|bytes| {
+                            target.bytes_mut()[..remaining.len()].copy_from_slice(&bytes[remaining]);
+                        });
                         self.send(direction, 0, length)?;
                     }
                     Prefix::Eof => self.eof(direction)?,

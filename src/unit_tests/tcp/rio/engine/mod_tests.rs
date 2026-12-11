@@ -235,6 +235,51 @@ async fn connection_closure_ends_both_directions_with_completed_counts() {
 }
 
 #[tokio::test]
+async fn ordinary_writes_grow_and_reuse_buffers_without_accepting_cancelled_slices() {
+    timeout(Duration::from_secs(10), async {
+        let worker = Worker::start(1, BUFFER_SIZE, QUEUE_SIZE).await.unwrap();
+        let service = worker.client();
+        let scope = service.scope();
+        let target = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (stream, peer) = tokio::join!(service.connect(&scope, target.local_addr().unwrap()), target.accept());
+        let mut stream = stream.unwrap();
+        let mut peer = peer.unwrap().0;
+        let payload: Vec<u8> = (0..2 * BUFFER_SIZE as usize + 3).map(|i| (i % 251) as u8).collect();
+        let send = async {
+            // Neither the initial preparation nor a later growth request accepts the
+            // borrowed slice until a subsequent write is ready to return its count.
+            assert!(
+                pin!(stream.write(b"x"))
+                    .poll(&mut Context::from_waker(Waker::noop()))
+                    .is_pending()
+            );
+            stream.write_all(b"first").await.unwrap();
+            stream.flush().await.unwrap();
+            let abandoned = [0xff; 128];
+            assert!(
+                pin!(stream.write(&abandoned))
+                    .poll(&mut Context::from_waker(Waker::noop()))
+                    .is_pending()
+            );
+            stream.write_all(&payload).await.unwrap();
+            stream.write_all(b"last").await.unwrap();
+            stream.shutdown().await.unwrap();
+        };
+        let receive = async {
+            let mut bytes = Vec::new();
+            peer.read_to_end(&mut bytes).await.unwrap();
+            assert_eq!(bytes, [b"first".as_slice(), &payload, b"last"].concat());
+        };
+        tokio::join!(send, receive);
+        drop(stream);
+        scope.wait().await;
+        worker.shutdown().await.unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
 async fn ordinary_streams_share_queue_and_recover_scope_resources() {
     timeout(Duration::from_secs(10), async {
         let worker = Worker::start(1, BUFFER_SIZE, QUEUE_SIZE).await.unwrap();

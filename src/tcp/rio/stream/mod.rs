@@ -1,4 +1,4 @@
-//! Cancellation-safe async listener and stream facades. Native buffers and sockets never leave the worker.
+//! Cancellation-safe async listener and stream facades. Native registrations and sockets stay worker-local.
 
 use std::{
     fmt, io,

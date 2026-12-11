@@ -14,7 +14,7 @@ use windows_sys::Win32::Networking::WinSock::{RIO_RQ, RIORESULT};
 
 use super::super::{
     control::{Client, Lease, Ticket, stopped_error},
-    resources::{Api, CompletionQueue, RegisteredBuffer, copy_bytes, invalid_completion, local_addr, peer_addr},
+    resources::{Api, CompletionQueue, RegisteredBuffer, invalid_completion, local_addr, peer_addr},
     stream::{IoState, Prefix, RioStream},
 };
 
@@ -110,11 +110,14 @@ impl Connection {
             buffer.submit(self.queue, false, 0, length, RECEIVE)?;
             self.reading = Some(length);
         }
-        if let Some(bytes) = requests.write {
+        if let Some(length) = requests.prepare_write {
             assert!(self.writing.is_none());
-            let length = bytes.len() as u32;
             let buffer = prepare(&mut self.write, api, capacity, length)?;
-            buffer.bytes_mut()[..bytes.len()].copy_from_slice(&bytes);
+            self.shared.prepared(buffer.share());
+        }
+        if let Some(length) = requests.write {
+            assert!(self.writing.is_none());
+            let buffer = self.write.as_mut().unwrap();
             buffer.submit(self.queue, true, 0, length, SEND)?;
             self.writing = Some(SendProgress { offset: 0, length });
         }
@@ -150,7 +153,9 @@ impl Connection {
                 if status != 0 {
                     Err(io::Error::from_raw_os_error(status))
                 } else {
-                    copy_bytes(&buffer.bytes()[..count as usize]).map(|bytes| self.shared.received(bytes))
+                    let data = (count != 0).then(|| (buffer.share(), count as usize));
+                    self.shared.received(data);
+                    Ok(())
                 }
             }
             value if value == SEND as u64 => {
@@ -168,6 +173,7 @@ impl Connection {
                 } else if count == 0 {
                     Err(io::ErrorKind::WriteZero.into())
                 } else if count == progress.length {
+                    buffer.share();
                     self.shared.sent();
                     Ok(())
                 } else {
@@ -198,8 +204,8 @@ impl Connection {
             ));
         }
         let prefix = self.shared.take_prefix()?;
-        // The existing RQ remains attached to the connection. Only its idle ordinary
-        // buffers are released before allocating the two transparent direction buffers.
+        // The existing RQ stays attached to the connection. Deregister the idle
+        // ordinary buffers; the prefix retains the completed read allocation.
         self.read = None;
         self.write = None;
         Ok(prefix)

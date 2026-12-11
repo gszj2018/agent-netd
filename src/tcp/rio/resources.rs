@@ -6,7 +6,7 @@ use std::{
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     os::windows::io::{AsRawHandle, AsRawSocket, FromRawHandle, OwnedHandle},
     ptr,
-    sync::Arc,
+    sync::{Arc, Mutex, MutexGuard},
 };
 
 use socket2::{Domain, Protocol, SockAddr, Socket, Type};
@@ -528,16 +528,41 @@ impl Drop for CompletionQueue {
     }
 }
 
-pub(super) fn copy_bytes(bytes: &[u8]) -> io::Result<Vec<u8>> {
-    let mut result = Vec::new();
-    result.try_reserve_exact(bytes.len()).map_err(io::Error::other)?;
-    result.extend_from_slice(bytes);
-    Ok(result)
+// Only idle or completed registered memory is accessible through this slot. The
+// native registration retains a reference even when the stream drops its handle.
+pub(super) struct BufferSlot {
+    bytes: Mutex<Option<Vec<u8>>>,
+    capacity: u32,
+}
+
+impl BufferSlot {
+    fn new(capacity: u32) -> Self {
+        Self {
+            bytes: Mutex::new(None),
+            capacity,
+        }
+    }
+
+    fn lock(&self) -> MutexGuard<'_, Option<Vec<u8>>> {
+        self.bytes.lock().expect("RIO buffer slot mutex poisoned")
+    }
+
+    pub(super) fn capacity(&self) -> u32 {
+        self.capacity
+    }
+
+    pub(super) fn copy_from(&self, bytes: &[u8]) {
+        self.lock().as_mut().expect("RIO buffer is not available")[..bytes.len()].copy_from_slice(bytes);
+    }
+
+    pub(super) fn with_bytes<T>(&self, f: impl FnOnce(&[u8]) -> T) -> T {
+        f(self.lock().as_ref().expect("RIO buffer is not available"))
+    }
 }
 
 struct Memory {
-    // Heap allocations stay at stable addresses even when their owning request moves.
-    bytes: Vec<u8>,
+    // Moving the Vec between the worker and its slot never moves its allocation.
+    bytes: Option<Vec<u8>>,
     descriptor: Vec<RIO_BUF>,
 }
 
@@ -546,6 +571,7 @@ pub(super) struct RegisteredBuffer {
     id: RIO_BUFFERID,
     capacity: u32,
     memory: Option<Memory>,
+    slot: Option<Arc<BufferSlot>>,
     pending: bool,
 }
 
@@ -569,7 +595,11 @@ impl RegisteredBuffer {
             api,
             id,
             capacity,
-            memory: Some(Memory { bytes, descriptor }),
+            memory: Some(Memory {
+                bytes: Some(bytes),
+                descriptor,
+            }),
+            slot: None,
             pending: false,
         })
     }
@@ -578,14 +608,20 @@ impl RegisteredBuffer {
         self.capacity
     }
 
-    pub(super) fn bytes(&self) -> &[u8] {
-        assert!(!self.pending);
-        &self.memory.as_ref().unwrap().bytes
-    }
-
     pub(super) fn bytes_mut(&mut self) -> &mut [u8] {
         assert!(!self.pending);
-        &mut self.memory.as_mut().unwrap().bytes
+        self.memory.as_mut().unwrap().bytes.as_mut().unwrap()
+    }
+
+    pub(super) fn share(&mut self) -> Arc<BufferSlot> {
+        assert!(!self.pending);
+        let slot = self
+            .slot
+            .get_or_insert_with(|| Arc::new(BufferSlot::new(self.capacity)));
+        let mut available = slot.lock();
+        assert!(available.is_none());
+        *available = Some(self.memory.as_mut().unwrap().bytes.take().unwrap());
+        slot.clone()
     }
 
     pub(super) fn submit(
@@ -602,7 +638,13 @@ impl RegisteredBuffer {
                 "invalid RIO buffer range or state",
             ));
         }
-        let descriptor = &mut self.memory.as_mut().unwrap().descriptor;
+        let memory = self.memory.as_mut().unwrap();
+        if memory.bytes.is_none() {
+            // Reclaim ownership before submitting. No application-side access to the
+            // allocation is possible until a completion has been dequeued and shared.
+            memory.bytes = Some(self.slot.as_ref().unwrap().lock().take().unwrap());
+        }
+        let descriptor = &mut memory.descriptor;
         descriptor[0].Offset = offset;
         descriptor[0].Length = length;
         let operation = if send {
@@ -635,7 +677,8 @@ impl Drop for RegisteredBuffer {
             // Fatal worker failure: retain memory and its registration until process exit.
             mem::forget(self.memory.take());
         } else {
-            // SAFETY: No submitted request still refers to the registration.
+            // SAFETY: No submitted request still refers to the registration. The
+            // allocation is still owned by memory or by the retained slot reference.
             unsafe { self.api.0.RIODeregisterBuffer.unwrap()(self.id) };
         }
     }

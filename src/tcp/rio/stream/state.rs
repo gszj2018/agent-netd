@@ -1,14 +1,15 @@
-//! Shared mailbox state for cancellation-safe ordinary reads, writes and shutdown.
+//! Shared state for cancellation-safe ordinary reads, writes and shutdown.
 
 use std::{
     io, mem,
-    sync::{Mutex, MutexGuard},
+    ops::Range,
+    sync::{Arc, Mutex, MutexGuard},
     task::{Context, Poll, Waker, ready},
 };
 
 use tokio::io::ReadBuf;
 
-use super::super::{control::Control, resources::copy_bytes};
+use super::super::{control::Control, resources::BufferSlot};
 
 #[cfg(test)]
 #[path = "../../../unit_tests/tcp/rio/stream/state_tests.rs"]
@@ -25,14 +26,25 @@ enum ReadState {
     Idle,
     Requested(u32),
     InFlight,
-    Ready { bytes: Vec<u8>, offset: usize },
+    Ready {
+        buffer: Arc<BufferSlot>,
+        remaining: Range<usize>,
+    },
     Eof,
 }
 
 enum WriteState {
     Idle,
-    Requested(Vec<u8>),
+    Prepare(u32),
+    Preparing,
+    Requested(u32),
     InFlight,
+}
+
+impl WriteState {
+    fn has_data(&self) -> bool {
+        matches!(self, Self::Requested(_) | Self::InFlight)
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -46,6 +58,7 @@ enum Shutdown {
 struct State {
     read: ReadState,
     write: WriteState,
+    write_buffer: Option<Arc<BufferSlot>>,
     shutdown: Shutdown,
     read_waker: Option<Waker>,
     write_waker: Option<Waker>,
@@ -54,13 +67,17 @@ struct State {
 
 pub(in crate::tcp::rio) struct Requests {
     pub(in crate::tcp::rio) read: Option<u32>,
-    pub(in crate::tcp::rio) write: Option<Vec<u8>>,
+    pub(in crate::tcp::rio) prepare_write: Option<u32>,
+    pub(in crate::tcp::rio) write: Option<u32>,
     pub(in crate::tcp::rio) shutdown: bool,
 }
 
 pub(in crate::tcp::rio) enum Prefix {
     Empty,
-    Bytes { bytes: Vec<u8>, offset: usize },
+    Bytes {
+        buffer: Arc<BufferSlot>,
+        remaining: Range<usize>,
+    },
     Eof,
 }
 
@@ -75,6 +92,7 @@ impl IoState {
             state: Mutex::new(State {
                 read: ReadState::Idle,
                 write: WriteState::Idle,
+                write_buffer: None,
                 shutdown: Shutdown::Open,
                 read_waker: None,
                 write_waker: None,
@@ -99,11 +117,11 @@ impl IoState {
         }
         let mut state = self.lock();
         match &mut state.read {
-            ReadState::Ready { bytes, offset } => {
-                let length = (bytes.len() - *offset).min(buf.remaining());
-                buf.put_slice(&bytes[*offset..*offset + length]);
-                *offset += length;
-                if *offset == bytes.len() {
+            ReadState::Ready { buffer, remaining } => {
+                let length = remaining.len().min(buf.remaining());
+                buffer.with_bytes(|bytes| buf.put_slice(&bytes[remaining.start..remaining.start + length]));
+                remaining.start += length;
+                if Range::is_empty(remaining) {
                     state.read = ReadState::Idle;
                 }
                 return Poll::Ready(Ok(()));
@@ -142,12 +160,22 @@ impl IoState {
             return Poll::Pending;
         }
         let count = bytes.len().min(self.buffer_size as usize);
-        // Accept bytes only when ownership is obtained. A cancelled write that returned
-        // Pending cannot have accepted any bytes from that invocation's borrowed slice.
-        state.write = WriteState::Requested(copy_bytes(&bytes[..count])?);
-        drop(state);
-        control.wake();
-        Poll::Ready(Ok(count))
+        let length = count as u32;
+        if let Some(buffer) = state.write_buffer.as_ref().filter(|buffer| buffer.capacity() >= length) {
+            buffer.copy_from(&bytes[..count]);
+            state.write = WriteState::Requested(length);
+            drop(state);
+            control.wake();
+            Poll::Ready(Ok(count))
+        } else {
+            // Preparation accepts no bytes. A later poll may supply a different slice
+            // or require another capacity after the original write was cancelled.
+            state.write = WriteState::Prepare(length);
+            state.write_waker = Some(cx.waker().clone());
+            drop(state);
+            control.wake();
+            Poll::Pending
+        }
     }
 
     pub(super) fn poll_flush(&self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
@@ -155,7 +183,7 @@ impl IoState {
         if let Some(error) = &state.failure {
             return Poll::Ready(Err(clone_error(error)));
         }
-        if matches!(state.write, WriteState::Idle) {
+        if !state.write.has_data() {
             Poll::Ready(Ok(()))
         } else {
             state.write_waker = Some(cx.waker().clone());
@@ -192,30 +220,52 @@ impl IoState {
         } else {
             None
         };
-        let write = if matches!(state.write, WriteState::Requested(_)) {
-            let WriteState::Requested(bytes) = mem::replace(&mut state.write, WriteState::InFlight) else {
-                unreachable!()
-            };
-            Some(bytes)
-        } else {
-            None
+        let (prepare_write, write) = match state.write {
+            WriteState::Prepare(length) => {
+                state.write = WriteState::Preparing;
+                (Some(length), None)
+            }
+            WriteState::Requested(length) => {
+                state.write = WriteState::InFlight;
+                (None, Some(length))
+            }
+            _ => (None, None),
         };
         let shutdown = state.shutdown == Shutdown::Requested;
         if shutdown {
             state.shutdown = Shutdown::InFlight;
         }
-        Requests { read, write, shutdown }
+        Requests {
+            read,
+            prepare_write,
+            write,
+            shutdown,
+        }
     }
 
-    pub(in crate::tcp::rio) fn received(&self, bytes: Vec<u8>) {
+    pub(in crate::tcp::rio) fn received(&self, data: Option<(Arc<BufferSlot>, usize)>) {
         let mut state = self.lock();
         assert!(matches!(state.read, ReadState::InFlight));
-        state.read = if bytes.is_empty() {
-            ReadState::Eof
-        } else {
-            ReadState::Ready { bytes, offset: 0 }
+        state.read = match data {
+            Some((buffer, length)) => ReadState::Ready {
+                buffer,
+                remaining: 0..length,
+            },
+            None => ReadState::Eof,
         };
         let waker = state.read_waker.take();
+        drop(state);
+        if let Some(waker) = waker {
+            waker.wake();
+        }
+    }
+
+    pub(in crate::tcp::rio) fn prepared(&self, buffer: Arc<BufferSlot>) {
+        let mut state = self.lock();
+        assert!(matches!(state.write, WriteState::Preparing));
+        state.write_buffer = Some(buffer);
+        state.write = WriteState::Idle;
+        let waker = state.write_waker.take();
         drop(state);
         if let Some(waker) = waker {
             waker.wake();
@@ -249,9 +299,10 @@ impl IoState {
         if state.failure.is_none() {
             state.failure = Some(error);
         }
-        // Drop queued, unsubmitted writes. A previously received result stays
-        // readable before returning a terminal error.
+        // Drop access to the send buffer, including any queued, unsubmitted write.
+        // A previously received result stays readable before returning a terminal error.
         state.write = WriteState::Idle;
+        state.write_buffer = None;
         let wakers = [state.read_waker.take(), state.write_waker.take()];
         drop(state);
         for waker in wakers.into_iter().flatten() {
@@ -264,7 +315,7 @@ impl IoState {
         if let Some(error) = &state.failure {
             return Err(clone_error(error));
         }
-        if !matches!(state.write, WriteState::Idle)
+        if state.write.has_data()
             || state.shutdown != Shutdown::Open
             || matches!(state.read, ReadState::Requested(_) | ReadState::InFlight)
         {
@@ -273,13 +324,15 @@ impl IoState {
                 "RIO stream has unfinished protocol I/O",
             ));
         }
-        // No ordinary I/O is left in flight. Preserve even a partially consumed read
-        // result in case the previous read was cancelled with a different buffer size.
+        // No accepted protocol I/O is left in flight. Discard unused preparation
+        // requests and preserve even a partially consumed read result.
+        state.write = WriteState::Idle;
+        state.write_buffer = None;
         state.read_waker = None;
         state.write_waker = None;
         Ok(match mem::replace(&mut state.read, ReadState::Idle) {
             ReadState::Idle => Prefix::Empty,
-            ReadState::Ready { bytes, offset } => Prefix::Bytes { bytes, offset },
+            ReadState::Ready { buffer, remaining } => Prefix::Bytes { buffer, remaining },
             ReadState::Eof => Prefix::Eof,
             _ => unreachable!(),
         })
