@@ -1,13 +1,18 @@
 //! Integration of the native completion worker with the business TCP contracts.
 
-use std::{io, net::SocketAddr};
+use std::{
+    io::{self, IoSliceMut},
+    net::SocketAddr,
+    pin::Pin,
+    task::{Context, Poll},
+};
 
 use tokio::net::ToSocketAddrs;
 
 use crate::{
     config::{platform, runtime::IoOptimizeConfig},
     relay::{self, TransferStats},
-    tcp::{Connector, Listener, Service, Session, Stream},
+    tcp::{AsyncReadVectored, Connector, Listener, Service, Session, Stream},
 };
 
 use self::{
@@ -65,6 +70,16 @@ impl Listener for RioListener {
 
     async fn accept(&mut self) -> io::Result<(Self::Stream, SocketAddr)> {
         RioListener::accept(self).await
+    }
+}
+
+impl AsyncReadVectored for RioStream {
+    fn poll_read_vectored(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &mut [IoSliceMut<'_>],
+    ) -> Poll<io::Result<usize>> {
+        RioStream::poll_read_vectored(&self, cx, bufs)
     }
 }
 

@@ -1,9 +1,16 @@
 //! Business TCP transport contracts. The concrete backend is selected at service startup.
 
-use std::{fmt::Debug, future::Future, io, net::SocketAddr};
+use std::{
+    fmt::Debug,
+    future::Future,
+    io::{self, IoSliceMut},
+    net::SocketAddr,
+    pin::Pin,
+    task::{Context, Poll},
+};
 
 use ::tokio::{
-    io::{AsyncRead, AsyncWrite},
+    io::{AsyncRead, AsyncWrite, ReadBuf},
     net::ToSocketAddrs,
 };
 use hyper_util::client::legacy::connect::Connection;
@@ -13,6 +20,7 @@ use crate::{config::runtime::IoOptimizeConfig, relay::TransferStats};
 #[cfg(windows)]
 mod rio;
 mod tokio;
+pub mod vectored;
 
 #[cfg(test)]
 #[path = "../unit_tests/tcp/mod_tests.rs"]
@@ -44,7 +52,25 @@ pub trait Listener: Send + 'static {
     fn accept(&mut self) -> impl Future<Output = io::Result<(Self::Stream, SocketAddr)>> + Send;
 }
 
-pub trait Stream: AsyncRead + AsyncWrite + Unpin + Send + Sync + Debug + 'static {
+/// Scatter reads supplement Tokio's scalar `AsyncRead` contract.
+pub trait AsyncReadVectored: AsyncRead {
+    /// Read into the buffers in order, returning the total number of bytes read.
+    /// Empty buffers are skipped; zero means EOF or no available buffer space.
+    /// Returning Pending leaves the buffers unchanged and preserves data for later reads.
+    fn poll_read_vectored(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &mut [IoSliceMut<'_>],
+    ) -> Poll<io::Result<usize>> {
+        let Some(buf) = bufs.iter_mut().find(|buf| !buf.is_empty()) else {
+            return Poll::Ready(Ok(0));
+        };
+        let mut buf = ReadBuf::new(buf);
+        self.poll_read(cx, &mut buf).map_ok(|()| buf.filled().len())
+    }
+}
+
+pub trait Stream: AsyncReadVectored + AsyncWrite + Unpin + Send + Sync + Debug + 'static {
     fn local_addr(&self) -> io::Result<SocketAddr>;
     fn peer_addr(&self) -> io::Result<SocketAddr>;
 }

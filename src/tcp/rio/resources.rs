@@ -545,8 +545,8 @@ impl BufferSlot {
         self.bytes.lock().expect("RIO buffer slot mutex poisoned")
     }
 
-    pub(super) fn copy_from(&self, bytes: &[u8]) {
-        self.lock().as_mut().expect("RIO buffer is not available")[..bytes.len()].copy_from_slice(bytes);
+    pub(super) fn with_bytes_mut<T>(&self, f: impl FnOnce(&mut [u8]) -> T) -> T {
+        f(self.lock().as_mut().expect("RIO buffer is not available"))
     }
 
     pub(super) fn with_bytes<T>(&self, f: impl FnOnce(&[u8]) -> T) -> T {

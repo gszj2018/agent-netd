@@ -1,6 +1,12 @@
 //! Tokio TCP transport with optional Linux splice forwarding.
 
-use std::{future::pending, io, net::SocketAddr};
+use std::{
+    future::pending,
+    io::{self, IoSliceMut},
+    net::SocketAddr,
+    pin::Pin,
+    task::{Context, Poll, ready},
+};
 
 use ::tokio::net::{TcpListener, TcpStream, ToSocketAddrs};
 
@@ -9,7 +15,7 @@ use crate::{
     relay::{self, TransferStats},
 };
 
-use super::{Connector, Listener, Service, Session, Stream};
+use super::{AsyncReadVectored, Connector, Listener, Service, Session, Stream};
 
 #[cfg(target_os = "linux")]
 mod splice;
@@ -72,6 +78,25 @@ impl Listener for TcpListener {
 
     async fn accept(&mut self) -> io::Result<(Self::Stream, SocketAddr)> {
         TcpListener::accept(self).await
+    }
+}
+
+impl AsyncReadVectored for TcpStream {
+    fn poll_read_vectored(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &mut [IoSliceMut<'_>],
+    ) -> Poll<io::Result<usize>> {
+        if bufs.iter().all(|buf| buf.is_empty()) {
+            return Poll::Ready(Ok(0));
+        }
+        loop {
+            ready!(self.poll_read_ready(cx))?;
+            match self.try_read_vectored(bufs) {
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => continue,
+                result => return Poll::Ready(result),
+            }
+        }
     }
 }
 

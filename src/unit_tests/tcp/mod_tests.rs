@@ -1,8 +1,14 @@
 #[cfg(windows)]
 use super::RioService;
-use super::{Connector, IoOptimizeConfig, Listener, Service, Session, SocketAddr, Stream, TokioService, io};
+use super::{
+    Connector, IoOptimizeConfig, Listener, Service, Session, SocketAddr, Stream, TokioService,
+    vectored::{read_exact_vectored, write_all_vectored},
+};
 
-use std::time::Duration;
+use std::{
+    io::{self, IoSlice, IoSliceMut},
+    time::Duration,
+};
 
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
@@ -187,6 +193,76 @@ async fn read_and_write_preserve_data_and_eof_after_cancelled_accept() {
         service.shutdown().await.unwrap();
     }
     timeout(Duration::from_secs(5), async {
+        check::<TokioService>(false).await;
+        #[cfg(not(windows))]
+        check::<TokioService>(true).await;
+        #[cfg(windows)]
+        check::<RioService>(true).await;
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn vectored_and_scalar_io_preserve_data_and_eof_across_backends() {
+    async fn check<S: Service>(optimize: bool) {
+        let service = service::<S>(optimize).await;
+        let mut listener = service.bind("127.0.0.1:0".parse().unwrap()).await.unwrap();
+        let (peer, accepted) = tokio::join!(TcpStream::connect(listener.local_addr().unwrap()), listener.accept());
+        let mut peer = peer.unwrap();
+        let (mut stream, _) = accepted.unwrap();
+        let payload: Vec<u8> = (0..32 * 1024 + 3).map(|index| (index % 251) as u8).collect();
+        let (first, second) = payload.split_at(10 * 1024);
+        let exchange_stream = async {
+            stream.write_all(b"request").await.unwrap();
+            write_all_vectored(
+                &mut stream,
+                &mut [IoSlice::new(first), IoSlice::new(b""), IoSlice::new(second)],
+            )
+            .await
+            .unwrap();
+            stream.flush().await.unwrap();
+            stream.shutdown().await.unwrap();
+
+            let mut header = [0; 5];
+            let mut bytes = vec![0; payload.len()];
+            let (left, right) = bytes.split_at_mut(10 * 1024);
+            read_exact_vectored(
+                &mut stream,
+                &mut [
+                    IoSliceMut::new(&mut header),
+                    IoSliceMut::new(left),
+                    IoSliceMut::new(&mut []),
+                    IoSliceMut::new(right),
+                ],
+            )
+            .await
+            .unwrap();
+            assert_eq!(&header, b"reply");
+            assert_eq!(bytes, payload);
+            let mut tail = [0; 4];
+            stream.read_exact(&mut tail).await.unwrap();
+            assert_eq!(&tail, b"tail");
+            let error = read_exact_vectored(&mut stream, &mut [IoSliceMut::new(&mut tail)])
+                .await
+                .unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::UnexpectedEof);
+            assert_eq!(stream.read(&mut tail).await.unwrap(), 0);
+        };
+        let exchange_peer = async {
+            let mut received = Vec::new();
+            peer.read_to_end(&mut received).await.unwrap();
+            assert_eq!(received, [b"request".as_slice(), &payload].concat());
+            peer.write_all(b"reply").await.unwrap();
+            peer.write_all(&payload).await.unwrap();
+            peer.write_all(b"tail").await.unwrap();
+            peer.shutdown().await.unwrap();
+        };
+        tokio::join!(exchange_stream, exchange_peer);
+        drop((stream, peer, listener));
+        service.shutdown().await.unwrap();
+    }
+    timeout(Duration::from_secs(20), async {
         check::<TokioService>(false).await;
         #[cfg(not(windows))]
         check::<TokioService>(true).await;

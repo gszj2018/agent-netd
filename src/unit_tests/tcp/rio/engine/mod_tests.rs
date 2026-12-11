@@ -1,6 +1,7 @@
 use super::*;
 
 use std::{
+    io::{IoSlice, IoSliceMut},
     pin::pin,
     task::{Context, Waker},
     time::Duration,
@@ -12,7 +13,10 @@ use tokio::{
     time::timeout,
 };
 
-use crate::relay::is_connection_closed;
+use crate::{
+    relay::is_connection_closed,
+    tcp::vectored::{read_exact_vectored, write_all_vectored},
+};
 
 use super::super::stream::{RioListener, RioStream};
 
@@ -50,9 +54,14 @@ async fn rio_transfers_after_protocol_io_and_preserves_half_close() {
         );
         client.write_all(b"handshakeearly").await.unwrap();
         let mut greeting = [0; 9];
-        downstream.read_exact(&mut greeting).await.unwrap();
+        let (first, rest) = greeting.split_at_mut(4);
+        read_exact_vectored(&mut downstream, &mut [IoSliceMut::new(first), IoSliceMut::new(rest)])
+            .await
+            .unwrap();
         assert_eq!(&greeting, b"handshake");
-        downstream.write_all(b"ready").await.unwrap();
+        write_all_vectored(&mut downstream, &mut [IoSlice::new(b"re"), IoSlice::new(b"ady")])
+            .await
+            .unwrap();
         downstream.flush().await.unwrap();
         let mut ready = [0; 5];
         client.read_exact(&mut ready).await.unwrap();
@@ -248,7 +257,11 @@ async fn ordinary_io_reuses_fixed_buffers_across_different_operation_sizes() {
         let exchange_stream = async {
             stream.write_all(b"first").await.unwrap();
             stream.flush().await.unwrap();
-            let count = stream.write(&payload).await.unwrap();
+            let (first, rest) = payload.split_at(3);
+            let count = stream
+                .write_vectored(&[IoSlice::new(first), IoSlice::new(rest)])
+                .await
+                .unwrap();
             assert_eq!(count, BUFFER_SIZE as usize);
             stream.write_all(&payload[count..]).await.unwrap();
             stream.write_all(b"last").await.unwrap();

@@ -1,7 +1,8 @@
 //! Cancellation-safe async listener and stream facades. Native registrations and sockets stay worker-local.
 
 use std::{
-    fmt, io,
+    fmt,
+    io::{self, IoSlice, IoSliceMut},
     net::SocketAddr,
     pin::Pin,
     sync::Arc,
@@ -88,6 +89,14 @@ impl RioStream {
     pub(super) fn peer_addr(&self) -> SocketAddr {
         self.peer
     }
+
+    pub(super) fn poll_read_vectored(
+        &self,
+        cx: &mut Context<'_>,
+        bufs: &mut [IoSliceMut<'_>],
+    ) -> Poll<io::Result<usize>> {
+        self.io.poll_read_vectored(cx, bufs, &self.lease.control)
+    }
 }
 
 impl fmt::Debug for RioStream {
@@ -108,6 +117,18 @@ impl AsyncRead for RioStream {
 impl AsyncWrite for RioStream {
     fn poll_write(self: Pin<&mut Self>, cx: &mut Context<'_>, bytes: &[u8]) -> Poll<io::Result<usize>> {
         self.io.poll_write(cx, bytes, &self.lease.control)
+    }
+
+    fn poll_write_vectored(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        self.io.poll_write_vectored(cx, bufs, &self.lease.control)
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        true
     }
 
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
