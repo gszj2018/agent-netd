@@ -52,12 +52,13 @@ impl Connection {
         let resources = (|| {
             let local = local_addr(&socket)?;
             let peer = peer_addr(&socket)?;
+            let read = RegisteredBuffer::new(api, client.buffer_size)?;
             let mut write = RegisteredBuffer::new(api, client.buffer_size)?;
             let slot = write.share();
             let queue = cq.request_queue(&socket, id)?;
-            Ok::<_, io::Error>((local, peer, write, slot, queue))
+            Ok::<_, io::Error>((local, peer, read, write, slot, queue))
         })();
-        let (local, peer, write, slot, queue) = match resources {
+        let (local, peer, read, write, slot, queue) = match resources {
             Ok(resources) => resources,
             Err(error) => {
                 drop(socket);
@@ -70,7 +71,7 @@ impl Connection {
         let stream = RioStream::new(lease, ticket.scope.clone(), local, peer, shared.clone());
         let connection = Self {
             socket: Some(socket),
-            read: None,
+            read: Some(read),
             write: Some(write),
             reading: None,
             writing: None,
@@ -101,14 +102,14 @@ impl Connection {
         self.socket.is_none() && !self.pending()
     }
 
-    pub(super) fn process(&mut self, api: Api, capacity: u32) -> io::Result<()> {
+    pub(super) fn process(&mut self) -> io::Result<()> {
         if self.socket.is_none() {
             return Ok(());
         }
         let requests = self.shared.take_requests();
         if let Some(length) = requests.read {
             assert!(self.reading.is_none());
-            let buffer = prepare(&mut self.read, api, capacity, length)?;
+            let buffer = self.read.as_mut().unwrap();
             buffer.submit(self.queue, false, 0, length, RECEIVE)?;
             self.reading = Some(length);
         }
@@ -222,16 +223,4 @@ impl Drop for Connection {
     fn drop(&mut self) {
         self.close(stopped_error());
     }
-}
-
-fn prepare(
-    buffer: &mut Option<RegisteredBuffer>,
-    api: Api,
-    capacity: u32,
-    length: u32,
-) -> io::Result<&mut RegisteredBuffer> {
-    if buffer.as_ref().is_none_or(|buffer| buffer.capacity() < length) {
-        *buffer = Some(RegisteredBuffer::new(api, length.next_power_of_two().min(capacity))?);
-    }
-    Ok(buffer.as_mut().unwrap())
 }

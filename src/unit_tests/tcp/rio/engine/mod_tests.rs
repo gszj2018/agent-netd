@@ -235,7 +235,7 @@ async fn connection_closure_ends_both_directions_with_completed_counts() {
 }
 
 #[tokio::test]
-async fn ordinary_writes_reuse_fixed_buffer_across_partial_writes() {
+async fn ordinary_io_reuses_fixed_buffers_across_different_operation_sizes() {
     timeout(Duration::from_secs(10), async {
         let worker = Worker::start(1, BUFFER_SIZE, QUEUE_SIZE).await.unwrap();
         let service = worker.client();
@@ -245,7 +245,7 @@ async fn ordinary_writes_reuse_fixed_buffer_across_partial_writes() {
         let mut stream = stream.unwrap();
         let mut peer = peer.unwrap().0;
         let payload: Vec<u8> = (0..2 * BUFFER_SIZE as usize + 3).map(|i| (i % 251) as u8).collect();
-        let send = async {
+        let exchange_stream = async {
             stream.write_all(b"first").await.unwrap();
             stream.flush().await.unwrap();
             let count = stream.write(&payload).await.unwrap();
@@ -253,13 +253,21 @@ async fn ordinary_writes_reuse_fixed_buffer_across_partial_writes() {
             stream.write_all(&payload[count..]).await.unwrap();
             stream.write_all(b"last").await.unwrap();
             stream.shutdown().await.unwrap();
+
+            let mut bytes = vec![0; payload.len()];
+            stream.read_exact(&mut bytes[..3]).await.unwrap();
+            stream.read_exact(&mut bytes[3..]).await.unwrap();
+            assert_eq!(bytes, payload);
+            assert_eq!(stream.read(&mut bytes[..1]).await.unwrap(), 0);
         };
-        let receive = async {
+        let exchange_peer = async {
             let mut bytes = Vec::new();
             peer.read_to_end(&mut bytes).await.unwrap();
             assert_eq!(bytes, [b"first".as_slice(), &payload, b"last"].concat());
+            peer.write_all(&payload).await.unwrap();
+            peer.shutdown().await.unwrap();
         };
-        tokio::join!(send, receive);
+        tokio::join!(exchange_stream, exchange_peer);
         drop(stream);
         scope.wait().await;
         worker.shutdown().await.unwrap();

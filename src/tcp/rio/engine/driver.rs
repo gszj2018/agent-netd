@@ -195,7 +195,7 @@ impl Engine {
         for connection in self.connections.values_mut() {
             if stopping || connection.cancelled() {
                 connection.close(stopped_error());
-            } else if let Err(error) = connection.process(self.api, self.buffer_size) {
+            } else if let Err(error) = connection.process() {
                 connection.close(error);
             }
         }
