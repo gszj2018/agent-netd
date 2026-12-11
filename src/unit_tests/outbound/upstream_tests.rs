@@ -7,7 +7,7 @@ use tokio::{
     time::timeout,
 };
 
-use crate::destination::Host;
+use crate::{destination::Host, unit_test_kit::support::ProtocolIo};
 
 fn credentials() -> UpstreamAuth {
     serde_json::from_value(serde_json::json!({"username": "mock-user", "password": "mock-password"})).unwrap()
@@ -73,6 +73,41 @@ async fn connects_with_both_methods_and_all_address_types_without_reading_payloa
             })
             .await
             .unwrap();
+        }
+    }
+}
+
+#[tokio::test]
+async fn authenticated_handshake_gathers_each_message_and_handles_short_operations() {
+    for limit in [3, 1024] {
+        let mut stream = ProtocolIo::new(b"\x05\x02\x01\x00\x05\x00\x00\x03\x0bbound.local\x00\x00payload", limit);
+        let target = Destination::parse_endpoint("example.net:443").unwrap();
+        let auth = credentials();
+        let bound = connect(&mut stream, &target, Some(&auth)).await.unwrap();
+        assert_eq!(
+            bound,
+            Endpoint {
+                host: Host::Domain(crate::destination::DomainName::parse("bound.local").unwrap()),
+                port: 0,
+            }
+        );
+        assert_eq!(stream.input, b"payload");
+        assert_eq!(stream.vectored_reads.len(), 13_usize.div_ceil(limit));
+        assert_eq!(stream.vectored_reads[0], 2);
+
+        let expected = [
+            b"\x05\x01\x02".as_slice(),
+            b"\x01\x09mock-user\x0dmock-password",
+            b"\x05\x01\x00\x03\x0bexample.net\x01\xbb",
+        ];
+        assert_eq!(stream.frames.len(), expected.len());
+        for (frame, expected) in stream.frames.iter().zip(expected) {
+            assert_eq!(frame.bytes, expected);
+            assert_eq!(frame.writes.len(), expected.len().div_ceil(limit));
+        }
+        if limit == 1024 {
+            assert_eq!(stream.frames[1].writes, [4]);
+            assert_eq!(stream.frames[2].writes, [4]);
         }
     }
 }

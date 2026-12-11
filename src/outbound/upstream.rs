@@ -1,5 +1,7 @@
 //! Upstream SOCKS5 client state machine (RFC 1928 and RFC 1929).
 
+use std::io::IoSlice;
+
 use secrecy::ExposeSecret;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
@@ -7,9 +9,10 @@ use crate::{
     config::secrets::UpstreamAuth,
     destination::{Destination, Endpoint},
     socks5::{
-        address::{AddressError, MAX_ADDRESS_LEN, encode_address, read_address},
+        address::{AddressError, read_address, write_addressed_message},
         reply::Reply,
     },
+    tcp::{AsyncReadVectored, vectored::write_all_vectored},
 };
 
 use super::ConnectError;
@@ -19,7 +22,7 @@ use super::ConnectError;
 mod tests;
 
 pub(super) async fn connect(
-    stream: &mut (impl AsyncRead + AsyncWrite + Unpin),
+    stream: &mut (impl AsyncReadVectored + AsyncWrite + Unpin),
     target: &Destination,
     auth: Option<&UpstreamAuth>,
 ) -> Result<Endpoint, ConnectError> {
@@ -28,7 +31,7 @@ pub(super) async fn connect(
 }
 
 pub(super) async fn associate(
-    stream: &mut (impl AsyncRead + AsyncWrite + Unpin),
+    stream: &mut (impl AsyncReadVectored + AsyncWrite + Unpin),
     source: &Endpoint,
     auth: Option<&UpstreamAuth>,
 ) -> Result<Endpoint, ConnectError> {
@@ -37,15 +40,12 @@ pub(super) async fn associate(
 }
 
 async fn request_command(
-    stream: &mut (impl AsyncRead + AsyncWrite + Unpin),
+    stream: &mut (impl AsyncReadVectored + AsyncWrite + Unpin),
     command: u8,
     host: &crate::destination::Host,
     port: u16,
 ) -> Result<Endpoint, ConnectError> {
-    let mut request = [0; 3 + MAX_ADDRESS_LEN];
-    request[..3].copy_from_slice(&[5, command, 0]);
-    let length = encode_address(host, port, &mut request[3..]);
-    stream.write_all(&request[..3 + length]).await?;
+    write_addressed_message(stream, [5, command, 0], host, port).await?;
     stream.flush().await?;
 
     let mut header = [0; 4];
@@ -86,10 +86,16 @@ async fn negotiate(
         let username = auth.username.as_bytes();
         let password = auth.password.expose_secret().as_bytes();
         // Configuration loading guarantees both credential lengths are in 1..=255.
-        stream.write_all(&[1, username.len() as u8]).await?;
-        stream.write_all(username).await?;
-        stream.write_all(&[password.len() as u8]).await?;
-        stream.write_all(password).await?;
+        write_all_vectored(
+            stream,
+            &mut [
+                IoSlice::new(&[1, username.len() as u8]),
+                IoSlice::new(username),
+                IoSlice::new(&[password.len() as u8]),
+                IoSlice::new(password),
+            ],
+        )
+        .await?;
         stream.flush().await?;
         stream.read_exact(&mut response).await?;
         if response[0] != 1 {

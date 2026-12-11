@@ -10,7 +10,7 @@ use tokio::{
     time::timeout,
 };
 
-use crate::destination::DomainName;
+use crate::{destination::DomainName, unit_test_kit::support::ProtocolIo};
 
 #[tokio::test]
 async fn parses_typed_requests_without_consuming_application_bytes() {
@@ -63,6 +63,35 @@ async fn parses_typed_requests_without_consuming_application_bytes() {
         })
         .await
         .unwrap();
+    }
+}
+
+#[tokio::test]
+async fn handshake_and_reply_use_complete_vectored_address_operations() {
+    for limit in [3, 1024] {
+        let mut stream = ProtocolIo::new(b"\x05\x01\x00\x05\x01\x00\x03\x0bexample.net\x01\xbbpayload", limit);
+        let request = handshake(&mut stream).await.unwrap();
+        assert_eq!(request.command, Command::Connect);
+        assert_eq!(request.host, Host::Domain(DomainName::parse("example.net").unwrap()));
+        assert_eq!(request.port, 443);
+        assert_eq!(stream.input, b"payload");
+        assert_eq!(stream.vectored_reads.len(), 13_usize.div_ceil(limit));
+        assert_eq!(stream.vectored_reads[0], 2);
+
+        let bound = Endpoint {
+            host: Host::Domain(DomainName::parse("relay.local").unwrap()),
+            port: 8080,
+        };
+        send_reply(&mut stream, Reply::Succeeded, Some(&bound)).await.unwrap();
+        let expected = [b"\x05\x00".as_slice(), b"\x05\x00\x00\x03\x0brelay.local\x1f\x90"];
+        assert_eq!(stream.frames.len(), expected.len());
+        for (frame, expected) in stream.frames.iter().zip(expected) {
+            assert_eq!(frame.bytes, expected);
+            assert_eq!(frame.writes.len(), expected.len().div_ceil(limit));
+        }
+        if limit == 1024 {
+            assert_eq!(stream.frames[1].writes, [4]);
+        }
     }
 }
 

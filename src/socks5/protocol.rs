@@ -2,13 +2,16 @@
 
 use std::{io, net::Ipv4Addr};
 
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::io::{AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
-use crate::destination::{Endpoint, Host};
+use crate::{
+    destination::{Endpoint, Host},
+    tcp::AsyncReadVectored,
+};
 
 use super::{
     Command,
-    address::{AddressError, MAX_ADDRESS_LEN, encode_address, read_address},
+    address::{AddressError, read_address, write_addressed_message},
     reply::Reply,
 };
 
@@ -35,7 +38,9 @@ impl From<io::Error> for HandshakeError {
     }
 }
 
-pub(super) async fn handshake(stream: &mut (impl AsyncRead + AsyncWrite + Unpin)) -> Result<Request, HandshakeError> {
+pub(super) async fn handshake(
+    stream: &mut (impl AsyncReadVectored + AsyncWrite + Unpin),
+) -> Result<Request, HandshakeError> {
     let mut greeting = [0; 2];
     stream.read_exact(&mut greeting).await?;
     if greeting[0] != 5 {
@@ -89,10 +94,6 @@ pub(super) async fn send_reply(
         port: 0,
     };
     let bound = bound.unwrap_or(&unspecified);
-    let mut bytes = [0; 3 + MAX_ADDRESS_LEN];
-    bytes[0] = 5;
-    bytes[1] = reply as u8;
-    let length = encode_address(&bound.host, bound.port, &mut bytes[3..]);
-    stream.write_all(&bytes[..3 + length]).await?;
+    write_addressed_message(stream, [5, reply as u8, 0], &bound.host, bound.port).await?;
     stream.flush().await
 }
