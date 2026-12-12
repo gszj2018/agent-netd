@@ -545,6 +545,30 @@ impl BufferSlot {
         self.bytes.lock().expect("RIO buffer slot mutex poisoned")
     }
 
+    // The stream holds exclusive access and has not published another request.
+    // Keep the allocation alive even if the worker closes and deregisters it
+    // during the callback. Return ownership before publishing, also on unwind.
+    pub(super) fn access<T>(&self, f: impl FnOnce(&mut [u8]) -> T) -> T {
+        struct Loan<'a> {
+            slot: &'a BufferSlot,
+            bytes: Vec<u8>,
+        }
+
+        impl Drop for Loan<'_> {
+            fn drop(&mut self) {
+                let mut slot = self.slot.lock();
+                assert!(slot.is_none());
+                *slot = Some(mem::take(&mut self.bytes));
+            }
+        }
+
+        let mut loan = Loan {
+            slot: self,
+            bytes: self.lock().take().expect("RIO buffer is not available"),
+        };
+        f(&mut loan.bytes)
+    }
+
     pub(super) fn with_bytes_mut<T>(&self, f: impl FnOnce(&mut [u8]) -> T) -> T {
         f(self.lock().as_mut().expect("RIO buffer is not available"))
     }
@@ -672,7 +696,7 @@ impl Drop for RegisteredBuffer {
             mem::forget(self.memory.take());
         } else {
             // SAFETY: No submitted request still refers to the registration. The
-            // allocation is still owned by memory or by the retained slot reference.
+            // allocation is still owned by memory, the retained slot or its scoped loan.
             unsafe { self.api.0.RIODeregisterBuffer.unwrap()(self.id) };
         }
     }

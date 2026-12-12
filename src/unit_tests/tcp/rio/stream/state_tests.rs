@@ -1,6 +1,14 @@
 use super::*;
 
-use std::sync::{Arc, atomic::AtomicBool};
+use std::{
+    future::Future,
+    pin::pin,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    task::Wake,
+};
 
 use crate::tcp::rio::resources::{Api, CompletionPort, RegisteredBuffer};
 
@@ -122,64 +130,109 @@ fn cancelled_read_preserves_unconsumed_result_for_transfer() {
     slot.with_bytes(|bytes| assert_eq!(&bytes[remaining], b"defgh"));
 }
 
+#[derive(Default)]
+struct Signal(AtomicBool);
+
+impl Wake for Signal {
+    fn wake(self: Arc<Self>) {
+        self.0.store(true, Ordering::Release);
+    }
+}
+
 #[test]
-fn vectored_read_scatters_a_cancelled_result_and_preserves_the_scalar_suffix() {
+fn cancelled_protocol_reads_replace_the_waker_and_keep_completed_bytes_and_eof() {
     let control = control();
     let (stream, _write_buffer, _) = state_with_buffer(8);
-    let mut cx = Context::from_waker(Waker::noop());
-    assert!(matches!(
-        stream.poll_read_vectored(&mut cx, &mut [IoSliceMut::new(&mut [])], &control),
-        Poll::Ready(Ok(0))
-    ));
-    assert!(stream.take_requests().read.is_none());
-    let mut old_a = [0; 5];
-    let mut old_b = [0; 5];
-    assert!(
-        stream
-            .poll_read_vectored(
-                &mut cx,
-                &mut [IoSliceMut::new(&mut old_a), IoSliceMut::new(&mut old_b)],
-                &control,
-            )
-            .is_pending()
-    );
-    assert_eq!(stream.take_requests().read, Some(8));
-    let mut first = [0; 1];
-    let mut second = [0; 2];
-    let mut bufs = [
-        IoSliceMut::new(&mut first),
-        IoSliceMut::new(&mut []),
-        IoSliceMut::new(&mut second),
-    ];
-    assert!(stream.poll_read_vectored(&mut cx, &mut bufs, &control).is_pending());
+    let old = Arc::new(Signal::default());
+    let latest = Arc::new(Signal::default());
+    let wait = |signal: &Arc<Signal>| {
+        let waker = Waker::from(signal.clone());
+        let mut cx = Context::from_waker(&waker);
+        assert!(
+            pin!(stream.receive(1, true, &control, |bytes| bytes[0]))
+                .poll(&mut cx)
+                .is_pending()
+        );
+    };
+    wait(&old);
+    assert_eq!(stream.take_requests().read, Some(1));
+    wait(&latest);
     assert!(stream.take_requests().read.is_none());
     let mut buffer = RegisteredBuffer::new(Api::load().unwrap(), 8).unwrap();
-    buffer.bytes_mut().copy_from_slice(b"abcdefgh");
-    stream.received(Some((buffer.share(), 8)));
+    buffer.bytes_mut()[0] = 42;
+    let address = buffer.bytes_mut().as_ptr() as usize;
+    stream.received(Some((buffer.share(), 1)));
+    assert!(!old.0.load(Ordering::Acquire));
+    assert!(latest.0.load(Ordering::Acquire));
+    let mut cx = Context::from_waker(Waker::noop());
+    let read = stream.receive(1, true, &control, |bytes| {
+        assert_eq!(bytes.as_ptr() as usize, address);
+        assert!(stream.state.try_lock().is_ok());
+        bytes[0]
+    });
+    assert!(matches!(pin!(read).poll(&mut cx), Poll::Ready(Ok(42))));
+    wait(&old);
+    assert_eq!(stream.take_requests().read, Some(1));
+    stream.received(None);
+    for _ in 0..2 {
+        let read = stream.receive(1, true, &control, |bytes| bytes[0]);
+        assert!(matches!(pin!(read).poll(&mut cx), Poll::Ready(Err(e)) if e.kind() == io::ErrorKind::UnexpectedEof));
+    }
+    assert!(stream.take_requests().read.is_none());
+}
+
+#[test]
+fn encoding_uses_the_idle_slot_and_never_publishes_after_failure() {
+    let control = control();
+    let (stream, _buffer, slot) = state_with_buffer(8);
+    let address = slot.with_bytes(|bytes| bytes.as_ptr() as usize);
+    let mut cx = Context::from_waker(Waker::noop());
+    let write = stream.encode(3, &control, |bytes| {
+        assert_eq!(bytes.as_ptr() as usize, address);
+        assert!(stream.state.try_lock().is_ok());
+        bytes.copy_from_slice(b"abc");
+        Ok(3)
+    });
+    assert!(matches!(pin!(write).poll(&mut cx), Poll::Ready(Ok(()))));
+    assert_eq!(stream.take_requests().write, Some(3));
+    assert!(
+        pin!(stream.encode(3, &control, |_| panic!("busy slot")))
+            .poll(&mut cx)
+            .is_pending()
+    );
+    stream.sent();
+    let short = stream.encode(3, &control, |bytes| {
+        bytes[0] = 1;
+        Ok(1)
+    });
+    assert!(matches!(pin!(short).poll(&mut cx), Poll::Ready(Err(e)) if e.kind() == io::ErrorKind::InvalidData));
+    assert!(stream.take_requests().write.is_none());
+    let failed = stream.encode(1, &control, |bytes| {
+        stream.fail(io::ErrorKind::ConnectionReset.into());
+        bytes[0] = 2;
+        Ok(1)
+    });
+    assert!(matches!(pin!(failed).poll(&mut cx), Poll::Ready(Err(e)) if e.kind() == io::ErrorKind::ConnectionReset));
+    assert!(stream.take_requests().write.is_none());
+    slot.with_bytes(|bytes| assert_eq!(bytes.as_ptr() as usize, address));
+}
+
+#[test]
+fn encoder_unwind_returns_the_allocation_without_publishing_or_poisoning_locks() {
+    let control = control();
+    let (stream, _buffer, slot) = state_with_buffer(4);
+    let result = std::panic::catch_unwind(|| {
+        let write = stream.encode(2, &control, |_| panic!("encoder failed"));
+        let _ = pin!(write).poll(&mut Context::from_waker(Waker::noop()));
+    });
+    assert!(result.is_err());
+    assert!(stream.take_requests().write.is_none());
+    let mut cx = Context::from_waker(Waker::noop());
     assert!(matches!(
-        stream.poll_read_vectored(&mut cx, &mut bufs, &control),
-        Poll::Ready(Ok(3))
+        stream.poll_write(&mut cx, b"next", &control),
+        Poll::Ready(Ok(4))
     ));
-    assert_eq!(&first, b"a");
-    assert_eq!(&second, b"bc");
-    assert_eq!(old_a, [0; 5]);
-    assert_eq!(old_b, [0; 5]);
-    let mut next = [0; 1];
-    let mut buf = ReadBuf::new(&mut next);
-    assert!(matches!(
-        stream.poll_read(&mut cx, &mut buf, &control),
-        Poll::Ready(Ok(()))
-    ));
-    assert_eq!(buf.filled(), b"d");
-    let Prefix::Bytes {
-        buffer: slot,
-        remaining,
-    } = stream.take_prefix().unwrap()
-    else {
-        panic!("missing receive suffix")
-    };
-    drop(buffer);
-    slot.with_bytes(|bytes| assert_eq!(&bytes[remaining], b"efgh"));
+    slot.with_bytes(|bytes| assert_eq!(bytes, b"next"));
 }
 
 #[test]
@@ -196,25 +249,15 @@ fn completed_read_remains_available_after_failure_and_deregistration() {
     stream.received(Some((buffer.share(), 4)));
     stream.fail(io::ErrorKind::ConnectionReset.into());
     drop(buffer);
-    let mut first = [0; 1];
-    let mut second = [0; 1];
-    assert!(matches!(
-        stream.poll_read_vectored(
-            &mut cx,
-            &mut [IoSliceMut::new(&mut first), IoSliceMut::new(&mut second)],
-            &control,
-        ),
-        Poll::Ready(Ok(2))
-    ));
-    assert_eq!(&first, b"d");
-    assert_eq!(&second, b"a");
+    let first = stream.receive(2, true, &control, |bytes| assert_eq!(bytes, b"da"));
+    assert!(matches!(pin!(first).poll(&mut cx), Poll::Ready(Ok(()))));
     assert!(matches!(
         stream.poll_read(&mut cx, &mut output, &control),
         Poll::Ready(Ok(()))
     ));
     assert_eq!(output.filled(), b"ta");
     assert!(matches!(
-        stream.poll_read_vectored(&mut cx, &mut [IoSliceMut::new(&mut first)], &control),
+        pin!(stream.receive(1, true, &control, |bytes| bytes[0])).poll(&mut cx),
         Poll::Ready(Err(error)) if error.kind() == io::ErrorKind::ConnectionReset
     ));
 }

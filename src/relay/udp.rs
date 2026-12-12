@@ -7,7 +7,7 @@ use std::{
     sync::{Mutex, OnceLock},
 };
 
-use tokio::{io::AsyncReadExt, net::UdpSocket, sync::mpsc};
+use tokio::{net::UdpSocket, sync::mpsc};
 
 use crate::{
     audit::{AuditLog, Event, Outcome, SessionContext, Target, UdpDirection},
@@ -15,7 +15,7 @@ use crate::{
     destination::{Destination, Endpoint, Host, SocketAddrExt},
     outbound::{self, Route, udp as outbound_udp},
     socks5::udp as framing,
-    tcp::{Connector, Stream},
+    tcp::{Connector, ProtocolRead, Stream},
 };
 
 use super::TransferStats;
@@ -87,7 +87,7 @@ impl Association {
         // them on control EOF or service cancellation closes all path resources.
         tokio::select! {
             biased;
-            result = control.read_u8() => match result {
+            result = control.receive_byte() => match result {
                 Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => Outcome::Completed,
                 Err(error) => { shared.diagnose_io("udp_control", &error); Outcome::IoError }
                 Ok(_) => Outcome::InvalidRequest,
@@ -434,7 +434,7 @@ async fn run_upstream(
         loop {
             tokio::select! {
                 biased;
-                _ = path.control.read_u8() => {
+                _ = path.control.receive_byte() => {
                     tracing::debug!(session_id = shared.context.session_id, generation = shared.context.generation, "Upstream UDP control connection ended");
                     break;
                 },
@@ -475,7 +475,7 @@ async fn send_upstream(
     };
     let result = tokio::select! {
         biased;
-        _ = path.control.read_u8() => {
+        _ = path.control.receive_byte() => {
             packet.record(shared, Route::Upstream, Outcome::ConnectFailed, 0).await;
             return false;
         },

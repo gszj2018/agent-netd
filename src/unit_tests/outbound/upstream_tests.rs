@@ -3,7 +3,7 @@ use super::*;
 use std::time::Duration;
 
 use tokio::{
-    io::{BufWriter, duplex},
+    io::{AsyncReadExt, AsyncWriteExt, BufWriter, duplex},
     time::timeout,
 };
 
@@ -92,8 +92,8 @@ async fn authenticated_handshake_gathers_each_message_and_handles_short_operatio
             }
         );
         assert_eq!(stream.input, b"payload");
-        assert_eq!(stream.vectored_reads.len(), 13_usize.div_ceil(limit));
-        assert_eq!(stream.vectored_reads[0], 2);
+        let address_reads: Vec<_> = (1..=13).rev().step_by(limit).collect();
+        assert!(stream.reads.ends_with(&address_reads));
 
         let expected = [
             b"\x05\x01\x02".as_slice(),

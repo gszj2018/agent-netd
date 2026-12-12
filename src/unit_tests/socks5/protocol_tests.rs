@@ -6,7 +6,7 @@ use std::{
 };
 
 use tokio::{
-    io::{BufWriter, duplex},
+    io::{AsyncReadExt, AsyncWriteExt, BufWriter, duplex},
     time::timeout,
 };
 
@@ -67,7 +67,7 @@ async fn parses_typed_requests_without_consuming_application_bytes() {
 }
 
 #[tokio::test]
-async fn handshake_and_reply_use_complete_vectored_address_operations() {
+async fn handshake_reads_exact_address_fields_and_gathers_the_reply() {
     for limit in [3, 1024] {
         let mut stream = ProtocolIo::new(b"\x05\x01\x00\x05\x01\x00\x03\x0bexample.net\x01\xbbpayload", limit);
         let request = handshake(&mut stream).await.unwrap();
@@ -75,8 +75,8 @@ async fn handshake_and_reply_use_complete_vectored_address_operations() {
         assert_eq!(request.host, Host::Domain(DomainName::parse("example.net").unwrap()));
         assert_eq!(request.port, 443);
         assert_eq!(stream.input, b"payload");
-        assert_eq!(stream.vectored_reads.len(), 13_usize.div_ceil(limit));
-        assert_eq!(stream.vectored_reads[0], 2);
+        let address_reads: Vec<_> = (1..=13).rev().step_by(limit).collect();
+        assert!(stream.reads.ends_with(&address_reads));
 
         let bound = Endpoint {
             host: Host::Domain(DomainName::parse("relay.local").unwrap()),

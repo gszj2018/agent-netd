@@ -1,7 +1,7 @@
 use super::*;
 
 use std::{
-    io::{IoSlice, IoSliceMut},
+    io::IoSlice,
     pin::pin,
     task::{Context, Waker},
     time::Duration,
@@ -15,7 +15,7 @@ use tokio::{
 
 use crate::{
     relay::is_connection_closed,
-    tcp::vectored::{read_exact_vectored, write_all_vectored},
+    tcp::{ProtocolRead, ProtocolWrite},
 };
 
 use super::super::stream::{RioListener, RioStream};
@@ -46,23 +46,24 @@ async fn rio_transfers_after_protocol_io_and_preserves_half_close() {
         let (mut client, mut downstream, mut outbound, mut target) = socket_pairs(&mut listener, &service).await;
         // An abandoned larger read may complete before the exact protocol read.
         // Its unconsumed suffix must be transferred in order, not discarded.
-        let mut cancelled = [0; 14];
         assert!(
-            timeout(Duration::from_millis(20), downstream.read(&mut cancelled))
-                .await
-                .is_err()
+            timeout(
+                Duration::from_millis(20),
+                downstream.receive(14, |_| panic!("unexpected data"))
+            )
+            .await
+            .is_err()
         );
         client.write_all(b"handshakeearly").await.unwrap();
-        let mut greeting = [0; 9];
-        let (first, rest) = greeting.split_at_mut(4);
-        read_exact_vectored(&mut downstream, &mut [IoSliceMut::new(first), IoSliceMut::new(rest)])
+        downstream
+            .receive_exact(9, |bytes| assert_eq!(bytes, b"handshake"))
             .await
             .unwrap();
-        assert_eq!(&greeting, b"handshake");
-        write_all_vectored(&mut downstream, &mut [IoSlice::new(b"re"), IoSlice::new(b"ady")])
+        downstream
+            .send_segments(&mut [IoSlice::new(b"re"), IoSlice::new(b"ady")])
             .await
             .unwrap();
-        downstream.flush().await.unwrap();
+        downstream.flush_protocol().await.unwrap();
         let mut ready = [0; 5];
         client.read_exact(&mut ready).await.unwrap();
         assert_eq!(&ready, b"ready");
@@ -238,6 +239,79 @@ async fn connection_closure_ends_both_directions_with_completed_counts() {
         }
         drop(listener);
         worker.shutdown().await.unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn protocol_fields_span_tiny_buffers_and_switch_to_tls_compatible_io() {
+    timeout(Duration::from_secs(20), async {
+        for capacity in [1, 4, BUFFER_SIZE] {
+            let worker = Worker::start(1, capacity, QUEUE_SIZE).await.unwrap();
+            let mut listener = worker.client().bind("127.0.0.1:0".parse().unwrap()).await.unwrap();
+            let (peer, accepted) = tokio::join!(TcpStream::connect(listener.local_addr()), listener.accept());
+            let mut peer = peer.unwrap();
+            let (mut stream, _) = accepted.unwrap();
+            let scope = stream.scope();
+            let mut encoded = 0;
+            stream
+                .send_encoded(4, |bytes| {
+                    encoded += 1;
+                    bytes.copy_from_slice(b"head");
+                    Ok(bytes.len())
+                })
+                .await
+                .unwrap();
+            stream
+                .send_segments(&mut [
+                    IoSlice::new(b"a"),
+                    IoSlice::new(b"bc"),
+                    IoSlice::new(b"d"),
+                    IoSlice::new(b"ef"),
+                ])
+                .await
+                .unwrap();
+            stream.flush_protocol().await.unwrap();
+            assert_eq!(encoded, 1);
+            let mut message = [0; 10];
+            peer.read_exact(&mut message).await.unwrap();
+            assert_eq!(&message, b"headabcdef");
+            for _ in 0..3 {
+                tokio::select! {
+                    biased;
+                    result = stream.receive_byte() => panic!("unexpected input: {result:?}"),
+                    () = std::future::ready(()) => {}
+                }
+            }
+            peer.write_all(b"!bodytls").await.unwrap();
+            assert_eq!(stream.receive_byte().await.unwrap(), b'!');
+            let mut decoded = 0;
+            stream
+                .receive_exact(4, |bytes| {
+                    decoded += 1;
+                    assert_eq!(bytes, b"body");
+                })
+                .await
+                .unwrap();
+            assert_eq!(decoded, 1);
+            let mut tail = [0; 3];
+            stream.read_exact(&mut tail).await.unwrap();
+            assert_eq!(&tail, b"tls");
+            stream.write_all(b"ok").await.unwrap();
+            stream.shutdown_protocol().await.unwrap();
+            let mut response = Vec::new();
+            peer.read_to_end(&mut response).await.unwrap();
+            assert_eq!(response, b"ok");
+            peer.shutdown().await.unwrap();
+            assert_eq!(
+                stream.receive_byte().await.unwrap_err().kind(),
+                io::ErrorKind::UnexpectedEof
+            );
+            drop((stream, peer, listener));
+            scope.wait().await;
+            worker.shutdown().await.unwrap();
+        }
     })
     .await
     .unwrap();

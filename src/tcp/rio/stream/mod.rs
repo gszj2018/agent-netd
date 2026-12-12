@@ -2,7 +2,8 @@
 
 use std::{
     fmt,
-    io::{self, IoSlice, IoSliceMut},
+    future::poll_fn,
+    io::{self, IoSlice},
     net::SocketAddr,
     pin::Pin,
     sync::Arc,
@@ -11,6 +12,8 @@ use std::{
 
 use hyper_util::client::legacy::connect::{Connected, Connection};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+
+use crate::tcp::{ProtocolRead, ProtocolWrite};
 
 use super::control::{Client, Command, Lease, Pending, Scope};
 
@@ -89,13 +92,37 @@ impl RioStream {
     pub(super) fn peer_addr(&self) -> SocketAddr {
         self.peer
     }
+}
 
-    pub(super) fn poll_read_vectored(
-        &self,
-        cx: &mut Context<'_>,
-        bufs: &mut [IoSliceMut<'_>],
-    ) -> Poll<io::Result<usize>> {
-        self.io.poll_read_vectored(cx, bufs, &self.lease.control)
+impl ProtocolRead for RioStream {
+    async fn receive<T: Send>(&mut self, limit: usize, decode: impl FnOnce(&[u8]) -> T + Send) -> io::Result<T> {
+        self.io.receive(limit, false, &self.lease.control, decode).await
+    }
+
+    async fn receive_exact<T: Send>(&mut self, length: usize, decode: impl FnOnce(&[u8]) -> T + Send) -> io::Result<T> {
+        self.io.receive(length, true, &self.lease.control, decode).await
+    }
+}
+
+impl ProtocolWrite for RioStream {
+    async fn send_encoded(
+        &mut self,
+        length: usize,
+        encode: impl FnOnce(&mut [u8]) -> io::Result<usize> + Send,
+    ) -> io::Result<()> {
+        self.io.encode(length, &self.lease.control, encode).await
+    }
+
+    async fn send_segments(&mut self, segments: &mut [IoSlice<'_>]) -> io::Result<()> {
+        self.io.send_segments(segments, &self.lease.control).await
+    }
+
+    async fn flush_protocol(&mut self) -> io::Result<()> {
+        poll_fn(|cx| self.io.poll_flush(cx)).await
+    }
+
+    async fn shutdown_protocol(&mut self) -> io::Result<()> {
+        poll_fn(|cx| self.io.poll_shutdown(cx, &self.lease.control)).await
     }
 }
 

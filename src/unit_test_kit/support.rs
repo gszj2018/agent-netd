@@ -1,14 +1,12 @@
 use std::{
-    io::{self, IoSlice, IoSliceMut, Read, Write},
+    io::{self, IoSlice, Write},
     mem,
     pin::Pin,
     task::{Context, Poll},
 };
 
-use tokio::io::{AsyncRead, AsyncWrite, BufWriter, DuplexStream, ReadBuf};
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use yaml_serde::Value;
-
-use crate::tcp::AsyncReadVectored;
 
 pub(crate) fn config_root() -> &'static str {
     if cfg!(windows) { "C:/agent-netd" } else { "/agent-netd" }
@@ -25,9 +23,6 @@ pub(crate) fn sample_policy() -> Value {
     yaml_serde::from_str(include_str!("../../configs/policy.yaml")).unwrap()
 }
 
-impl AsyncReadVectored for DuplexStream {}
-impl AsyncReadVectored for BufWriter<DuplexStream> {}
-
 pub(crate) struct WrittenFrame {
     pub(crate) bytes: Vec<u8>,
     pub(crate) writes: Vec<usize>,
@@ -37,7 +32,9 @@ pub(crate) struct WrittenFrame {
 pub(crate) struct ProtocolIo<'a> {
     pub(crate) input: &'a [u8],
     pub(crate) frames: Vec<WrittenFrame>,
-    pub(crate) vectored_reads: Vec<usize>,
+    pub(crate) reads: Vec<usize>,
+    pub(crate) read_error: Option<io::ErrorKind>,
+    pub(crate) write_error: Option<io::ErrorKind>,
     limit: usize,
     pending: Vec<u8>,
     writes: Vec<usize>,
@@ -45,11 +42,12 @@ pub(crate) struct ProtocolIo<'a> {
 
 impl<'a> ProtocolIo<'a> {
     pub(crate) fn new(input: &'a [u8], limit: usize) -> Self {
-        assert!(limit > 0);
         Self {
             input,
             frames: Vec::new(),
-            vectored_reads: Vec::new(),
+            reads: Vec::new(),
+            read_error: None,
+            write_error: None,
             limit,
             pending: Vec::new(),
             writes: Vec::new(),
@@ -60,25 +58,14 @@ impl<'a> ProtocolIo<'a> {
 impl AsyncRead for ProtocolIo<'_> {
     fn poll_read(mut self: Pin<&mut Self>, _cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
         assert!(self.pending.is_empty(), "protocol read before flushing writes");
+        self.reads.push(buf.remaining());
+        if let Some(error) = self.read_error.take() {
+            return Poll::Ready(Err(error.into()));
+        }
         let count = self.input.len().min(self.limit).min(buf.remaining());
         buf.put_slice(&self.input[..count]);
         self.input = &self.input[count..];
         Poll::Ready(Ok(()))
-    }
-}
-
-impl AsyncReadVectored for ProtocolIo<'_> {
-    fn poll_read_vectored(
-        mut self: Pin<&mut Self>,
-        _cx: &mut Context<'_>,
-        bufs: &mut [IoSliceMut<'_>],
-    ) -> Poll<io::Result<usize>> {
-        assert!(self.pending.is_empty(), "protocol read before flushing writes");
-        self.vectored_reads.push(bufs.len());
-        let mut chunk = &self.input[..self.input.len().min(self.limit)];
-        let count = chunk.read_vectored(bufs)?;
-        self.input = &self.input[count..];
-        Poll::Ready(Ok(count))
     }
 }
 
@@ -106,6 +93,9 @@ impl AsyncWrite for ProtocolIo<'_> {
         _cx: &mut Context<'_>,
         bufs: &[IoSlice<'_>],
     ) -> Poll<io::Result<usize>> {
+        if let Some(error) = self.write_error.take() {
+            return Poll::Ready(Err(error.into()));
+        }
         let mut bytes = vec![0; self.limit];
         let count = bytes.as_mut_slice().write_vectored(bufs)?;
         self.pending.extend_from_slice(&bytes[..count]);

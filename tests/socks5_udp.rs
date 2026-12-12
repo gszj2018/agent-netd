@@ -317,6 +317,72 @@ async fn upstream_handshake(listener: &TcpListener) -> TcpStream {
 }
 
 #[tokio::test]
+async fn udp_control_events_survive_repeated_datagram_activity() {
+    async fn check<S: Service>(optimize: bool) {
+        let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let remote = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let mut fixture = Fixture::<S>::new("127.0.0.1:0", |main, policy| {
+            main["optimize"]["io"]["enabled"] = optimize.into();
+            policy["upstream"]["socks"] = upstream.local_addr().unwrap().to_string().into();
+            policy["upstream"]["exclude"] = Yaml::Sequence(Vec::new());
+        })
+        .await;
+        let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let source = address_bytes(client.local_addr().unwrap());
+        let remote_addr = remote.local_addr().unwrap();
+        let reply = [&[5, 0, 0][..], &address_bytes(remote_addr)].concat();
+        let outcomes = ["completed", "invalid_request", "io_error"];
+        for outcome in outcomes {
+            let (mut control, task) = fixture.session().await;
+            let (code, relay) = request(&mut control, &source).await;
+            assert_eq!(code, 0);
+            let first = datagram(remote_addr, b"first");
+            client.send_to(&first, relay).await.unwrap();
+            let mut peer = upstream_handshake(&upstream).await;
+            peer.write_all(&reply).await.unwrap();
+            let (packet, outbound) = receive(&remote).await;
+            assert_eq!(packet, first);
+            for index in 0..3 {
+                let packet = datagram(remote_addr, &[index]);
+                client.send_to(&packet, relay).await.unwrap();
+                assert_eq!(receive(&remote).await, (packet.clone(), outbound));
+                remote.send_to(&packet, outbound).await.unwrap();
+                assert_eq!(receive(&client).await, (packet, relay));
+            }
+            // Wait for the upstream path to retire before ending the downstream association.
+            if outcome == "completed" {
+                peer.shutdown().await.unwrap();
+            } else {
+                peer.write_all(&[1]).await.unwrap();
+            }
+            assert_eq!(peer.read(&mut [0]).await.unwrap(), 0);
+            match outcome {
+                "completed" => control.shutdown().await.unwrap(),
+                "invalid_request" => control.write_all(&[1]).await.unwrap(),
+                _ => control.set_zero_linger().unwrap(),
+            }
+            drop(control);
+            task.await.unwrap();
+            assert_eq!(fixture.slots.available_permits(), 1);
+        }
+        let records = fixture.finish().await;
+        let ends: Vec<_> = records
+            .iter()
+            .filter(|r| r["event"] == "end")
+            .map(|r| r["result"].as_str().unwrap())
+            .collect();
+        assert_eq!(ends, outcomes);
+    }
+    timeout(Duration::from_secs(20), async {
+        check::<agent_netd::tcp::TokioService>(false).await;
+        #[cfg(windows)]
+        check::<TestService>(true).await;
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
 async fn mixed_udp_routes_validate_upstream_and_do_not_fall_back() {
     timeout(WAIT, async {
         let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();

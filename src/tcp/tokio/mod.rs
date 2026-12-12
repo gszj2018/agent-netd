@@ -1,24 +1,26 @@
 //! Tokio TCP transport with optional Linux splice forwarding.
 
-use std::{
-    future::pending,
-    io::{self, IoSliceMut},
-    net::SocketAddr,
-    pin::Pin,
-    task::{Context, Poll, ready},
-};
+use std::{future::pending, io, net::SocketAddr};
 
-use ::tokio::net::{TcpListener, TcpStream, ToSocketAddrs};
+use ::tokio::{
+    io::{AsyncRead, AsyncReadExt},
+    net::{TcpListener, TcpStream, ToSocketAddrs},
+};
 
 use crate::{
     config::runtime::IoOptimizeConfig,
     relay::{self, TransferStats},
 };
 
-use super::{AsyncReadVectored, Connector, Listener, Service, Session, Stream};
+use self::macros::{retry, tokio_protocol};
+use super::{Connector, Listener, Service, Session, Stream, protocol};
 
+mod macros;
 #[cfg(target_os = "linux")]
 mod splice;
+#[cfg(test)]
+#[path = "../../unit_tests/tcp/tokio/mod_tests.rs"]
+mod tests;
 
 pub struct TokioService {
     #[cfg(target_os = "linux")]
@@ -81,24 +83,29 @@ impl Listener for TcpListener {
     }
 }
 
-impl AsyncReadVectored for TcpStream {
-    fn poll_read_vectored(
-        self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        bufs: &mut [IoSliceMut<'_>],
-    ) -> Poll<io::Result<usize>> {
-        if bufs.iter().all(|buf| buf.is_empty()) {
-            return Poll::Ready(Ok(0));
+async fn receive<T>(
+    reader: &mut (impl AsyncRead + Unpin),
+    length: usize,
+    exact: bool,
+    decode: impl FnOnce(&[u8]) -> T,
+) -> io::Result<T> {
+    protocol::check_length(length)?;
+    let mut field = [0; protocol::MAX_FIELD];
+    let mut filled = 0;
+    while filled < length {
+        let count = retry!(reader.read(&mut field[filled..length]).await)?;
+        filled += count;
+        if !exact {
+            break;
         }
-        loop {
-            ready!(self.poll_read_ready(cx))?;
-            match self.try_read_vectored(bufs) {
-                Err(error) if error.kind() == io::ErrorKind::WouldBlock => continue,
-                result => return Poll::Ready(result),
-            }
+        if count == 0 {
+            return Err(io::ErrorKind::UnexpectedEof.into());
         }
     }
+    Ok(decode(&field[..filled]))
 }
+
+tokio_protocol!(TcpStream);
 
 impl Stream for TcpStream {
     fn local_addr(&self) -> io::Result<SocketAddr> {

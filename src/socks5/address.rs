@@ -1,18 +1,13 @@
 //! Shared SOCKS5 address framing for the downstream and upstream roles.
 
 use std::{
-    io::{self, IoSlice, IoSliceMut},
+    io::{self, IoSlice},
     net::{IpAddr, Ipv4Addr, Ipv6Addr},
 };
 
-use tokio::io::{AsyncReadExt, AsyncWrite};
-
 use crate::{
     destination::{DomainName, Endpoint, Host},
-    tcp::{
-        AsyncReadVectored,
-        vectored::{read_exact_vectored, write_all_vectored},
-    },
+    tcp::{ProtocolRead, ProtocolWrite},
 };
 
 pub(crate) const MAX_ADDRESS_LEN: usize = 259;
@@ -28,24 +23,24 @@ impl From<io::Error> for AddressError {
     }
 }
 
-pub(crate) async fn read_address(
-    stream: &mut (impl AsyncReadVectored + Unpin),
-    atyp: u8,
-) -> Result<Endpoint, AddressError> {
+pub(crate) async fn read_address(stream: &mut impl ProtocolRead, atyp: u8) -> Result<Endpoint, AddressError> {
     let length = match atyp {
         1 => 4,
         4 => 16,
-        3 => usize::from(stream.read_u8().await?),
+        3 => usize::from(stream.receive_byte().await?),
         _ => return Err(AddressError::Invalid),
     };
-    let mut address = [0; 255];
-    let address = &mut address[..length];
-    let mut port = [0; 2];
-    read_exact_vectored(stream, &mut [IoSliceMut::new(address), IoSliceMut::new(&mut port)]).await?;
-    let host = decode_host(atyp, address).ok_or(AddressError::Invalid)?;
-    Ok(Endpoint {
-        host,
-        port: u16::from_be_bytes(port),
+    stream
+        .receive_exact(length + 2, |bytes| decode_endpoint(atyp, length, bytes))
+        .await?
+        .ok_or(AddressError::Invalid)
+}
+
+fn decode_endpoint(atyp: u8, length: usize, bytes: &[u8]) -> Option<Endpoint> {
+    let (address, port) = bytes.split_at(length);
+    Some(Endpoint {
+        host: decode_host(atyp, address)?,
+        port: u16::from_be_bytes(port.try_into().ok()?),
     })
 }
 
@@ -68,9 +63,7 @@ pub(crate) fn decode_address(bytes: &[u8]) -> Option<(Endpoint, usize)> {
         _ => return None,
     };
     let end = start + length;
-    let host = decode_host(atyp, bytes.get(start..end)?)?;
-    let port = u16::from_be_bytes(bytes.get(end..end + 2)?.try_into().ok()?);
-    Some((Endpoint { host, port }, end + 2))
+    Some((decode_endpoint(atyp, length, bytes.get(start..end + 2)?)?, end + 2))
 }
 
 enum EncodedHost<'a> {
@@ -105,7 +98,7 @@ impl<'a> EncodedHost<'a> {
 
 /// Write a complete SOCKS5 request or reply without assembling a contiguous packet.
 pub(crate) async fn write_addressed_message(
-    stream: &mut (impl AsyncWrite + Unpin),
+    stream: &mut impl ProtocolWrite,
     header: [u8; 3],
     host: &Host,
     port: u16,
@@ -113,16 +106,14 @@ pub(crate) async fn write_addressed_message(
     let encoded = EncodedHost::new(host);
     let [address_header, address] = encoded.parts();
     let port = port.to_be_bytes();
-    write_all_vectored(
-        stream,
-        &mut [
+    stream
+        .send_segments(&mut [
             IoSlice::new(&header),
             IoSlice::new(address_header),
             IoSlice::new(address),
             IoSlice::new(&port),
-        ],
-    )
-    .await
+        ])
+        .await
 }
 
 /// Encode ATYP, address and port into a buffer of at least MAX_ADDRESS_LEN bytes.

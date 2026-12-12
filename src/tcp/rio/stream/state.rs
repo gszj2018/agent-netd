@@ -1,7 +1,8 @@
 //! Shared state for cancellation-safe ordinary reads, writes and shutdown.
 
 use std::{
-    io::{self, IoSlice, IoSliceMut},
+    future::poll_fn,
+    io::{self, IoSlice},
     mem,
     ops::Range,
     sync::{Arc, Mutex, MutexGuard},
@@ -9,6 +10,8 @@ use std::{
 };
 
 use tokio::io::ReadBuf;
+
+use crate::tcp::protocol;
 
 use super::super::{control::Control, resources::BufferSlot};
 
@@ -32,6 +35,11 @@ enum ReadState {
         remaining: Range<usize>,
     },
     Eof,
+}
+
+struct Chunk {
+    buffer: Arc<BufferSlot>,
+    range: Range<usize>,
 }
 
 enum WriteState {
@@ -116,51 +124,71 @@ impl IoState {
         buf: &mut ReadBuf<'_>,
         control: &Control,
     ) -> Poll<io::Result<()>> {
-        self.poll_read_into(cx, buf.remaining(), control, |bytes| buf.put_slice(bytes))
-            .map_ok(|_| ())
+        if let Some(chunk) = ready!(self.poll_chunk(cx, buf.remaining(), control))? {
+            chunk.buffer.with_bytes(|bytes| buf.put_slice(&bytes[chunk.range]));
+        }
+        Poll::Ready(Ok(()))
     }
 
-    pub(super) fn poll_read_vectored(
+    pub(super) async fn receive<T>(
         &self,
-        cx: &mut Context<'_>,
-        bufs: &mut [IoSliceMut<'_>],
+        length: usize,
+        exact: bool,
         control: &Control,
-    ) -> Poll<io::Result<usize>> {
-        let capacity = self.bounded_len(bufs.iter().map(|buf| buf.len()));
-        self.poll_read_into(cx, capacity, control, |mut bytes| {
-            for buf in bufs {
-                let length = buf.len().min(bytes.len());
-                buf[..length].copy_from_slice(&bytes[..length]);
-                bytes = &bytes[length..];
-                if bytes.is_empty() {
-                    break;
-                }
+        decode: impl FnOnce(&[u8]) -> T,
+    ) -> io::Result<T> {
+        protocol::check_length(length)?;
+        let Some(mut chunk) = poll_fn(|cx| self.poll_chunk(cx, length, control)).await? else {
+            return if exact && length != 0 {
+                Err(io::ErrorKind::UnexpectedEof.into())
+            } else {
+                Ok(decode(&[]))
+            };
+        };
+        if !exact || chunk.range.len() == length {
+            return Ok(chunk.buffer.access(|bytes| decode(&bytes[chunk.range])));
+        }
+
+        // Only a fragmented field needs scratch space. Consume each completed
+        // range before allowing the worker to reclaim the receive allocation.
+        let mut field = [0; protocol::MAX_FIELD];
+        let mut filled = 0;
+        loop {
+            let end = filled + chunk.range.len();
+            chunk
+                .buffer
+                .with_bytes(|bytes| field[filled..end].copy_from_slice(&bytes[chunk.range]));
+            filled = end;
+            if filled == length {
+                return Ok(decode(&field[..length]));
             }
-        })
+            chunk = poll_fn(|cx| self.poll_chunk(cx, length - filled, control))
+                .await?
+                .ok_or(io::ErrorKind::UnexpectedEof)?;
+        }
     }
 
-    fn poll_read_into(
-        &self,
-        cx: &mut Context<'_>,
-        capacity: usize,
-        control: &Control,
-        copy: impl FnOnce(&[u8]),
-    ) -> Poll<io::Result<usize>> {
+    // Only the exclusive stream consumer can request another receive. It must
+    // finish accessing this chunk synchronously before polling again.
+    fn poll_chunk(&self, cx: &mut Context<'_>, capacity: usize, control: &Control) -> Poll<io::Result<Option<Chunk>>> {
         if capacity == 0 {
-            return Poll::Ready(Ok(0));
+            return Poll::Ready(Ok(None));
         }
         let mut state = self.lock();
         match &mut state.read {
             ReadState::Ready { buffer, remaining } => {
                 let length = remaining.len().min(capacity);
-                buffer.with_bytes(|bytes| copy(&bytes[remaining.start..remaining.start + length]));
+                let chunk = Chunk {
+                    buffer: buffer.clone(),
+                    range: remaining.start..remaining.start + length,
+                };
                 remaining.start += length;
                 if Range::is_empty(remaining) {
                     state.read = ReadState::Idle;
                 }
-                return Poll::Ready(Ok(length));
+                return Poll::Ready(Ok(Some(chunk)));
             }
-            ReadState::Eof => return Poll::Ready(Ok(0)),
+            ReadState::Eof => return Poll::Ready(Ok(None)),
             _ => {}
         }
         if let Some(error) = &state.failure {
@@ -204,6 +232,64 @@ impl IoState {
         })
     }
 
+    fn poll_writable(state: &mut State, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        if let Some(error) = &state.failure {
+            return Poll::Ready(Err(clone_error(error)));
+        }
+        if state.shutdown != Shutdown::Open {
+            return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
+        }
+        if !matches!(state.write, WriteState::Idle) {
+            state.write_waker = Some(cx.waker().clone());
+            return Poll::Pending;
+        }
+        Poll::Ready(Ok(()))
+    }
+
+    pub(super) async fn encode(
+        &self,
+        length: usize,
+        control: &Control,
+        encode: impl FnOnce(&mut [u8]) -> io::Result<usize>,
+    ) -> io::Result<()> {
+        protocol::check_length(length)?;
+        if length == 0 {
+            return protocol::encode_field(&mut [], encode);
+        }
+        let slot = poll_fn(|cx| {
+            let mut state = self.lock();
+            ready!(Self::poll_writable(&mut state, cx))?;
+            Poll::Ready(Ok::<_, io::Error>(state.write_buffer.as_ref().unwrap().clone()))
+        })
+        .await?;
+        if length > self.buffer_size as usize {
+            let mut field = [0; protocol::MAX_FIELD];
+            let bytes = &mut field[..length];
+            protocol::encode_field(bytes, encode)?;
+            return self.send_segments(&mut [IoSlice::new(bytes)], control).await;
+        }
+        // The exclusive stream borrow excludes other writers and shutdown. The
+        // worker can still close the connection while the encoder runs unlocked.
+        slot.access(|bytes| protocol::encode_field(&mut bytes[..length], encode))?;
+        let mut state = self.lock();
+        if let Some(error) = &state.failure {
+            return Err(clone_error(error));
+        }
+        state.write = WriteState::Requested(length as u32);
+        drop(state);
+        control.wake();
+        Ok(())
+    }
+
+    pub(super) async fn send_segments(&self, segments: &mut [IoSlice<'_>], control: &Control) -> io::Result<()> {
+        let mut segments = protocol::Segments(segments);
+        while let Some(bufs) = segments.remaining() {
+            let count = poll_fn(|cx| self.poll_write_vectored(cx, bufs, control)).await?;
+            segments.advance(count)?;
+        }
+        Ok(())
+    }
+
     fn poll_write_from(
         &self,
         cx: &mut Context<'_>,
@@ -215,16 +301,7 @@ impl IoState {
             return Poll::Ready(Ok(0));
         }
         let mut state = self.lock();
-        if let Some(error) = &state.failure {
-            return Poll::Ready(Err(clone_error(error)));
-        }
-        if state.shutdown != Shutdown::Open {
-            return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
-        }
-        if !matches!(state.write, WriteState::Idle) {
-            state.write_waker = Some(cx.waker().clone());
-            return Poll::Pending;
-        }
+        ready!(Self::poll_writable(&mut state, cx))?;
         let count = count.min(self.buffer_size as usize);
         state
             .write_buffer

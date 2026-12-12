@@ -2,11 +2,9 @@
 
 use std::{io, net::Ipv4Addr};
 
-use tokio::io::{AsyncReadExt, AsyncWrite, AsyncWriteExt};
-
 use crate::{
     destination::{Endpoint, Host},
-    tcp::AsyncReadVectored,
+    tcp::{ProtocolRead, ProtocolWrite},
 };
 
 use super::{
@@ -38,38 +36,40 @@ impl From<io::Error> for HandshakeError {
     }
 }
 
-pub(super) async fn handshake(
-    stream: &mut (impl AsyncReadVectored + AsyncWrite + Unpin),
-) -> Result<Request, HandshakeError> {
-    let mut greeting = [0; 2];
-    stream.read_exact(&mut greeting).await?;
-    if greeting[0] != 5 {
+pub(super) async fn handshake(stream: &mut (impl ProtocolRead + ProtocolWrite)) -> Result<Request, HandshakeError> {
+    let (version, count) = stream.receive_exact(2, |bytes| (bytes[0], bytes[1])).await?;
+    if version != 5 {
         return Err(HandshakeError::InvalidMessage);
     }
-    let mut methods = [0; 255];
-    let methods = &mut methods[..usize::from(greeting[1])];
-    stream.read_exact(methods).await?;
-    if !methods.contains(&0) {
-        stream.write_all(&[5, 0xff]).await?;
-        stream.flush().await?;
+    let accepted = stream
+        .receive_exact(usize::from(count), |methods| methods.contains(&0))
+        .await?;
+    stream
+        .send_encoded(2, |bytes| {
+            bytes[0] = 5;
+            bytes[1] = if accepted { 0 } else { 0xff };
+            Ok(2)
+        })
+        .await?;
+    stream.flush_protocol().await?;
+    if !accepted {
         return Err(HandshakeError::NoAcceptableMethod);
     }
-    stream.write_all(&[5, 0]).await?;
-    stream.flush().await?;
 
-    let mut header = [0; 4];
-    stream.read_exact(&mut header).await?;
-    if header[0] != 5 || header[2] != 0 {
+    let (valid, command, atyp) = stream
+        .receive_exact(4, |bytes| (bytes[0] == 5 && bytes[2] == 0, bytes[1], bytes[3]))
+        .await?;
+    if !valid {
         send_reply(stream, Reply::GeneralFailure, None).await?;
         return Err(HandshakeError::InvalidMessage);
     }
-    let command = match header[1] {
+    let command = match command {
         1 => Command::Connect,
         2 => Command::Bind,
         3 => Command::UdpAssociate,
         _ => Command::Unknown,
     };
-    let Endpoint { host, port } = match read_address(stream, header[3]).await {
+    let Endpoint { host, port } = match read_address(stream, atyp).await {
         Ok(address) => address,
         Err(AddressError::Io(error)) => return Err(HandshakeError::Io(error)),
         Err(AddressError::Invalid) => {
@@ -85,7 +85,7 @@ pub(super) async fn handshake(
 }
 
 pub(super) async fn send_reply(
-    stream: &mut (impl AsyncWrite + Unpin),
+    stream: &mut impl ProtocolWrite,
     reply: Reply,
     bound: Option<&Endpoint>,
 ) -> io::Result<()> {
@@ -95,5 +95,5 @@ pub(super) async fn send_reply(
     };
     let bound = bound.unwrap_or(&unspecified);
     write_addressed_message(stream, [5, reply as u8, 0], &bound.host, bound.port).await?;
-    stream.flush().await
+    stream.flush_protocol().await
 }

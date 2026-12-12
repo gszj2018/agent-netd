@@ -1,12 +1,12 @@
 #[cfg(windows)]
 use super::RioService;
 use super::{
-    Connector, IoOptimizeConfig, Listener, Service, Session, SocketAddr, Stream, TokioService,
-    vectored::{read_exact_vectored, write_all_vectored},
+    Connector, IoOptimizeConfig, Listener, ProtocolRead, ProtocolWrite, Service, Session, SocketAddr, Stream,
+    TokioService,
 };
 
 use std::{
-    io::{self, IoSlice, IoSliceMut},
+    io::{self, IoSlice},
     time::Duration,
 };
 
@@ -204,7 +204,7 @@ async fn read_and_write_preserve_data_and_eof_after_cancelled_accept() {
 }
 
 #[tokio::test]
-async fn vectored_and_scalar_io_preserve_data_and_eof_across_backends() {
+async fn protocol_and_tls_compatible_io_preserve_data_and_eof_across_backends() {
     async fn check<S: Service>(optimize: bool) {
         let service = service::<S>(optimize).await;
         let mut listener = service.bind("127.0.0.1:0".parse().unwrap()).await.unwrap();
@@ -215,37 +215,24 @@ async fn vectored_and_scalar_io_preserve_data_and_eof_across_backends() {
         let (first, second) = payload.split_at(10 * 1024);
         let exchange_stream = async {
             stream.write_all(b"request").await.unwrap();
-            write_all_vectored(
-                &mut stream,
-                &mut [IoSlice::new(first), IoSlice::new(b""), IoSlice::new(second)],
-            )
-            .await
-            .unwrap();
-            stream.flush().await.unwrap();
-            stream.shutdown().await.unwrap();
+            stream
+                .send_segments(&mut [IoSlice::new(first), IoSlice::new(b""), IoSlice::new(second)])
+                .await
+                .unwrap();
+            stream.flush_protocol().await.unwrap();
+            stream.shutdown_protocol().await.unwrap();
 
-            let mut header = [0; 5];
+            stream
+                .receive_exact(5, |bytes| assert_eq!(bytes, b"reply"))
+                .await
+                .unwrap();
             let mut bytes = vec![0; payload.len()];
-            let (left, right) = bytes.split_at_mut(10 * 1024);
-            read_exact_vectored(
-                &mut stream,
-                &mut [
-                    IoSliceMut::new(&mut header),
-                    IoSliceMut::new(left),
-                    IoSliceMut::new(&mut []),
-                    IoSliceMut::new(right),
-                ],
-            )
-            .await
-            .unwrap();
-            assert_eq!(&header, b"reply");
+            stream.read_exact(&mut bytes).await.unwrap();
             assert_eq!(bytes, payload);
             let mut tail = [0; 4];
             stream.read_exact(&mut tail).await.unwrap();
             assert_eq!(&tail, b"tail");
-            let error = read_exact_vectored(&mut stream, &mut [IoSliceMut::new(&mut tail)])
-                .await
-                .unwrap_err();
+            let error = stream.receive_byte().await.unwrap_err();
             assert_eq!(error.kind(), io::ErrorKind::UnexpectedEof);
             assert_eq!(stream.read(&mut tail).await.unwrap(), 0);
         };
