@@ -49,7 +49,7 @@ fn connection_closed_classification_preserves_other_errors() {
         (io::ErrorKind::Interrupted, false),
         (io::ErrorKind::Other, false),
     ] {
-        assert_eq!(is_connection_closed(&kind.into()), closed, "{kind:?}");
+        assert_eq!(is_connection_closed(&kind.into()), closed);
     }
 }
 

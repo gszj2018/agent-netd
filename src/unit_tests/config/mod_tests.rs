@@ -171,7 +171,7 @@ fn optimization_capacity_requirements_follow_platform_and_enabled_state() {
                                 io.insert(field.into(), size.into());
                             }
                             None if absent_as_null => {
-                                io.insert(field.into(), yaml_serde::Value::Null);
+                                io.insert(field.into(), Value::Null);
                             }
                             None => {
                                 io.remove(field);

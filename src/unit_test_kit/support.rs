@@ -90,6 +90,17 @@ impl AsyncWrite for ProtocolIo<'_> {
         Poll::Ready(Ok(count))
     }
 
+    fn poll_flush(mut self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let bytes = mem::take(&mut self.pending);
+        let writes = mem::take(&mut self.writes);
+        self.frames.push(WrittenFrame { bytes, writes });
+        Poll::Ready(Ok(()))
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        self.poll_flush(cx)
+    }
+
     fn poll_write_vectored(
         mut self: Pin<&mut Self>,
         _cx: &mut Context<'_>,
@@ -104,16 +115,5 @@ impl AsyncWrite for ProtocolIo<'_> {
 
     fn is_write_vectored(&self) -> bool {
         true
-    }
-
-    fn poll_flush(mut self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        let bytes = mem::take(&mut self.pending);
-        let writes = mem::take(&mut self.writes);
-        self.frames.push(WrittenFrame { bytes, writes });
-        Poll::Ready(Ok(()))
-    }
-
-    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        self.poll_flush(cx)
     }
 }
