@@ -78,6 +78,18 @@ async fn connects_with_both_methods_and_all_address_types_without_reading_payloa
 }
 
 #[tokio::test]
+async fn textual_bound_ip_preserves_the_upstream_address_family() {
+    let mut stream = ProtocolIo::new(b"\x05\x00\x05\x00\x00\x03\x10::ffff:192.0.2.1\x12\x34payload", 3);
+    let target = Destination::parse_endpoint("example.net:443").unwrap();
+    let bound = connect(&mut stream, &target, None).await.unwrap();
+    assert_eq!(
+        bound,
+        Endpoint::from("[::ffff:192.0.2.1]:4660".parse::<std::net::SocketAddr>().unwrap())
+    );
+    assert_eq!(stream.input, b"payload");
+}
+
+#[tokio::test]
 async fn authenticated_handshake_gathers_each_message_and_handles_short_operations() {
     for limit in [3, 1024] {
         let mut stream = ProtocolIo::new(b"\x05\x02\x01\x00\x05\x00\x00\x03\x0bbound.local\x00\x00payload", limit);
@@ -195,6 +207,10 @@ async fn validates_complete_connect_responses_and_preserves_known_failure_replie
         (vec![5, 0, 0, 3, 1, 255, 0, 0], Reply::GeneralFailure),
         (vec![5, 0, 0, 4, 0, 0], Reply::GeneralFailure),
         (vec![5, 5, 0, 1, 0], Reply::GeneralFailure),
+        (
+            b"\x05\x05\x00\x03\x070.0.0.0\x00\x00".to_vec(),
+            Reply::ConnectionRefused,
+        ),
     ];
     for reply in 1..=8 {
         cases.push((vec![5, reply, 0, 1, 0, 0, 0, 0, 0, 0], Reply::from_byte(reply).unwrap()));

@@ -48,7 +48,14 @@ fn decode_host(atyp: u8, bytes: &[u8]) -> Option<Host> {
     Some(match atyp {
         1 => Host::Ip(Ipv4Addr::from(<[u8; 4]>::try_from(bytes).ok()?).into()),
         4 => Host::Ip(Ipv6Addr::from(<[u8; 16]>::try_from(bytes).ok()?).into()),
-        3 => Host::Domain(DomainName::parse(std::str::from_utf8(bytes).ok()?).ok()?),
+        3 => {
+            // Some peers use the domain field for IP literals as well as names.
+            let text = std::str::from_utf8(bytes).ok()?;
+            match text.parse::<IpAddr>() {
+                Ok(ip) => Host::Ip(ip),
+                Err(_) => Host::Domain(DomainName::parse(text).ok()?),
+            }
+        }
         _ => return None,
     })
 }

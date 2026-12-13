@@ -26,7 +26,35 @@ fn udp_framing_round_trips_typed_destinations_and_payload() {
 }
 
 #[test]
+fn textual_ips_decode_and_reencode_like_binary_addresses() {
+    for (text, endpoint, atyp) in [
+        ("192.0.2.1", "192.0.2.1:80", 1),
+        ("2001:db8::1", "[2001:db8::1]:80", 4),
+        ("::ffff:c000:201", "[::ffff:192.0.2.1]:80", 4),
+    ] {
+        let packet = [&[0, 0, 0, 3, text.len() as u8][..], text.as_bytes(), b"\x00\x50data"].concat();
+        let (target, payload) = decode(&packet).unwrap();
+        assert_eq!(target, Destination::parse_endpoint(endpoint).unwrap());
+        assert_eq!(payload, b"data");
+        assert_eq!(encode(&target, payload, 65507).unwrap()[3], atyp);
+    }
+}
+
+#[test]
 fn invalid_datagrams_and_size_boundaries() {
+    for text in [
+        "127.1",
+        "2130706433",
+        "0x7f000001",
+        "127.0.0.01",
+        "127.0.0.1.",
+        "[::1]",
+        "fe80::1%2",
+        " ::1",
+    ] {
+        let packet = [&[0, 0, 0, 3, text.len() as u8][..], text.as_bytes(), b"\x00\x50"].concat();
+        assert!(decode(&packet).is_none(), "accepted invalid address {text:?}");
+    }
     for packet in [
         b"\x01\x00\x00\x01\x7f\x00\x00\x01\x00\x50".as_slice(),
         b"\x00\x01\x00\x01\x7f\x00\x00\x01\x00\x50",

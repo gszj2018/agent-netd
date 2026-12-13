@@ -155,14 +155,12 @@ fn datagram(address: SocketAddr, payload: &[u8]) -> Vec<u8> {
     [&[0, 0, 0][..], &address_bytes(address), payload].concat()
 }
 
+fn text_address(text: &str, port: u16) -> Vec<u8> {
+    [&[3, text.len() as u8][..], text.as_bytes(), &port.to_be_bytes()].concat()
+}
+
 fn domain_datagram(name: &str, port: u16, payload: &[u8]) -> Vec<u8> {
-    [
-        &[0, 0, 0, 3, name.len() as u8][..],
-        name.as_bytes(),
-        &port.to_be_bytes(),
-        payload,
-    ]
-    .concat()
+    [&[0, 0, 0][..], &text_address(name, port), payload].concat()
 }
 
 async fn request(client: &mut TcpStream, address: &[u8]) -> (u8, SocketAddr) {
@@ -399,7 +397,8 @@ async fn mixed_udp_routes_validate_upstream_and_do_not_fall_back() {
         .await;
         let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let (mut control, task) = fixture.session().await;
-        let (code, relay) = request(&mut control, &address_bytes(client.local_addr().unwrap())).await;
+        let source = text_address("::ffff:127.0.0.1", client.local_addr().unwrap().port());
+        let (code, relay) = request(&mut control, &source).await;
         assert_eq!(code, 0);
         let port = target.local_addr().unwrap().port();
         client
@@ -409,9 +408,8 @@ async fn mixed_udp_routes_validate_upstream_and_do_not_fall_back() {
         let mut peer = upstream_handshake(&upstream).await;
         // No upstream reply yet: the direct path must proceed independently.
         direct_round_trip(&client, relay, &target, b"direct").await;
-        peer.write_all(&[&[5, 0, 0][..], &address_bytes(upstream_relay.local_addr().unwrap())].concat())
-            .await
-            .unwrap();
+        let bound = text_address("127.0.0.1", upstream_relay.local_addr().unwrap().port());
+        peer.write_all(&[&[5, 0, 0][..], &bound].concat()).await.unwrap();
         let (packet, outbound) = receive(&upstream_relay).await;
         assert_eq!(packet, domain_datagram("localhost", port, b"upstream"));
         assert_ne!(outbound, relay);
@@ -423,6 +421,20 @@ async fn mixed_udp_routes_validate_upstream_and_do_not_fall_back() {
         quiet(&client).await;
         upstream_relay.send_to(&response, outbound).await.unwrap();
         assert_eq!(receive(&client).await, (response, relay));
+
+        // The request uses the IPv6 allow rule. A mapped response keeps its upstream address family.
+        client
+            .send_to(&domain_datagram("::1", port, b"ip"), relay)
+            .await
+            .unwrap();
+        let ipv6 = SocketAddr::new(std::net::Ipv6Addr::LOCALHOST.into(), port);
+        assert_eq!(receive(&upstream_relay).await, (datagram(ipv6, b"ip"), outbound));
+        upstream_relay
+            .send_to(&domain_datagram("::ffff:127.0.0.1", port, b"mapped"), outbound)
+            .await
+            .unwrap();
+        let mapped = SocketAddr::new("::ffff:127.0.0.1".parse().unwrap(), port);
+        assert_eq!(receive(&client).await, (datagram(mapped, b"mapped"), relay));
         peer.shutdown().await.unwrap();
         assert_eq!(peer.read(&mut [0]).await.unwrap(), 0);
         client
@@ -593,10 +605,25 @@ async fn mapped_udp_destination_uses_ipv4_policy() {
         let (code, relay) = request(&mut control, &address_bytes(source)).await;
         assert_eq!(code, 0);
         assert!(relay.is_ipv4());
+        let port = target.local_addr().unwrap().port();
+        client
+            .send_to(&domain_datagram("::1", port, b"denied"), relay)
+            .await
+            .unwrap();
+        client
+            .send_to(&domain_datagram("::ffff:127.0.0.1", port, b"text"), relay)
+            .await
+            .unwrap();
+        assert_eq!(receive(&target).await.0, b"text");
         mapped_udp_round_trip(&client, relay, &target).await;
         control.shutdown().await.unwrap();
         task.await.unwrap();
         let records = fixture.finish().await;
+        assert!(
+            records
+                .iter()
+                .any(|r| r["event"] == "udp_datagram" && r["target"]["type"] == "ipv6" && r["result"] == "denied")
+        );
         assert!(
             records
                 .iter()

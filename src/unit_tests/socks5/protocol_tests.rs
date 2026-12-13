@@ -16,6 +16,15 @@ use crate::{destination::DomainName, unit_test_kit::support::ProtocolIo};
 async fn parses_typed_requests_without_consuming_application_bytes() {
     let cases = [
         (vec![1, 192, 0, 2, 1], Host::Ip("192.0.2.1".parse().unwrap())),
+        (b"\x03\x09192.0.2.1".to_vec(), Host::Ip("192.0.2.1".parse().unwrap())),
+        (
+            b"\x03\x0b2001:db8::1".to_vec(),
+            Host::Ip("2001:db8::1".parse().unwrap()),
+        ),
+        (
+            b"\x03\x10::ffff:192.0.2.1".to_vec(),
+            Host::Ip("192.0.2.1".parse().unwrap()),
+        ),
         (
             {
                 let mut address = vec![4];
