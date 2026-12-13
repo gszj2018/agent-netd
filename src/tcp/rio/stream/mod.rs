@@ -112,7 +112,7 @@ impl ProtocolWrite for RioStream {
         self.io.send_segments(segments, &self.lease.control).await
     }
 
-    async fn flush_protocol(&mut self) -> io::Result<()> {
+    async fn flush_writes(&mut self) -> io::Result<()> {
         poll_fn(|cx| self.io.poll_flush(cx)).await
     }
 }

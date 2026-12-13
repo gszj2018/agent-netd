@@ -68,12 +68,12 @@ async fn rio_transfers_after_protocol_io_and_preserves_half_close() {
             .send_segments(&mut [IoSlice::new(b"re"), IoSlice::new(b"ady")])
             .await
             .unwrap();
-        downstream.flush_protocol().await.unwrap();
+        downstream.flush_writes().await.unwrap();
         let mut ready = [0; 5];
         client.read_exact(&mut ready).await.unwrap();
         assert_eq!(&ready, b"ready");
         outbound.send_segments(&mut [IoSlice::new(b"upstream")]).await.unwrap();
-        outbound.flush_protocol().await.unwrap();
+        outbound.flush_writes().await.unwrap();
         let mut upstream = [0; 8];
         target.read_exact(&mut upstream).await.unwrap();
         assert_eq!(&upstream, b"upstream");
@@ -275,7 +275,7 @@ async fn protocol_fields_span_tiny_buffers_and_switch_to_ciphertext_slots() {
                 ])
                 .await
                 .unwrap();
-            stream.flush_protocol().await.unwrap();
+            stream.flush_writes().await.unwrap();
             assert_eq!(encoded, 1);
             let mut message = [0; 10];
             peer.read_exact(&mut message).await.unwrap();
@@ -350,7 +350,7 @@ async fn ordinary_io_reuses_fixed_buffers_across_different_operation_sizes() {
         let payload: Vec<u8> = (0..2 * BUFFER_SIZE as usize + 3).map(|i| (i % 251) as u8).collect();
         let exchange_stream = async {
             stream.send_segments(&mut [IoSlice::new(b"first")]).await.unwrap();
-            stream.flush_protocol().await.unwrap();
+            stream.flush_writes().await.unwrap();
             let (first, rest) = payload.split_at(3);
             stream
                 .send_segments(&mut [IoSlice::new(first), IoSlice::new(rest)])
@@ -436,7 +436,7 @@ async fn ordinary_streams_share_queue_and_recover_scope_resources() {
             let payload = vec![42; 2 * BUFFER_SIZE as usize + 3];
             let send = async {
                 stream.send_segments(&mut [IoSlice::new(&payload)]).await.unwrap();
-                stream.flush_protocol().await.unwrap();
+                stream.flush_writes().await.unwrap();
                 poll_fn(|cx| stream.io.poll_shutdown(cx, &stream.lease.control))
                     .await
                     .unwrap();

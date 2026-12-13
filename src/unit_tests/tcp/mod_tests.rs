@@ -81,10 +81,10 @@ async fn tcp_creation_preserves_connection_and_stream_semantics() {
         assert_eq!(client.peer_addr().unwrap(), address);
         assert_eq!(peer.peer_addr().unwrap(), source);
         client.send_segments(&mut [IoSlice::new(b"request")]).await.unwrap();
-        client.flush_protocol().await.unwrap();
+        client.flush_writes().await.unwrap();
         expect_protocol_bytes(&mut peer, b"request").await;
         peer.send_segments(&mut [IoSlice::new(b"reply")]).await.unwrap();
-        peer.flush_protocol().await.unwrap();
+        peer.flush_writes().await.unwrap();
         expect_protocol_bytes(&mut client, b"reply").await;
         drop(peer);
         client.receive(1, |bytes| assert!(bytes.is_empty())).await.unwrap();
@@ -163,7 +163,7 @@ async fn read_and_write_preserve_data_and_eof_after_cancelled_accept() {
         let (mut stream, _) = accepted.unwrap();
         let send = async {
             stream.send_segments(&mut [IoSlice::new(b"request")]).await.unwrap();
-            stream.flush_protocol().await.unwrap();
+            stream.flush_writes().await.unwrap();
             let mut received = Vec::new();
             while stream
                 .receive(3, |bytes| {
@@ -215,7 +215,7 @@ async fn segmented_protocol_io_preserves_data_and_eof_across_backends() {
                 .send_segments(&mut [IoSlice::new(first), IoSlice::new(b""), IoSlice::new(second)])
                 .await
                 .unwrap();
-            stream.flush_protocol().await.unwrap();
+            stream.flush_writes().await.unwrap();
 
             stream
                 .receive_exact(5, |bytes| assert_eq!(bytes, b"reply"))

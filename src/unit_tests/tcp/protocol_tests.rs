@@ -43,7 +43,7 @@ async fn zero_length_and_oversized_fields_do_not_consume_input_or_publish_output
     assert_eq!(error.kind(), ErrorKind::InvalidInput);
     assert!(stream.reads.is_empty());
     assert_eq!(stream.input, b"data");
-    stream.flush_protocol().await.unwrap();
+    stream.flush_writes().await.unwrap();
     assert!(stream.frames[0].writes.is_empty());
 }
 
@@ -83,7 +83,7 @@ async fn short_segment_writes_advance_across_empty_slices_and_retry_interruption
         .await
         .unwrap();
     assert!(stream.frames.is_empty());
-    stream.flush_protocol().await.unwrap();
+    stream.flush_writes().await.unwrap();
     assert_eq!(stream.frames[0].bytes, b"abcdefg");
     let mut stalled = ProtocolIo::new(b"", 0);
     stalled.send_segments(&mut [IoSlice::new(b"")]).await.unwrap();
@@ -117,7 +117,7 @@ async fn complete_encoder_runs_once_and_never_sends_incomplete_fields() {
         })
         .await
         .unwrap();
-    stream.flush_protocol().await.unwrap();
+    stream.flush_writes().await.unwrap();
     assert_eq!(calls, 1);
     assert_eq!(stream.frames[0].bytes, b"data");
     stream.write_error = Some(ErrorKind::BrokenPipe);

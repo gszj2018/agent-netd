@@ -53,7 +53,9 @@ pub trait ProtocolWrite: Send {
 
     /// Advance the borrowed descriptors until all bytes have been accepted. Does not flush.
     fn send_segments(&mut self, segments: &mut [IoSlice<'_>]) -> impl Future<Output = io::Result<()>> + Send;
-    fn flush_protocol(&mut self) -> impl Future<Output = io::Result<()>> + Send;
+
+    /// Wait for accepted writes to complete without closing the write side.
+    fn flush_writes(&mut self) -> impl Future<Output = io::Result<()>> + Send;
 }
 
 pub(super) fn encode_field(bytes: &mut [u8], encode: impl FnOnce(&mut [u8]) -> io::Result<usize>) -> io::Result<()> {

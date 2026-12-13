@@ -45,7 +45,7 @@ async fn request_command(
     port: u16,
 ) -> Result<Endpoint, ConnectError> {
     write_addressed_message(stream, [5, command, 0], host, port).await?;
-    stream.flush_protocol().await?;
+    stream.flush_writes().await?;
 
     let (valid, code, atyp) = stream
         .receive_exact(4, |bytes| (bytes[0] == 5 && bytes[2] == 0, bytes[1], bytes[3]))
@@ -78,7 +78,7 @@ async fn negotiate(
             Ok(3)
         })
         .await?;
-    stream.flush_protocol().await?;
+    stream.flush_writes().await?;
     let (version, selected) = stream.receive_exact(2, |bytes| (bytes[0], bytes[1])).await?;
     if version != 5 {
         return Err(ConnectError::Protocol("invalid upstream method response"));
@@ -100,7 +100,7 @@ async fn negotiate(
                 IoSlice::new(password),
             ])
             .await?;
-        stream.flush_protocol().await?;
+        stream.flush_writes().await?;
         let (version, status) = stream.receive_exact(2, |bytes| (bytes[0], bytes[1])).await?;
         if version != 1 {
             return Err(ConnectError::Protocol("invalid upstream authentication response"));

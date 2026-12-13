@@ -41,7 +41,7 @@ async fn rio_tls_uses_both_registered_directions_and_drains_after_cancellation()
                 let (mut server, _) = accepted.unwrap();
                 downstream.track_downstream(&server);
                 client.send_segments(&mut [io::IoSlice::new(b"ready")]).await.unwrap();
-                client.flush_protocol().await.unwrap();
+                client.flush_writes().await.unwrap();
                 server
                     .receive_exact(5, |bytes| assert_eq!(bytes, b"ready"))
                     .await
