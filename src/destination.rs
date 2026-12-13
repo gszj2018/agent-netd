@@ -16,7 +16,7 @@ pub struct DomainName(String);
 impl DomainName {
     pub fn parse(input: &str) -> Result<Self> {
         let name = input.strip_suffix('.').unwrap_or(input);
-        if name.is_empty() || name.len() > 253 || name.parse::<IpAddr>().is_ok() {
+        if name.is_empty() || name.len() > 253 {
             return Err(Error::Address("invalid domain name"));
         }
         // Reject numeric-only names, including legacy IPv4 textual representations.
