@@ -12,12 +12,17 @@ use crate::{
     relay::{self, TransferStats},
 };
 
-use self::macros::{retry, tokio_protocol};
+use self::{
+    macros::{retry, tokio_protocol},
+    tls::TokioTls,
+};
 use super::{Connector, Listener, Service, Session, Stream, protocol};
 
 mod macros;
 #[cfg(target_os = "linux")]
 mod splice;
+mod tls;
+
 #[cfg(test)]
 #[path = "../../unit_tests/tcp/tokio/mod_tests.rs"]
 mod tests;
@@ -137,6 +142,7 @@ pub struct TokioSession {
 impl Session for TokioSession {
     type Stream = TcpStream;
     type Connector = TokioConnector;
+    type Tls = TokioTls;
 
     fn connector(&self) -> &Self::Connector {
         &self.connector

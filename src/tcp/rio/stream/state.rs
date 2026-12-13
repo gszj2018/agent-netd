@@ -9,8 +9,6 @@ use std::{
     task::{Context, Poll, Waker, ready},
 };
 
-use tokio::io::ReadBuf;
-
 use crate::tcp::protocol;
 
 use super::super::{control::Control, resources::BufferSlot};
@@ -28,7 +26,7 @@ fn clone_error(error: &io::Error) -> io::Error {
 
 enum ReadState {
     Idle,
-    Requested(u32),
+    Requested(Range<u32>),
     InFlight,
     Ready {
         buffer: Arc<BufferSlot>,
@@ -37,9 +35,9 @@ enum ReadState {
     Eof,
 }
 
-struct Chunk {
-    buffer: Arc<BufferSlot>,
-    range: Range<usize>,
+pub(in crate::tcp::rio) struct Chunk {
+    pub(in crate::tcp::rio) buffer: Arc<BufferSlot>,
+    pub(in crate::tcp::rio) range: Range<usize>,
 }
 
 enum WriteState {
@@ -66,8 +64,34 @@ struct State {
     failure: Option<io::Error>,
 }
 
+impl State {
+    fn check_output(&self) -> io::Result<()> {
+        if let Some(error) = &self.failure {
+            return Err(clone_error(error));
+        }
+        if self.shutdown != Shutdown::Open || self.write_buffer.is_none() {
+            return Err(io::ErrorKind::BrokenPipe.into());
+        }
+        if !matches!(self.write, WriteState::Idle) {
+            return Err(io::ErrorKind::WouldBlock.into());
+        }
+        Ok(())
+    }
+
+    fn check_idle(&self) -> io::Result<()> {
+        self.check_output()?;
+        if matches!(self.read, ReadState::Requested(_) | ReadState::InFlight) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "RIO stream has unfinished protocol I/O",
+            ));
+        }
+        Ok(())
+    }
+}
+
 pub(in crate::tcp::rio) struct Requests {
-    pub(in crate::tcp::rio) read: Option<u32>,
+    pub(in crate::tcp::rio) read: Option<Range<u32>>,
     pub(in crate::tcp::rio) write: Option<u32>,
     pub(in crate::tcp::rio) shutdown: bool,
 }
@@ -83,7 +107,7 @@ pub(in crate::tcp::rio) enum Prefix {
 
 pub(in crate::tcp::rio) struct IoState {
     state: Mutex<State>,
-    buffer_size: u32,
+    pub(in crate::tcp::rio) buffer_size: u32,
 }
 
 impl IoState {
@@ -118,16 +142,8 @@ impl IoState {
         limit - remaining
     }
 
-    pub(super) fn poll_read(
-        &self,
-        cx: &mut Context<'_>,
-        buf: &mut ReadBuf<'_>,
-        control: &Control,
-    ) -> Poll<io::Result<()>> {
-        if let Some(chunk) = ready!(self.poll_chunk(cx, buf.remaining(), control))? {
-            chunk.buffer.with_bytes(|bytes| buf.put_slice(&bytes[chunk.range]));
-        }
-        Poll::Ready(Ok(()))
+    pub(in crate::tcp::rio) fn check_idle(&self) -> io::Result<()> {
+        self.lock().check_idle()
     }
 
     pub(super) async fn receive<T>(
@@ -138,7 +154,7 @@ impl IoState {
         decode: impl FnOnce(&[u8]) -> T,
     ) -> io::Result<T> {
         protocol::check_length(length)?;
-        let Some(mut chunk) = poll_fn(|cx| self.poll_chunk(cx, length, control)).await? else {
+        let Some(mut chunk) = poll_fn(|cx| self.poll_chunk(cx, 0..length, control)).await? else {
             return if exact && length != 0 {
                 Err(io::ErrorKind::UnexpectedEof.into())
             } else {
@@ -162,7 +178,7 @@ impl IoState {
             if filled == length {
                 return Ok(decode(&field[..length]));
             }
-            chunk = poll_fn(|cx| self.poll_chunk(cx, length - filled, control))
+            chunk = poll_fn(|cx| self.poll_chunk(cx, 0..length - filled, control))
                 .await?
                 .ok_or(io::ErrorKind::UnexpectedEof)?;
         }
@@ -170,14 +186,19 @@ impl IoState {
 
     // Only the exclusive stream consumer can request another receive. It must
     // finish accessing this chunk synchronously before polling again.
-    fn poll_chunk(&self, cx: &mut Context<'_>, capacity: usize, control: &Control) -> Poll<io::Result<Option<Chunk>>> {
-        if capacity == 0 {
+    pub(in crate::tcp::rio) fn poll_chunk(
+        &self,
+        cx: &mut Context<'_>,
+        range: Range<usize>,
+        control: &Control,
+    ) -> Poll<io::Result<Option<Chunk>>> {
+        if range.is_empty() {
             return Poll::Ready(Ok(None));
         }
         let mut state = self.lock();
         match &mut state.read {
             ReadState::Ready { buffer, remaining } => {
-                let length = remaining.len().min(capacity);
+                let length = remaining.len().min(range.len());
                 let chunk = Chunk {
                     buffer: buffer.clone(),
                     range: remaining.start..remaining.start + length,
@@ -196,7 +217,11 @@ impl IoState {
         }
         let submit = matches!(state.read, ReadState::Idle);
         if submit {
-            state.read = ReadState::Requested(capacity.min(self.buffer_size as usize) as u32);
+            let end = range.end.min(self.buffer_size as usize);
+            if range.start >= end {
+                return Poll::Ready(Err(io::ErrorKind::InvalidInput.into()));
+            }
+            state.read = ReadState::Requested(range.start as u32..end as u32);
         }
         state.read_waker = Some(cx.waker().clone());
         drop(state);
@@ -206,20 +231,20 @@ impl IoState {
         Poll::Pending
     }
 
-    pub(super) fn poll_write(&self, cx: &mut Context<'_>, bytes: &[u8], control: &Control) -> Poll<io::Result<usize>> {
-        self.poll_write_from(cx, bytes.len(), control, |target| {
-            target.copy_from_slice(&bytes[..target.len()]);
-        })
-    }
-
-    pub(super) fn poll_write_vectored(
+    fn poll_write_vectored(
         &self,
         cx: &mut Context<'_>,
         bufs: &[IoSlice<'_>],
         control: &Control,
     ) -> Poll<io::Result<usize>> {
         let count = self.bounded_len(bufs.iter().map(|buf| buf.len()));
-        self.poll_write_from(cx, count, control, |mut target| {
+        if count == 0 {
+            return Poll::Ready(Ok(0));
+        }
+        let mut state = self.lock();
+        ready!(Self::poll_writable(&mut state, cx))?;
+        state.write_buffer.as_ref().unwrap().with_bytes_mut(|bytes| {
+            let mut target = &mut bytes[..count];
             for buf in bufs {
                 let length = buf.len().min(target.len());
                 let (head, tail) = target.split_at_mut(length);
@@ -229,7 +254,11 @@ impl IoState {
                     break;
                 }
             }
-        })
+        });
+        state.write = WriteState::Requested(count as u32);
+        drop(state);
+        control.wake();
+        Poll::Ready(Ok(count))
     }
 
     fn poll_writable(state: &mut State, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
@@ -271,10 +300,21 @@ impl IoState {
         // The exclusive stream borrow excludes other writers and shutdown. The
         // worker can still close the connection while the encoder runs unlocked.
         slot.access(|bytes| protocol::encode_field(&mut bytes[..length], encode))?;
-        let mut state = self.lock();
-        if let Some(error) = &state.failure {
-            return Err(clone_error(error));
+        self.submit(length, control)
+    }
+
+    pub(in crate::tcp::rio) fn outgoing(&self) -> io::Result<Arc<BufferSlot>> {
+        let state = self.lock();
+        state.check_output()?;
+        Ok(state.write_buffer.as_ref().unwrap().clone())
+    }
+
+    pub(in crate::tcp::rio) fn submit(&self, length: usize, control: &Control) -> io::Result<()> {
+        if !(1..=self.buffer_size as usize).contains(&length) {
+            return Err(io::ErrorKind::InvalidInput.into());
         }
+        let mut state = self.lock();
+        state.check_output()?;
         state.write = WriteState::Requested(length as u32);
         drop(state);
         control.wake();
@@ -290,31 +330,7 @@ impl IoState {
         Ok(())
     }
 
-    fn poll_write_from(
-        &self,
-        cx: &mut Context<'_>,
-        count: usize,
-        control: &Control,
-        copy: impl FnOnce(&mut [u8]),
-    ) -> Poll<io::Result<usize>> {
-        if count == 0 {
-            return Poll::Ready(Ok(0));
-        }
-        let mut state = self.lock();
-        ready!(Self::poll_writable(&mut state, cx))?;
-        let count = count.min(self.buffer_size as usize);
-        state
-            .write_buffer
-            .as_ref()
-            .unwrap()
-            .with_bytes_mut(|bytes| copy(&mut bytes[..count]));
-        state.write = WriteState::Requested(count as u32);
-        drop(state);
-        control.wake();
-        Poll::Ready(Ok(count))
-    }
-
-    pub(super) fn poll_flush(&self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+    pub(in crate::tcp::rio) fn poll_flush(&self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let mut state = self.lock();
         if let Some(error) = &state.failure {
             return Poll::Ready(Err(clone_error(error)));
@@ -327,7 +343,7 @@ impl IoState {
         }
     }
 
-    pub(super) fn poll_shutdown(&self, cx: &mut Context<'_>, control: &Control) -> Poll<io::Result<()>> {
+    pub(in crate::tcp::rio) fn poll_shutdown(&self, cx: &mut Context<'_>, control: &Control) -> Poll<io::Result<()>> {
         ready!(self.poll_flush(cx))?;
         let mut state = self.lock();
         if let Some(error) = &state.failure {
@@ -350,9 +366,10 @@ impl IoState {
 
     pub(in crate::tcp::rio) fn take_requests(&self) -> Requests {
         let mut state = self.lock();
-        let read = if let ReadState::Requested(length) = state.read {
+        let read = if let ReadState::Requested(range) = &state.read {
+            let range = range.clone();
             state.read = ReadState::InFlight;
-            Some(length)
+            Some(range)
         } else {
             None
         };
@@ -369,14 +386,11 @@ impl IoState {
         Requests { read, write, shutdown }
     }
 
-    pub(in crate::tcp::rio) fn received(&self, data: Option<(Arc<BufferSlot>, usize)>) {
+    pub(in crate::tcp::rio) fn received(&self, data: Option<(Arc<BufferSlot>, Range<usize>)>) {
         let mut state = self.lock();
         assert!(matches!(state.read, ReadState::InFlight));
         state.read = match data {
-            Some((buffer, length)) => ReadState::Ready {
-                buffer,
-                remaining: 0..length,
-            },
+            Some((buffer, remaining)) => ReadState::Ready { buffer, remaining },
             None => ReadState::Eof,
         };
         let waker = state.read_waker.take();
@@ -426,18 +440,7 @@ impl IoState {
 
     pub(in crate::tcp::rio) fn take_prefix(&self) -> io::Result<Prefix> {
         let mut state = self.lock();
-        if let Some(error) = &state.failure {
-            return Err(clone_error(error));
-        }
-        if !matches!(state.write, WriteState::Idle)
-            || state.shutdown != Shutdown::Open
-            || matches!(state.read, ReadState::Requested(_) | ReadState::InFlight)
-        {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "RIO stream has unfinished protocol I/O",
-            ));
-        }
+        state.check_idle()?;
         // No protocol I/O is left in flight. Release the ordinary send slot and
         // preserve even a partially consumed read result.
         state.write_buffer = None;

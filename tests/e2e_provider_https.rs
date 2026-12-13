@@ -76,13 +76,7 @@ fn write_file(root: &Path, name: &str, content: &str) {
     }
 }
 
-async fn connect(
-    server: &Server,
-    domain: &'static str,
-    port: u16,
-    root: &Path,
-    h2: bool,
-) -> TlsStream<tokio::net::TcpStream> {
+async fn tunnel(server: &Server, domain: &str, port: u16) -> tokio::net::TcpStream {
     let mut stream = server.connect().await;
     let mut request = vec![5, 1, 0, 5, 1, 0, 3, domain.len() as u8];
     request.extend(domain.as_bytes());
@@ -91,6 +85,10 @@ async fn connect(
     let mut reply = [0; 12];
     stream.read_exact(&mut reply).await.unwrap();
     assert_eq!(reply, [5, 0, 5, 0, 0, 1, 0, 0, 0, 0, 0, 0]);
+    stream
+}
+
+fn connector(root: &Path, h2: bool) -> TlsConnector {
     let mut roots = RootCertStore::empty();
     roots
         .add(CertificateDer::from_pem_file(root.join("downstream.crt")).unwrap())
@@ -102,15 +100,82 @@ async fn connect(
         .with_no_client_auth();
     config.alpn_protocols = vec![if h2 { b"h2".to_vec() } else { b"http/1.1".to_vec() }];
     TlsConnector::from(Arc::new(config))
+}
+
+async fn connect(
+    server: &Server,
+    domain: &'static str,
+    port: u16,
+    root: &Path,
+    h2: bool,
+) -> TlsStream<tokio::net::TcpStream> {
+    let stream = tunnel(server, domain, port).await;
+    let tls = connector(root, h2)
         .connect(ServerName::try_from(domain).unwrap(), stream)
         .await
+        .unwrap();
+    let expected = if h2 { b"h2".as_slice() } else { b"http/1.1" };
+    assert_eq!(tls.get_ref().1.alpn_protocol(), Some(expected));
+    tls
+}
+
+fn tls_endpoint(domain: &str, issuer: &CertifiedIssuer<'_, KeyPair>, h2: bool) -> TlsAcceptor {
+    let key = KeyPair::generate().unwrap();
+    let mut params = CertificateParams::new(vec![domain.to_owned()]).unwrap();
+    params.distinguished_name.push(DnType::CommonName, domain);
+    params.key_usages = vec![KeyUsagePurpose::DigitalSignature];
+    params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
+    params.use_authority_key_identifier_extension = true;
+    let cert = params.signed_by(&key, issuer).unwrap();
+    let mut tls = ServerConfig::builder_with_provider(Arc::new(aws_lc_rs::default_provider()))
+        .with_safe_default_protocol_versions()
         .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(
+            vec![cert.der().clone()],
+            PrivatePkcs8KeyDer::from(key.serialize_der()).into(),
+        )
+        .unwrap();
+    tls.alpn_protocols = vec![if h2 { b"h2".to_vec() } else { b"http/1.1".to_vec() }];
+    TlsAcceptor::from(Arc::new(tls))
+}
+
+async fn reject_invalid_tls(server: &Server, root: &Path, port: u16, downstream: &CertifiedIssuer<'_, KeyPair>) {
+    let stream = tunnel(server, "localhost", port).await;
+    let address = stream.local_addr().unwrap();
+    let wrong_name = ServerName::try_from("wrong.example").unwrap();
+    assert!(connector(root, false).connect(wrong_name, stream).await.is_err());
+    server.wait_for_end(address, "tls_error").await;
+
+    // The downstream signing authority is not an upstream trust anchor. Use a
+    // separate local endpoint so this cannot reuse a previously verified socket.
+    let untrusted = tls_endpoint("localhost", downstream, false);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let mut tls = connect(server, "localhost", port, root, false).await;
+    let request = format!(
+        "GET / HTTP/1.1\r\nHost: localhost:{port}\r\nAuthorization: Bearer placeholder\r\nConnection: close\r\n\r\n"
+    );
+    let client = async {
+        tls.write_all(request.as_bytes()).await.unwrap();
+        tls.flush().await.unwrap();
+        let mut status = [0; 12];
+        tls.read_exact(&mut status).await.unwrap();
+        assert_eq!(&status, b"HTTP/1.1 502");
+    };
+    let target = async {
+        let (socket, _) = listener.accept().await.unwrap();
+        assert!(untrusted.accept(socket).await.is_err());
+    };
+    tokio::join!(client, target);
 }
 
 #[tokio::test]
 async fn provider_https_service() {
-    timeout(Duration::from_secs(30), async {
-        for (downstream_h2, upstream_h2, via_socks) in [(false, true, false), (true, false, true)] {
+    timeout(Duration::from_secs(60), async {
+        let cases = [(false, true, false), (true, false, true)];
+        let modes = [true].into_iter().chain(cfg!(windows).then_some(false));
+        for (optimize, (downstream_h2, upstream_h2, via_socks)) in modes.flat_map(|mode| cases.map(|case| (mode, case))) {
             let temp = tempfile::tempdir().unwrap();
             let root = temp.path().canonicalize().unwrap();
             let downstream = root_ca("Test Downstream Root CA");
@@ -118,34 +183,12 @@ async fn provider_https_service() {
             write_file(&root, "downstream.crt", &downstream.pem());
             write_file(&root, "downstream.key", &downstream.key().serialize_pem());
             write_file(&root, "upstream.crt", &upstream.pem());
-            write_file(
-                &root,
-                "secrets.yaml",
-                "api_keys: {demo: {value: fictional-api-key}}\nupstream_auths: {}\n",
+            let secrets = |key: &str| format!(
+                "api_keys: {{demo: {{value: {key}}}}}\nupstream_auths: {{mock: {{username: fixtureuser, password: fixturepass}}}}\n"
             );
+            write_file(&root, "secrets.yaml", &secrets("fictional-api-key"));
             let domain = if via_socks { "api.example.com" } else { "localhost" };
-            let key = KeyPair::generate().unwrap();
-            let mut params = CertificateParams::new(vec![domain.to_owned()]).unwrap();
-            params.distinguished_name.push(DnType::CommonName, domain);
-            params.key_usages = vec![KeyUsagePurpose::DigitalSignature];
-            params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
-            params.use_authority_key_identifier_extension = true;
-            let cert = params.signed_by(&key, &upstream).unwrap();
-            let mut tls = ServerConfig::builder_with_provider(Arc::new(aws_lc_rs::default_provider()))
-                .with_safe_default_protocol_versions()
-                .unwrap()
-                .with_no_client_auth()
-                .with_single_cert(
-                    vec![cert.der().clone()],
-                    PrivatePkcs8KeyDer::from(key.serialize_der()).into(),
-                )
-                .unwrap();
-            tls.alpn_protocols = vec![if upstream_h2 {
-                b"h2".to_vec()
-            } else {
-                b"http/1.1".to_vec()
-            }];
-            let acceptor = TlsAcceptor::from(Arc::new(tls));
+            let acceptor = tls_endpoint(domain, &upstream, upstream_h2);
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let port = listener.local_addr().unwrap().port();
             let socks_port = if via_socks { Some(port) } else { None };
@@ -167,8 +210,13 @@ async fn provider_https_service() {
                         if via_socks {
                             let mut greeting = [0; 3];
                             tcp.read_exact(&mut greeting).await.unwrap();
-                            assert_eq!(greeting, [5, 1, 0]);
-                            tcp.write_all(&[5, 0]).await.unwrap();
+                            assert_eq!(greeting, [5, 1, 2]);
+                            tcp.write_all(&[5, 2]).await.unwrap();
+                            let expected = b"\x01\x0bfixtureuser\x0bfixturepass";
+                            let mut auth = [0; 25];
+                            tcp.read_exact(&mut auth).await.unwrap();
+                            assert_eq!(&auth, expected);
+                            tcp.write_all(&[1, 0]).await.unwrap();
                             let mut request = vec![0; 7 + domain.len()];
                             tcp.read_exact(&mut request).await.unwrap();
                             assert_eq!(&request[..5], &[5, 1, 0, 3, domain.len() as u8]);
@@ -177,6 +225,8 @@ async fn provider_https_service() {
                             tcp.write_all(&[5, 0, 0, 1, 127, 0, 0, 1, 0, 0]).await.unwrap();
                         }
                         let tls = acceptor.accept(tcp).await.unwrap();
+                        assert_eq!(tls.get_ref().1.server_name(), Some(domain));
+                        assert_eq!(tls.get_ref().1.alpn_protocol() == Some(b"h2"), upstream_h2);
                         let service = service_fn(move |request: Request<Incoming>| {
                             let seen = seen.clone();
                             let stream_receiver = stream_receiver.clone();
@@ -230,6 +280,7 @@ async fn provider_https_service() {
                 &root,
                 |main, policy| {
                     drop(rpc_reservation);
+                    main["optimize"]["io"]["enabled"] = optimize.into();
                     main["provider_auth"]["ca"]["cert_file"] = path_value(&root.join("downstream.crt"));
                     main["provider_auth"]["ca"]["key_file"] = path_value(&root.join("downstream.key"));
                     main["provider_auth"]["upstream_ca_file"] = path_value(&root.join("upstream.crt"));
@@ -238,6 +289,7 @@ async fn provider_https_service() {
                     policy["acl"]["default"] = "allow".into();
                     if let Some(port) = socks_port {
                         policy["upstream"]["socks"] = format!("127.0.0.1:{port}").into();
+                        policy["upstream"]["auth"] = "mock".into();
                     }
                     policy["provider_auth"]["targets"][domain] = yaml_serde::from_str(if via_socks {
                         "auth: {kind: header, header: x-api-key}\nmapping: {placeholder: demo}"
@@ -286,11 +338,7 @@ async fn provider_https_service() {
                     b"data: first\n\n".as_slice()
                 );
                 // Commit new credentials while an HTTP/2 SSE stream is active.
-                write_file(
-                    &root,
-                    "secrets.yaml",
-                    "api_keys: {demo: {value: fictional-new-key}}\nupstream_auths: {}\n",
-                );
+                write_file(&root, "secrets.yaml", &secrets("fictional-new-key"));
                 let output = run_cli(&root, &["reload", "--rpc-tcp", &rpc]);
                 assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
                 assert!(String::from_utf8_lossy(&output.stdout).contains("generation 2"));
@@ -382,6 +430,12 @@ async fn provider_https_service() {
                     );
                 }
                 sender.ready().await.unwrap();
+                let mut mismatch = request("/wrong-authority", Some("Bearer placeholder")).map(|_| Full::new(Bytes::new()));
+                mismatch.headers_mut().insert(header::HOST, "wrong.example".parse().unwrap());
+                let response = sender.send_request(mismatch).await.unwrap();
+                assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+                response.into_body().collect().await.unwrap();
+                sender.ready().await.unwrap();
                 let response = sender
                     .send_request(request("/denied", Some("Bearer unknown")))
                     .await
@@ -420,13 +474,16 @@ async fn provider_https_service() {
             timeout(Duration::from_secs(5), async {
                 loop {
                     let records = server.records();
-                    let (sessions, requests) = if downstream_h2 { (2, 5) } else { (2, 4) };
+                    let (sessions, requests) = (2, 5);
                     if records.iter().filter(|record| record["event"] == "end").count() == sessions {
                         assert_eq!(
                             records.iter().filter(|r| r["event"] == "http_decision").count(),
                             requests
                         );
                         assert_eq!(records.iter().filter(|r| r["event"] == "http_end").count(), requests);
+                        for (index, record) in records.iter().enumerate().filter(|(_, r)| r["event"] == "end") {
+                            assert!(!records[index + 1..].iter().any(|r| r["session_id"] == record["session_id"]));
+                        }
                         break;
                     }
                     tokio::time::sleep(Duration::from_millis(10)).await;
@@ -434,11 +491,27 @@ async fn provider_https_service() {
             })
             .await
             .unwrap();
+            if !via_socks {
+                reject_invalid_tls(&server, &root, port, &downstream).await;
+            }
+            #[cfg(unix)]
+            let server = {
+                let mut server = server;
+                let idle = connect(&server, domain, port, &root, downstream_h2).await;
+                let address = idle.get_ref().0.local_addr().unwrap();
+                server.stop().await;
+                server.wait_for_end(address, "shutdown").await;
+                server
+            };
+            let backend = if cfg!(windows) && optimize { "RIO" } else { "Tokio" };
+            let diagnostics = fs::read_to_string(&server.stderr).unwrap();
+            assert!(diagnostics.contains(&format!("TLS established over {backend}")));
             for path in [&server.stdout, &server.stderr] {
                 let text = fs::read_to_string(path).unwrap();
                 assert!(!text.contains("fictional-api-key"));
                 assert!(!text.contains("fictional-new-key"));
                 assert!(!text.contains("placeholder"));
+                assert!(!text.contains("fixturepass"));
             }
             upstream_tasks.shutdown().await;
         }

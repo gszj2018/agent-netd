@@ -1,3 +1,5 @@
+use crate::unit_test_kit::support::expect_protocol_bytes;
+
 #[cfg(windows)]
 use super::RioService;
 use super::{
@@ -78,16 +80,14 @@ async fn tcp_creation_preserves_connection_and_stream_semantics() {
         assert_eq!(source, client.local_addr().unwrap());
         assert_eq!(client.peer_addr().unwrap(), address);
         assert_eq!(peer.peer_addr().unwrap(), source);
-        client.write_all(b"request").await.unwrap();
-        client.shutdown().await.unwrap();
-        let mut data = Vec::new();
-        peer.read_to_end(&mut data).await.unwrap();
-        assert_eq!(data, b"request");
-        peer.write_all(b"reply").await.unwrap();
-        peer.shutdown().await.unwrap();
-        data.clear();
-        client.read_to_end(&mut data).await.unwrap();
-        assert_eq!(data, b"reply");
+        client.send_segments(&mut [IoSlice::new(b"request")]).await.unwrap();
+        client.shutdown_protocol().await.unwrap();
+        expect_protocol_bytes(&mut peer, b"request").await;
+        peer.receive(1, |bytes| assert!(bytes.is_empty())).await.unwrap();
+        peer.send_segments(&mut [IoSlice::new(b"reply")]).await.unwrap();
+        peer.shutdown_protocol().await.unwrap();
+        expect_protocol_bytes(&mut client, b"reply").await;
+        client.receive(1, |bytes| assert!(bytes.is_empty())).await.unwrap();
         drop((client, peer));
 
         let (client, peer) = tokio::join!(connector.connect(("localhost", address.port())), listener.accept());
@@ -162,23 +162,18 @@ async fn read_and_write_preserve_data_and_eof_after_cancelled_accept() {
         let mut client = client.unwrap();
         let (mut stream, _) = accepted.unwrap();
         let send = async {
-            let mut remaining = b"request".as_slice();
-            while !remaining.is_empty() {
-                let count = stream.write(remaining).await.unwrap();
-                assert!(count > 0);
-                stream.flush().await.unwrap();
-                remaining = &remaining[count..];
-            }
-            stream.shutdown().await.unwrap();
+            stream.send_segments(&mut [IoSlice::new(b"request")]).await.unwrap();
+            stream.flush_protocol().await.unwrap();
+            stream.shutdown_protocol().await.unwrap();
             let mut received = Vec::new();
-            let mut buf = [0; 3];
-            loop {
-                let count = stream.read(&mut buf).await.unwrap();
-                if count == 0 {
-                    break;
-                }
-                received.extend_from_slice(&buf[..count]);
-            }
+            while stream
+                .receive(3, |bytes| {
+                    received.extend_from_slice(bytes);
+                    !bytes.is_empty()
+                })
+                .await
+                .unwrap()
+            {}
             assert_eq!(received, b"response");
         };
         let peer = async {
@@ -204,7 +199,7 @@ async fn read_and_write_preserve_data_and_eof_after_cancelled_accept() {
 }
 
 #[tokio::test]
-async fn protocol_and_tls_compatible_io_preserve_data_and_eof_across_backends() {
+async fn segmented_protocol_io_preserves_data_and_eof_across_backends() {
     async fn check<S: Service>(optimize: bool) {
         let service = service::<S>(optimize).await;
         let mut listener = service.bind("127.0.0.1:0".parse().unwrap()).await.unwrap();
@@ -214,7 +209,7 @@ async fn protocol_and_tls_compatible_io_preserve_data_and_eof_across_backends() 
         let payload: Vec<u8> = (0..32 * 1024 + 3).map(|index| (index % 251) as u8).collect();
         let (first, second) = payload.split_at(10 * 1024);
         let exchange_stream = async {
-            stream.write_all(b"request").await.unwrap();
+            stream.send_segments(&mut [IoSlice::new(b"request")]).await.unwrap();
             stream
                 .send_segments(&mut [IoSlice::new(first), IoSlice::new(b""), IoSlice::new(second)])
                 .await
@@ -226,15 +221,11 @@ async fn protocol_and_tls_compatible_io_preserve_data_and_eof_across_backends() 
                 .receive_exact(5, |bytes| assert_eq!(bytes, b"reply"))
                 .await
                 .unwrap();
-            let mut bytes = vec![0; payload.len()];
-            stream.read_exact(&mut bytes).await.unwrap();
-            assert_eq!(bytes, payload);
-            let mut tail = [0; 4];
-            stream.read_exact(&mut tail).await.unwrap();
-            assert_eq!(&tail, b"tail");
+            expect_protocol_bytes(&mut stream, &payload).await;
+            expect_protocol_bytes(&mut stream, b"tail").await;
             let error = stream.receive_byte().await.unwrap_err();
             assert_eq!(error.kind(), io::ErrorKind::UnexpectedEof);
-            assert_eq!(stream.read(&mut tail).await.unwrap(), 0);
+            stream.receive(4, |bytes| assert!(bytes.is_empty())).await.unwrap();
         };
         let exchange_peer = async {
             let mut received = Vec::new();

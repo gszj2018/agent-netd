@@ -5,13 +5,8 @@ use std::{
     future::poll_fn,
     io::{self, IoSlice},
     net::SocketAddr,
-    pin::Pin,
     sync::Arc,
-    task::{Context, Poll},
 };
-
-use hyper_util::client::legacy::connect::{Connected, Connection};
-use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
 use crate::tcp::{ProtocolRead, ProtocolWrite};
 
@@ -69,7 +64,7 @@ pub struct RioStream {
     scope: Scope,
     local: SocketAddr,
     peer: SocketAddr,
-    io: Arc<IoState>,
+    pub(super) io: Arc<IoState>,
 }
 
 impl RioStream {
@@ -132,43 +127,5 @@ impl fmt::Debug for RioStream {
             .field("local", &self.local)
             .field("peer", &self.peer)
             .finish_non_exhaustive()
-    }
-}
-
-impl AsyncRead for RioStream {
-    fn poll_read(self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
-        self.io.poll_read(cx, buf, &self.lease.control)
-    }
-}
-
-impl AsyncWrite for RioStream {
-    fn poll_write(self: Pin<&mut Self>, cx: &mut Context<'_>, bytes: &[u8]) -> Poll<io::Result<usize>> {
-        self.io.poll_write(cx, bytes, &self.lease.control)
-    }
-
-    fn poll_write_vectored(
-        self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        bufs: &[IoSlice<'_>],
-    ) -> Poll<io::Result<usize>> {
-        self.io.poll_write_vectored(cx, bufs, &self.lease.control)
-    }
-
-    fn is_write_vectored(&self) -> bool {
-        true
-    }
-
-    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        self.io.poll_flush(cx)
-    }
-
-    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        self.io.poll_shutdown(cx, &self.lease.control)
-    }
-}
-
-impl Connection for RioStream {
-    fn connected(&self) -> Connected {
-        Connected::new()
     }
 }

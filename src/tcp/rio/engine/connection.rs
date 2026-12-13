@@ -3,6 +3,7 @@
 use std::{
     io,
     net::Shutdown,
+    ops::Range,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -31,7 +32,7 @@ pub(super) struct Connection {
     socket: Option<Socket>,
     read: Option<RegisteredBuffer>,
     write: Option<RegisteredBuffer>,
-    reading: Option<u32>,
+    reading: Option<Range<u32>>,
     writing: Option<SendProgress>,
     pub(super) id: usize,
     pub(super) queue: RIO_RQ,
@@ -107,11 +108,11 @@ impl Connection {
             return Ok(());
         }
         let requests = self.shared.take_requests();
-        if let Some(length) = requests.read {
+        if let Some(range) = requests.read {
             assert!(self.reading.is_none());
             let buffer = self.read.as_mut().unwrap();
-            buffer.submit(self.queue, false, 0, length, RECEIVE)?;
-            self.reading = Some(length);
+            buffer.submit(self.queue, false, range.start, range.end - range.start, RECEIVE)?;
+            self.reading = Some(range);
         }
         if let Some(length) = requests.write {
             assert!(self.writing.is_none());
@@ -139,10 +140,10 @@ impl Connection {
         let status = completion.Status;
         let result = match completion.RequestContext {
             value if value == RECEIVE as u64 => {
-                let length = self.reading.take().ok_or_else(invalid_completion)?;
+                let range = self.reading.take().ok_or_else(invalid_completion)?;
                 let buffer = self.read.as_mut().unwrap();
                 buffer.complete();
-                if status == 0 && count > length {
+                if status == 0 && count > range.end - range.start {
                     return Err(invalid_completion());
                 }
                 if self.socket.is_none() {
@@ -151,7 +152,8 @@ impl Connection {
                 if status != 0 {
                     Err(io::Error::from_raw_os_error(status))
                 } else {
-                    let data = (count != 0).then(|| (buffer.share(), count as usize));
+                    let start = range.start as usize;
+                    let data = (count != 0).then(|| (buffer.share(), start..start + count as usize));
                     self.shared.received(data);
                     Ok(())
                 }

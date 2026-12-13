@@ -8,6 +8,17 @@ use std::{
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use yaml_serde::Value;
 
+pub(crate) mod tls;
+
+pub(crate) async fn expect_protocol_bytes(reader: &mut impl crate::tcp::ProtocolRead, expected: &[u8]) {
+    for field in expected.chunks(256) {
+        reader
+            .receive_exact(field.len(), |bytes| assert_eq!(bytes, field))
+            .await
+            .unwrap();
+    }
+}
+
 pub(crate) fn config_root() -> &'static str {
     if cfg!(windows) { "C:/agent-netd" } else { "/agent-netd" }
 }

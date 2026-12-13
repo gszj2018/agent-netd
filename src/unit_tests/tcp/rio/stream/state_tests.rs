@@ -34,17 +34,21 @@ fn pending_write_does_not_accept_a_cancelled_callers_slice() {
     let mut cx = Context::from_waker(Waker::noop());
     assert!(matches!(stream.poll_flush(&mut cx), Poll::Ready(Ok(()))));
     assert!(matches!(
-        stream.poll_write(&mut cx, b"first chunk", &control),
+        stream.poll_write_vectored(&mut cx, &[IoSlice::new(b"first chunk")], &control),
         Poll::Ready(Ok(4))
     ));
-    assert!(stream.poll_write(&mut cx, b"abandoned", &control).is_pending());
+    assert!(
+        stream
+            .poll_write_vectored(&mut cx, &[IoSlice::new(b"abandoned")], &control)
+            .is_pending()
+    );
     assert!(stream.poll_flush(&mut cx).is_pending());
     assert_eq!(stream.take_requests().write, Some(4));
     slot.with_bytes(|bytes| assert_eq!(bytes, b"firs"));
     assert!(stream.poll_flush(&mut cx).is_pending());
     stream.sent();
     assert!(matches!(
-        stream.poll_write(&mut cx, b"new", &control),
+        stream.poll_write_vectored(&mut cx, &[IoSlice::new(b"new")], &control),
         Poll::Ready(Ok(3))
     ));
     assert_eq!(stream.take_requests().write, Some(3));
@@ -56,7 +60,7 @@ fn pending_write_does_not_accept_a_cancelled_callers_slice() {
     stream.shut_down();
     assert!(matches!(stream.poll_shutdown(&mut cx, &control), Poll::Ready(Ok(()))));
     assert!(
-        matches!(stream.poll_write(&mut cx, b"closed", &control), Poll::Ready(Err(error)) if error.kind() == io::ErrorKind::BrokenPipe)
+        matches!(stream.poll_write_vectored(&mut cx, &[IoSlice::new(b"closed")], &control), Poll::Ready(Err(error)) if error.kind() == io::ErrorKind::BrokenPipe)
     );
 }
 
@@ -88,7 +92,7 @@ fn vectored_write_accepts_one_bounded_prefix_and_respects_pending_writes() {
     stream.sent();
     assert!(matches!(stream.poll_flush(&mut cx), Poll::Ready(Ok(()))));
     assert!(matches!(
-        stream.poll_write(&mut cx, b"ef", &control),
+        stream.poll_write_vectored(&mut cx, &[IoSlice::new(b"ef")], &control),
         Poll::Ready(Ok(2))
     ));
     assert_eq!(stream.take_requests().write, Some(2));
@@ -102,23 +106,17 @@ fn cancelled_read_preserves_unconsumed_result_for_transfer() {
     let control = control();
     let (stream, _write_buffer, _) = state_with_buffer(8);
     let mut cx = Context::from_waker(Waker::noop());
-    let mut old = [0; 8];
     assert!(
-        stream
-            .poll_read(&mut cx, &mut ReadBuf::new(&mut old), &control)
+        pin!(stream.receive(8, false, &control, |_| ()))
+            .poll(&mut cx)
             .is_pending()
     );
-    assert_eq!(stream.take_requests().read, Some(8));
+    assert_eq!(stream.take_requests().read, Some(0..8));
     let mut buffer = RegisteredBuffer::new(Api::load().unwrap(), 8).unwrap();
     buffer.bytes_mut().copy_from_slice(b"abcdefgh");
-    stream.received(Some((buffer.share(), 8)));
-    let mut smaller = [0; 3];
-    let mut buf = ReadBuf::new(&mut smaller);
-    assert!(matches!(
-        stream.poll_read(&mut cx, &mut buf, &control),
-        Poll::Ready(Ok(()))
-    ));
-    assert_eq!(buf.filled(), b"abc");
+    stream.received(Some((buffer.share(), 0..8)));
+    let smaller = stream.receive(3, true, &control, |bytes| assert_eq!(bytes, b"abc"));
+    assert!(matches!(pin!(smaller).poll(&mut cx), Poll::Ready(Ok(()))));
     let Prefix::Bytes {
         buffer: slot,
         remaining,
@@ -155,13 +153,13 @@ fn cancelled_protocol_reads_replace_the_waker_and_keep_completed_bytes_and_eof()
         );
     };
     wait(&old);
-    assert_eq!(stream.take_requests().read, Some(1));
+    assert_eq!(stream.take_requests().read, Some(0..1));
     wait(&latest);
     assert!(stream.take_requests().read.is_none());
     let mut buffer = RegisteredBuffer::new(Api::load().unwrap(), 8).unwrap();
     buffer.bytes_mut()[0] = 42;
     let address = buffer.bytes_mut().as_ptr() as usize;
-    stream.received(Some((buffer.share(), 1)));
+    stream.received(Some((buffer.share(), 0..1)));
     assert!(!old.0.load(Ordering::Acquire));
     assert!(latest.0.load(Ordering::Acquire));
     let mut cx = Context::from_waker(Waker::noop());
@@ -172,7 +170,7 @@ fn cancelled_protocol_reads_replace_the_waker_and_keep_completed_bytes_and_eof()
     });
     assert!(matches!(pin!(read).poll(&mut cx), Poll::Ready(Ok(42))));
     wait(&old);
-    assert_eq!(stream.take_requests().read, Some(1));
+    assert_eq!(stream.take_requests().read, Some(0..1));
     stream.received(None);
     for _ in 0..2 {
         let read = stream.receive(1, true, &control, |bytes| bytes[0]);
@@ -229,7 +227,7 @@ fn encoder_unwind_returns_the_allocation_without_publishing_or_poisoning_locks()
     assert!(stream.take_requests().write.is_none());
     let mut cx = Context::from_waker(Waker::noop());
     assert!(matches!(
-        stream.poll_write(&mut cx, b"next", &control),
+        stream.poll_write_vectored(&mut cx, &[IoSlice::new(b"next")], &control),
         Poll::Ready(Ok(4))
     ));
     slot.with_bytes(|bytes| assert_eq!(bytes, b"next"));
@@ -240,22 +238,17 @@ fn completed_read_remains_available_after_failure_and_deregistration() {
     let control = control();
     let (stream, _write_buffer, _) = state_with_buffer(8);
     let mut cx = Context::from_waker(Waker::noop());
-    let mut bytes = [0; 8];
-    let mut output = ReadBuf::new(&mut bytes);
-    assert!(stream.poll_read(&mut cx, &mut output, &control).is_pending());
-    assert_eq!(stream.take_requests().read, Some(8));
+    assert!(stream.poll_chunk(&mut cx, 2..8, &control).is_pending());
+    assert_eq!(stream.take_requests().read, Some(2..8));
     let mut buffer = RegisteredBuffer::new(Api::load().unwrap(), 8).unwrap();
-    buffer.bytes_mut()[..4].copy_from_slice(b"data");
-    stream.received(Some((buffer.share(), 4)));
+    buffer.bytes_mut()[2..6].copy_from_slice(b"data");
+    stream.received(Some((buffer.share(), 2..6)));
     stream.fail(io::ErrorKind::ConnectionReset.into());
     drop(buffer);
     let first = stream.receive(2, true, &control, |bytes| assert_eq!(bytes, b"da"));
     assert!(matches!(pin!(first).poll(&mut cx), Poll::Ready(Ok(()))));
-    assert!(matches!(
-        stream.poll_read(&mut cx, &mut output, &control),
-        Poll::Ready(Ok(()))
-    ));
-    assert_eq!(output.filled(), b"ta");
+    let rest = stream.receive(8, false, &control, |bytes| assert_eq!(bytes, b"ta"));
+    assert!(matches!(pin!(rest).poll(&mut cx), Poll::Ready(Ok(()))));
     assert!(matches!(
         pin!(stream.receive(1, true, &control, |bytes| bytes[0])).poll(&mut cx),
         Poll::Ready(Err(error)) if error.kind() == io::ErrorKind::ConnectionReset
@@ -276,9 +269,7 @@ fn asynchronous_send_failure_reaches_flush_and_later_writes() {
     assert!(
         matches!(stream.poll_flush(&mut cx), Poll::Ready(Err(error)) if error.kind() == io::ErrorKind::ConnectionReset)
     );
-    assert!(
-        matches!(stream.poll_write(&mut cx, b"next", &control), Poll::Ready(Err(error)) if error.kind() == io::ErrorKind::ConnectionReset)
-    );
+    assert!(matches!(stream.outgoing(), Err(error) if error.kind() == io::ErrorKind::ConnectionReset));
     assert!(matches!(
         stream.poll_write_vectored(&mut cx, &[IoSlice::new(b"ne"), IoSlice::new(b"xt")], &control),
         Poll::Ready(Err(error)) if error.kind() == io::ErrorKind::ConnectionReset

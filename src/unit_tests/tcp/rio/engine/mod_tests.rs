@@ -1,6 +1,7 @@
 use super::*;
 
 use std::{
+    future::poll_fn,
     io::IoSlice,
     pin::pin,
     task::{Context, Waker},
@@ -15,10 +16,14 @@ use tokio::{
 
 use crate::{
     relay::is_connection_closed,
-    tcp::{ProtocolRead, ProtocolWrite},
+    tcp::{ProtocolRead, ProtocolWrite, tls::unbuffered::TlsTransport},
+    unit_test_kit::support::expect_protocol_bytes,
 };
 
-use super::super::stream::{RioListener, RioStream};
+use super::super::{
+    stream::{RioListener, RioStream},
+    tls::slots::RioBuffers,
+};
 
 const BUFFER_SIZE: u32 = 16 * 1024;
 const QUEUE_SIZE: u32 = 10_000;
@@ -67,15 +72,13 @@ async fn rio_transfers_after_protocol_io_and_preserves_half_close() {
         let mut ready = [0; 5];
         client.read_exact(&mut ready).await.unwrap();
         assert_eq!(&ready, b"ready");
-        outbound.write_all(b"upstream").await.unwrap();
-        outbound.flush().await.unwrap();
+        outbound.send_segments(&mut [IoSlice::new(b"upstream")]).await.unwrap();
+        outbound.flush_protocol().await.unwrap();
         let mut upstream = [0; 8];
         target.read_exact(&mut upstream).await.unwrap();
         assert_eq!(&upstream, b"upstream");
         target.write_all(b"okinitial").await.unwrap();
-        let mut reply = [0; 2];
-        outbound.read_exact(&mut reply).await.unwrap();
-        assert_eq!(&reply, b"ok");
+        expect_protocol_bytes(&mut outbound, b"ok").await;
         let request: Vec<u8> = (0..512 * 1024).map(|i| (i % 251) as u8).collect();
         let response: Vec<u8> = (0..256 * 1024).map(|i| (i % 239) as u8).collect();
         let mut transfer = service.transfer(downstream, outbound).await.unwrap();
@@ -245,7 +248,7 @@ async fn connection_closure_ends_both_directions_with_completed_counts() {
 }
 
 #[tokio::test]
-async fn protocol_fields_span_tiny_buffers_and_switch_to_tls_compatible_io() {
+async fn protocol_fields_span_tiny_buffers_and_switch_to_ciphertext_slots() {
     timeout(Duration::from_secs(20), async {
         for capacity in [1, 4, BUFFER_SIZE] {
             let worker = Worker::start(1, capacity, QUEUE_SIZE).await.unwrap();
@@ -295,20 +298,37 @@ async fn protocol_fields_span_tiny_buffers_and_switch_to_tls_compatible_io() {
                 .await
                 .unwrap();
             assert_eq!(decoded, 1);
-            let mut tail = [0; 3];
-            stream.read_exact(&mut tail).await.unwrap();
-            assert_eq!(&tail, b"tls");
-            stream.write_all(b"ok").await.unwrap();
-            stream.shutdown_protocol().await.unwrap();
+            let mut slots = RioBuffers::new(stream).unwrap();
+            let mut offset = 0;
+            let mut received = Vec::new();
+            while received.len() < 3 {
+                let end = slots.capacity().min(3);
+                let count = poll_fn(|cx| slots.poll_receive(cx, offset..end)).await.unwrap();
+                assert_ne!(count, 0);
+                offset += count;
+                slots
+                    .received(|bytes| {
+                        received.extend_from_slice(&bytes[offset - count..offset]);
+                        assert_eq!(&bytes[..offset], &received[received.len() - offset..]);
+                    })
+                    .unwrap();
+                if offset == end {
+                    offset = 0;
+                }
+            }
+            assert_eq!(received, b"tls");
+            for byte in b"ok" {
+                slots.outgoing(|bytes| bytes[0] = *byte).unwrap();
+                slots.submit(1).unwrap();
+                poll_fn(|cx| slots.poll_sent(cx)).await.unwrap();
+            }
+            poll_fn(|cx| slots.poll_shutdown(cx)).await.unwrap();
             let mut response = Vec::new();
             peer.read_to_end(&mut response).await.unwrap();
             assert_eq!(response, b"ok");
             peer.shutdown().await.unwrap();
-            assert_eq!(
-                stream.receive_byte().await.unwrap_err().kind(),
-                io::ErrorKind::UnexpectedEof
-            );
-            drop((stream, peer, listener));
+            assert_eq!(poll_fn(|cx| slots.poll_receive(cx, 0..1)).await.unwrap(), 0);
+            drop((slots, peer, listener));
             scope.wait().await;
             worker.shutdown().await.unwrap();
         }
@@ -329,23 +349,18 @@ async fn ordinary_io_reuses_fixed_buffers_across_different_operation_sizes() {
         let mut peer = peer.unwrap().0;
         let payload: Vec<u8> = (0..2 * BUFFER_SIZE as usize + 3).map(|i| (i % 251) as u8).collect();
         let exchange_stream = async {
-            stream.write_all(b"first").await.unwrap();
-            stream.flush().await.unwrap();
+            stream.send_segments(&mut [IoSlice::new(b"first")]).await.unwrap();
+            stream.flush_protocol().await.unwrap();
             let (first, rest) = payload.split_at(3);
-            let count = stream
-                .write_vectored(&[IoSlice::new(first), IoSlice::new(rest)])
+            stream
+                .send_segments(&mut [IoSlice::new(first), IoSlice::new(rest)])
                 .await
                 .unwrap();
-            assert_eq!(count, BUFFER_SIZE as usize);
-            stream.write_all(&payload[count..]).await.unwrap();
-            stream.write_all(b"last").await.unwrap();
-            stream.shutdown().await.unwrap();
-
-            let mut bytes = vec![0; payload.len()];
-            stream.read_exact(&mut bytes[..3]).await.unwrap();
-            stream.read_exact(&mut bytes[3..]).await.unwrap();
-            assert_eq!(bytes, payload);
-            assert_eq!(stream.read(&mut bytes[..1]).await.unwrap(), 0);
+            stream.send_segments(&mut [IoSlice::new(b"last")]).await.unwrap();
+            stream.shutdown_protocol().await.unwrap();
+            expect_protocol_bytes(&mut stream, first).await;
+            expect_protocol_bytes(&mut stream, rest).await;
+            stream.receive(1, |bytes| assert!(bytes.is_empty())).await.unwrap();
         };
         let exchange_peer = async {
             let mut bytes = Vec::new();
@@ -375,35 +390,52 @@ async fn ordinary_streams_share_queue_and_recover_scope_resources() {
             let (stream, peer) = tokio::join!(service.connect(&scope, target.local_addr().unwrap()), target.accept());
             let mut stream = stream.unwrap();
             if index == 0 {
-                let mut pending = [0; 16];
                 // Keep a pending receive while creating additional request queues.
                 assert!(
-                    timeout(Duration::from_millis(20), stream.read(&mut pending))
+                    timeout(Duration::from_millis(20), stream.receive(16, |_| ()))
                         .await
                         .is_err()
                 );
+                assert!(RioBuffers::new(&mut stream).is_err());
             }
             pairs.push((stream, peer.unwrap().0));
         }
-        let (stream, peer) = pairs.pop().unwrap();
-        exchange(stream, peer, 2 * BUFFER_SIZE as usize + 3).await;
+        let (stream, mut peer) = pairs.pop().unwrap();
+        let mut slots = RioBuffers::new(stream).unwrap();
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(slots.poll_receive(&mut cx, 0..3).is_pending());
+        slots.outgoing(|bytes| bytes[..3].copy_from_slice(b"one")).unwrap();
+        slots.submit(3).unwrap();
+        let mut first = [0; 3];
+        peer.read_exact(&mut first).await.unwrap();
+        assert_eq!(&first, b"one");
+        peer.write_all(b"two").await.unwrap();
+        poll_fn(|cx| slots.poll_sent(cx)).await.unwrap();
+        let mut offset = 0;
+        while offset < 3 {
+            let count = poll_fn(|cx| slots.poll_receive(cx, offset..3)).await.unwrap();
+            assert_ne!(count, 0);
+            offset += count;
+        }
+        slots.received(|bytes| assert_eq!(&bytes[..3], b"two")).unwrap();
+        drop((slots, peer));
         for (stream, peer) in &mut pairs {
-            let mut old = [0; 16];
-            assert!(timeout(Duration::from_millis(20), stream.read(&mut old)).await.is_err());
+            assert!(
+                timeout(Duration::from_millis(20), stream.receive(16, |_| ()))
+                    .await
+                    .is_err()
+            );
             peer.write_all(b"response").await.unwrap();
-            let mut first = [0; 3];
-            stream.read_exact(&mut first).await.unwrap();
-            assert_eq!(&first, b"res");
+            expect_protocol_bytes(stream, b"res").await;
             peer.shutdown().await.unwrap();
-            let mut remaining = Vec::new();
-            stream.read_to_end(&mut remaining).await.unwrap();
-            assert_eq!(remaining, b"ponse");
+            expect_protocol_bytes(stream, b"ponse").await;
+            stream.receive(1, |bytes| assert!(bytes.is_empty())).await.unwrap();
             // EOF on read leaves the opposite direction usable, even with several RQs.
             let payload = vec![42; 2 * BUFFER_SIZE as usize + 3];
             let send = async {
-                stream.write_all(&payload).await.unwrap();
-                stream.flush().await.unwrap();
-                stream.shutdown().await.unwrap();
+                stream.send_segments(&mut [IoSlice::new(&payload)]).await.unwrap();
+                stream.flush_protocol().await.unwrap();
+                stream.shutdown_protocol().await.unwrap();
             };
             let receive = async {
                 let mut received = Vec::new();

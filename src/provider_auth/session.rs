@@ -17,7 +17,6 @@ use hyper::{
 use hyper_util::rt::{TokioIo, TokioTimer};
 use rustls::ServerConfig;
 use tokio::sync::{Semaphore, mpsc};
-use tokio_rustls::TlsAcceptor;
 
 use crate::{
     audit::{AuditLog, Event, Outcome, SessionContext, Target},
@@ -25,7 +24,7 @@ use crate::{
     destination::{Destination, Host},
     outbound::{Route, SelectedRoute},
     relay::TransferStats,
-    tcp::Connector,
+    tcp::{Session, tls::Backend},
 };
 
 use super::{
@@ -35,20 +34,20 @@ use super::{
     http::{prepare_request, prepare_response},
 };
 
-pub(crate) struct ProviderSession<C: Connector> {
+pub(crate) struct ProviderSession<S: Session> {
     tasks: Tasks,
     completed: mpsc::UnboundedReceiver<Completion>,
     pending_completion: Option<Completion>,
-    state: Arc<State<C>>,
+    state: Arc<State<S>>,
 }
 
-struct State<C: Connector> {
+struct State<S: Session> {
     context: SessionContext,
     config: Arc<RuntimeConfig>,
     target: Destination,
     route: Route,
     audit: AuditLog,
-    client: HttpsClient<C>,
+    client: HttpsClient<S>,
     next_id: AtomicU64,
     slots: Arc<Semaphore>,
     completed: mpsc::UnboundedSender<Completion>,
@@ -56,18 +55,18 @@ struct State<C: Connector> {
     received: Arc<AtomicU64>,
 }
 
-impl<C: Connector> ProviderSession<C> {
+impl<S: Session> ProviderSession<S> {
     pub(crate) fn new(
         config: Arc<RuntimeConfig>,
         target: Destination,
         route: SelectedRoute,
         context: SessionContext,
         audit: AuditLog,
-        tcp: C,
+        tcp: S::Connector,
     ) -> Self {
         let tasks = Tasks::new();
         let route_kind = route.kind();
-        let client = connector::client(&config, target.clone(), route, tasks.executor(), tcp);
+        let client = connector::client::<S>(&config, target.clone(), route, tasks.executor(), tcp);
         let slots = Arc::new(Semaphore::new(
             config.static_config.limits.max_http_streams_per_connection as usize,
         ));
@@ -92,8 +91,8 @@ impl<C: Connector> ProviderSession<C> {
         }
     }
 
-    pub(crate) async fn run(&mut self, client: &mut C::Stream, server: Arc<ServerConfig>) -> Outcome {
-        let tls = match TlsAcceptor::from(server).accept(client).await {
+    pub(crate) async fn run(&mut self, client: &mut S::Stream, server: Arc<ServerConfig>) -> Outcome {
+        let (tls, h2) = match S::Tls::accept(client, server).await {
             Ok(tls) => tls,
             Err(_) => {
                 tracing::debug!(
@@ -103,7 +102,6 @@ impl<C: Connector> ProviderSession<C> {
                 return Outcome::TlsError;
             }
         };
-        let h2 = tls.get_ref().1.alpn_protocol() == Some(b"h2");
         let io = TokioIo::new(tls);
         let state = self.state.clone();
         let service = service_fn(move |request| {
@@ -162,7 +160,7 @@ impl<C: Connector> ProviderSession<C> {
     }
 }
 
-impl<C: Connector> State<C> {
+impl<S: Session> State<S> {
     async fn handle(&self, mut request: Request<Incoming>) -> Response<ProxyBody> {
         let version = request.version();
         // Completed records retain their permits until the session drains them,

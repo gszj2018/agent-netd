@@ -84,7 +84,7 @@ struct Session<S: tcp::Session> {
     command: Option<Command>,
     target: Option<Target>,
     stats: TransferStats,
-    provider: Option<ProviderSession<S::Connector>>,
+    provider: Option<ProviderSession<S>>,
     tcp: S,
 }
 

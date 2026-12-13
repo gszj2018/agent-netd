@@ -10,8 +10,7 @@ macro_rules! retry {
     };
 }
 
-// Explicit opt-in: the RIO stream also implements Tokio I/O for Provider TLS, but
-// its protocol operations must use registered memory directly.
+// Opt in only the Tokio stream and the in-memory protocol fixtures.
 macro_rules! tokio_protocol {
     ($stream:ty) => {
         const _: () = {

@@ -14,12 +14,14 @@ use self::{
     control::{Client, Scope, Transfer},
     engine::Worker,
     stream::{RioListener, RioStream},
+    tls::RioTls,
 };
 
 mod control;
 mod engine;
 mod resources;
 mod stream;
+mod tls;
 
 pub struct RioService(Worker);
 
@@ -100,6 +102,7 @@ pub struct RioSession {
 impl Session for RioSession {
     type Stream = RioStream;
     type Connector = RioConnector;
+    type Tls = RioTls;
 
     fn connector(&self) -> &Self::Connector {
         &self.connector

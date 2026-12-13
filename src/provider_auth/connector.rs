@@ -1,30 +1,25 @@
-//! HTTPS Client transport bound to a single authorized destination.
+//! Per-session connection pool bound to a single authorized destination.
 
-use std::{
-    future::Future,
-    io,
-    pin::Pin,
-    task::{Context, Poll},
-};
+use std::io;
 
 use hyper::Uri;
-use hyper_rustls::{HttpsConnector, HttpsConnectorBuilder};
-use hyper_util::{
-    client::legacy::Client,
-    rt::{TokioIo, TokioTimer},
-};
-use tower_service::Service;
+use hyper_util::{client::legacy::Client, rt::TokioTimer};
+use rustls::pki_types::ServerName;
 
 use crate::{
     config::runtime::RuntimeConfig,
-    destination::Destination,
+    destination::{Destination, Host},
     outbound::{self, SelectedRoute},
-    tcp::Connector,
+    tcp::{
+        Connector, Session,
+        tls::{Backend, Target},
+    },
 };
 
 use super::{body::ProxyBody, executor::SessionExecutor, http::matches_authority};
 
-pub(super) type HttpsClient<C> = Client<HttpsConnector<TargetConnector<C>>, ProxyBody>;
+type HttpsConnector<S> = <<S as Session>::Tls as Backend>::Https<TargetConnector<<S as Session>::Connector>>;
+pub(super) type HttpsClient<S> = Client<HttpsConnector<S>, ProxyBody>;
 
 #[derive(Clone)]
 pub(super) struct TargetConnector<C: Connector> {
@@ -33,43 +28,41 @@ pub(super) struct TargetConnector<C: Connector> {
     tcp: C,
 }
 
-impl<C: Connector> Service<Uri> for TargetConnector<C> {
-    type Response = TokioIo<C::Stream>;
-    type Error = io::Error;
-    type Future = Pin<Box<dyn Future<Output = Result<Self::Response, Self::Error>> + Send>>;
+impl<C: Connector> Target for TargetConnector<C> {
+    type Stream = C::Stream;
 
-    fn poll_ready(&mut self, _: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
-        Poll::Ready(Ok(()))
+    fn server_name(&self) -> io::Result<ServerName<'static>> {
+        let Host::Domain(domain) = &self.target.host else {
+            return Err(io::ErrorKind::InvalidInput.into());
+        };
+        ServerName::try_from(domain.as_str().to_owned()).map_err(|_| io::ErrorKind::InvalidInput.into())
     }
 
-    fn call(&mut self, uri: Uri) -> Self::Future {
-        let this = self.clone();
-        Box::pin(async move {
-            if uri.scheme_str() != Some("https")
-                || !uri
-                    .authority()
-                    .is_some_and(|authority| matches_authority(authority, &this.target))
-            {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "unexpected Provider destination",
-                ));
-            }
-            let connected = outbound::connect(&this.target, &this.route, &this.tcp)
-                .await
-                .map_err(|_| io::Error::other("Provider connection failed"))?;
-            Ok(TokioIo::new(connected.stream))
-        })
+    async fn open(self, uri: Uri) -> io::Result<C::Stream> {
+        if uri.scheme_str() != Some("https")
+            || !uri
+                .authority()
+                .is_some_and(|authority| matches_authority(authority, &self.target))
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "unexpected Provider destination",
+            ));
+        }
+        let connected = outbound::connect(&self.target, &self.route, &self.tcp)
+            .await
+            .map_err(|_| io::Error::other("Provider connection failed"))?;
+        Ok(connected.stream)
     }
 }
 
-pub(super) fn client<C: Connector>(
+pub(super) fn client<S: Session>(
     config: &RuntimeConfig,
     target: Destination,
     route: SelectedRoute,
     executor: SessionExecutor,
-    tcp: C,
-) -> HttpsClient<C> {
+    tcp: S::Connector,
+) -> HttpsClient<S> {
     let tls = config
         .static_config
         .provider_tls
@@ -77,14 +70,8 @@ pub(super) fn client<C: Connector>(
         .as_ref()
         .expect("prepared Provider TLS configuration");
     // Share TLS resumption state, but construct a separate HTTP connection pool.
-    let tls = (**tls).clone();
+    let connector = S::Tls::https(TargetConnector { target, route, tcp }, tls.clone());
     let limits = &config.static_config.limits;
-    let connector = HttpsConnectorBuilder::new()
-        .with_tls_config(tls)
-        .https_only()
-        .enable_http1()
-        .enable_http2()
-        .wrap_connector(TargetConnector { target, route, tcp });
     Client::builder(executor)
         .pool_timer(TokioTimer::new())
         .retry_canceled_requests(false)

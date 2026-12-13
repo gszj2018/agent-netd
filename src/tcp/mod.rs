@@ -2,17 +2,14 @@
 
 use std::{fmt::Debug, future::Future, io, net::SocketAddr};
 
-use ::tokio::{
-    io::{AsyncRead, AsyncWrite},
-    net::ToSocketAddrs,
-};
-use hyper_util::client::legacy::connect::Connection;
+use ::tokio::net::ToSocketAddrs;
 
 use crate::{config::runtime::IoOptimizeConfig, relay::TransferStats};
 
 mod protocol;
 #[cfg(windows)]
 mod rio;
+pub mod tls;
 mod tokio;
 
 #[cfg(test)]
@@ -46,15 +43,13 @@ pub trait Listener: Send + 'static {
     fn accept(&mut self) -> impl Future<Output = io::Result<(Self::Stream, SocketAddr)>> + Send;
 }
 
-pub trait Stream:
-    ProtocolRead + ProtocolWrite + AsyncRead + AsyncWrite + Unpin + Send + Sync + Debug + 'static
-{
+pub trait Stream: ProtocolRead + ProtocolWrite + Send + Sync + Debug + 'static {
     fn local_addr(&self) -> io::Result<SocketAddr>;
     fn peer_addr(&self) -> io::Result<SocketAddr>;
 }
 
 pub trait Connector: Clone + Send + Sync + 'static {
-    type Stream: Stream + Connection;
+    type Stream: Stream;
 
     fn connect<A: ToSocketAddrs + Send>(&self, address: A) -> impl Future<Output = io::Result<Self::Stream>> + Send;
 }
@@ -62,6 +57,7 @@ pub trait Connector: Clone + Send + Sync + 'static {
 pub trait Session: Send + Sync + 'static {
     type Stream: Stream;
     type Connector: Connector<Stream = Self::Stream>;
+    type Tls: tls::Backend<Stream = Self::Stream>;
 
     fn connector(&self) -> &Self::Connector;
 
