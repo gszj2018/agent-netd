@@ -115,10 +115,6 @@ impl ProtocolWrite for RioStream {
     async fn flush_protocol(&mut self) -> io::Result<()> {
         poll_fn(|cx| self.io.poll_flush(cx)).await
     }
-
-    async fn shutdown_protocol(&mut self) -> io::Result<()> {
-        poll_fn(|cx| self.io.poll_shutdown(cx, &self.lease.control)).await
-    }
 }
 
 impl fmt::Debug for RioStream {

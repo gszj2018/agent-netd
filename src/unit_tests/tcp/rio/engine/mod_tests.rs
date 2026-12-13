@@ -357,7 +357,9 @@ async fn ordinary_io_reuses_fixed_buffers_across_different_operation_sizes() {
                 .await
                 .unwrap();
             stream.send_segments(&mut [IoSlice::new(b"last")]).await.unwrap();
-            stream.shutdown_protocol().await.unwrap();
+            poll_fn(|cx| stream.io.poll_shutdown(cx, &stream.lease.control))
+                .await
+                .unwrap();
             expect_protocol_bytes(&mut stream, first).await;
             expect_protocol_bytes(&mut stream, rest).await;
             stream.receive(1, |bytes| assert!(bytes.is_empty())).await.unwrap();
@@ -435,7 +437,9 @@ async fn ordinary_streams_share_queue_and_recover_scope_resources() {
             let send = async {
                 stream.send_segments(&mut [IoSlice::new(&payload)]).await.unwrap();
                 stream.flush_protocol().await.unwrap();
-                stream.shutdown_protocol().await.unwrap();
+                poll_fn(|cx| stream.io.poll_shutdown(cx, &stream.lease.control))
+                    .await
+                    .unwrap();
             };
             let receive = async {
                 let mut received = Vec::new();

@@ -61,10 +61,6 @@ macro_rules! tokio_protocol {
                 async fn flush_protocol(&mut self) -> io::Result<()> {
                     retry!(self.flush().await)
                 }
-
-                async fn shutdown_protocol(&mut self) -> io::Result<()> {
-                    retry!(self.shutdown().await)
-                }
             }
         };
     };

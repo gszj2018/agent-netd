@@ -81,14 +81,14 @@ async fn tcp_creation_preserves_connection_and_stream_semantics() {
         assert_eq!(client.peer_addr().unwrap(), address);
         assert_eq!(peer.peer_addr().unwrap(), source);
         client.send_segments(&mut [IoSlice::new(b"request")]).await.unwrap();
-        client.shutdown_protocol().await.unwrap();
+        client.flush_protocol().await.unwrap();
         expect_protocol_bytes(&mut peer, b"request").await;
-        peer.receive(1, |bytes| assert!(bytes.is_empty())).await.unwrap();
         peer.send_segments(&mut [IoSlice::new(b"reply")]).await.unwrap();
-        peer.shutdown_protocol().await.unwrap();
+        peer.flush_protocol().await.unwrap();
         expect_protocol_bytes(&mut client, b"reply").await;
+        drop(peer);
         client.receive(1, |bytes| assert!(bytes.is_empty())).await.unwrap();
-        drop((client, peer));
+        drop(client);
 
         let (client, peer) = tokio::join!(connector.connect(("localhost", address.port())), listener.accept());
         assert_eq!(client.unwrap().local_addr().unwrap(), peer.unwrap().1);
@@ -164,7 +164,6 @@ async fn read_and_write_preserve_data_and_eof_after_cancelled_accept() {
         let send = async {
             stream.send_segments(&mut [IoSlice::new(b"request")]).await.unwrap();
             stream.flush_protocol().await.unwrap();
-            stream.shutdown_protocol().await.unwrap();
             let mut received = Vec::new();
             while stream
                 .receive(3, |bytes| {
@@ -177,14 +176,16 @@ async fn read_and_write_preserve_data_and_eof_after_cancelled_accept() {
             assert_eq!(received, b"response");
         };
         let peer = async {
-            let mut data = Vec::new();
-            client.read_to_end(&mut data).await.unwrap();
-            assert_eq!(data, b"request");
+            let mut data = [0; b"request".len()];
+            client.read_exact(&mut data).await.unwrap();
+            assert_eq!(&data, b"request");
             client.write_all(b"response").await.unwrap();
             client.shutdown().await.unwrap();
         };
         tokio::join!(send, peer);
-        drop((stream, client, listener));
+        drop(stream);
+        assert_eq!(client.read(&mut [0]).await.unwrap(), 0);
+        drop((client, listener));
         service.shutdown().await.unwrap();
     }
     timeout(Duration::from_secs(5), async {
@@ -215,7 +216,6 @@ async fn segmented_protocol_io_preserves_data_and_eof_across_backends() {
                 .await
                 .unwrap();
             stream.flush_protocol().await.unwrap();
-            stream.shutdown_protocol().await.unwrap();
 
             stream
                 .receive_exact(5, |bytes| assert_eq!(bytes, b"reply"))
@@ -228,16 +228,19 @@ async fn segmented_protocol_io_preserves_data_and_eof_across_backends() {
             stream.receive(4, |bytes| assert!(bytes.is_empty())).await.unwrap();
         };
         let exchange_peer = async {
-            let mut received = Vec::new();
-            peer.read_to_end(&mut received).await.unwrap();
-            assert_eq!(received, [b"request".as_slice(), &payload].concat());
+            let expected = [b"request".as_slice(), &payload].concat();
+            let mut received = vec![0; expected.len()];
+            peer.read_exact(&mut received).await.unwrap();
+            assert_eq!(received, expected);
             peer.write_all(b"reply").await.unwrap();
             peer.write_all(&payload).await.unwrap();
             peer.write_all(b"tail").await.unwrap();
             peer.shutdown().await.unwrap();
         };
         tokio::join!(exchange_stream, exchange_peer);
-        drop((stream, peer, listener));
+        drop(stream);
+        assert_eq!(peer.read(&mut [0]).await.unwrap(), 0);
+        drop((peer, listener));
         service.shutdown().await.unwrap();
     }
     timeout(Duration::from_secs(20), async {
