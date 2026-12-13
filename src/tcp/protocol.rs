@@ -49,9 +49,7 @@ pub trait ProtocolWrite: Send {
         &mut self,
         length: usize,
         encode: impl FnOnce(&mut [u8]) -> io::Result<usize> + Send,
-    ) -> impl Future<Output = io::Result<()>> + Send {
-        send_buffered(self, length, encode)
-    }
+    ) -> impl Future<Output = io::Result<()>> + Send;
 
     /// Advance the borrowed descriptors until all bytes have been accepted. Does not flush.
     fn send_segments(&mut self, segments: &mut [IoSlice<'_>]) -> impl Future<Output = io::Result<()>> + Send;
@@ -67,18 +65,6 @@ pub(super) fn encode_field(bytes: &mut [u8], encode: impl FnOnce(&mut [u8]) -> i
         ));
     }
     Ok(())
-}
-
-async fn send_buffered(
-    writer: &mut (impl ProtocolWrite + ?Sized),
-    length: usize,
-    encode: impl FnOnce(&mut [u8]) -> io::Result<usize>,
-) -> io::Result<()> {
-    check_length(length)?;
-    let mut field = [0; MAX_FIELD];
-    let bytes = &mut field[..length];
-    encode_field(bytes, encode)?;
-    writer.send_segments(&mut [IoSlice::new(bytes)]).await
 }
 
 pub(super) struct Segments<'s, 'a>(pub(super) &'s mut [IoSlice<'a>]);

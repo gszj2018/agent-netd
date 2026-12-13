@@ -19,7 +19,7 @@ macro_rules! tokio_protocol {
             use $crate::tcp::{
                 ProtocolRead, ProtocolWrite,
                 protocol::Segments,
-                tokio::{macros::retry, receive},
+                tokio::{macros::retry, receive, send_buffered},
             };
 
             impl ProtocolRead for $stream {
@@ -41,6 +41,14 @@ macro_rules! tokio_protocol {
             }
 
             impl ProtocolWrite for $stream {
+                async fn send_encoded(
+                    &mut self,
+                    length: usize,
+                    encode: impl FnOnce(&mut [u8]) -> io::Result<usize> + Send,
+                ) -> io::Result<()> {
+                    send_buffered(self, length, encode).await
+                }
+
                 async fn send_segments(&mut self, segments: &mut [IoSlice<'_>]) -> io::Result<()> {
                     let mut segments = Segments(segments);
                     while let Some(bufs) = segments.remaining() {

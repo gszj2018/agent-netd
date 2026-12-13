@@ -1,6 +1,10 @@
 //! Tokio TCP transport with optional Linux splice forwarding.
 
-use std::{future::pending, io, net::SocketAddr};
+use std::{
+    future::pending,
+    io::{self, IoSlice},
+    net::SocketAddr,
+};
 
 use ::tokio::{
     io::{AsyncRead, AsyncReadExt},
@@ -16,7 +20,7 @@ use self::{
     macros::{retry, tokio_protocol},
     tls::TokioTls,
 };
-use super::{Connector, Listener, Service, Session, Stream, protocol};
+use super::{Connector, Listener, ProtocolWrite, Service, Session, Stream, protocol};
 
 mod macros;
 #[cfg(target_os = "linux")]
@@ -108,6 +112,18 @@ async fn receive<T>(
         }
     }
     Ok(decode(&field[..filled]))
+}
+
+async fn send_buffered(
+    writer: &mut impl ProtocolWrite,
+    length: usize,
+    encode: impl FnOnce(&mut [u8]) -> io::Result<usize>,
+) -> io::Result<()> {
+    protocol::check_length(length)?;
+    let mut field = [0; protocol::MAX_FIELD];
+    let bytes = &mut field[..length];
+    protocol::encode_field(bytes, encode)?;
+    writer.send_segments(&mut [IoSlice::new(bytes)]).await
 }
 
 tokio_protocol!(TcpStream);
