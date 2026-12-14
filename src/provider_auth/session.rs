@@ -2,6 +2,8 @@
 
 use std::{
     convert::Infallible,
+    error::Error,
+    io,
     sync::{
         Arc,
         atomic::{AtomicU64, Ordering},
@@ -127,9 +129,17 @@ impl<S: Session> ProviderSession<S> {
         tokio::pin!(connection);
         loop {
             tokio::select! {
-                result = &mut connection => return if result.is_ok() { Outcome::Completed } else {
-                    tracing::debug!(session_id = self.state.context.session_id, "Provider HTTP connection failed");
-                    Outcome::HttpError
+                result = &mut connection => return match result {
+                    Ok(()) => Outcome::Completed,
+                    Err(error) if is_connection_closed(&error) => Outcome::ConnectionClosed,
+                    Err(error) => {
+                        tracing::debug!(
+                            session_id = self.state.context.session_id,
+                            %error,
+                            "Provider HTTP connection failed"
+                        );
+                        Outcome::HttpError
+                    }
                 },
                 Some(completion) = self.completed.recv() => {
                     let pending = self.pending_completion.insert(completion);
@@ -268,6 +278,20 @@ impl<S: Session> State<S> {
         guard.finish(result);
         error_response(status, version)
     }
+}
+
+fn is_connection_closed(error: &hyper::Error) -> bool {
+    // A nested I/O error may come from the upstream response body instead of the downstream connection.
+    let Some(error) = error.source().and_then(|source| source.downcast_ref::<io::Error>()) else {
+        return false;
+    };
+    matches!(
+        error.kind(),
+        io::ErrorKind::ConnectionReset
+            | io::ErrorKind::BrokenPipe
+            | io::ErrorKind::ConnectionAborted
+            | io::ErrorKind::UnexpectedEof
+    )
 }
 
 fn error_response(status: StatusCode, version: Version) -> Response<ProxyBody> {

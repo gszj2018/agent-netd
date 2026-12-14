@@ -140,6 +140,30 @@ fn tls_endpoint(domain: &str, issuer: &CertifiedIssuer<'_, KeyPair>, h2: bool) -
     TlsAcceptor::from(Arc::new(tls))
 }
 
+async fn check_downstream_close(server: &Server, domain: &'static str, port: u16, root: &Path, h2: bool) {
+    // Leave the request head or HTTP/2 preface incomplete so Hyper is still reading when TCP closes.
+    let prefix: &[u8] = if h2 {
+        b"PRI * HTTP/2.0\r\n"
+    } else {
+        b"GET / HTTP/1.1\r\n"
+    };
+    let mut tls = connect(server, domain, port, root, h2).await;
+    let address = tls.get_ref().0.local_addr().unwrap();
+    tls.write_all(prefix).await.unwrap();
+    tls.flush().await.unwrap();
+    tls.get_mut().0.shutdown().await.unwrap(); // Skip TLS close_notify.
+    server.wait_for_end(address, "connection_closed").await;
+
+    if !h2 {
+        // With close_notify, the same partial HTTP/1.1 request is an HTTP framing error, not a TLS read error.
+        let mut tls = connect(server, domain, port, root, false).await;
+        let address = tls.get_ref().0.local_addr().unwrap();
+        tls.write_all(prefix).await.unwrap();
+        tls.shutdown().await.unwrap();
+        server.wait_for_end(address, "http_error").await;
+    }
+}
+
 async fn reject_invalid_tls(server: &Server, root: &Path, port: u16, downstream: &CertifiedIssuer<'_, KeyPair>) {
     let stream = tunnel(server, "localhost", port).await;
     let address = stream.local_addr().unwrap();
@@ -491,6 +515,7 @@ async fn provider_https_service() {
             })
             .await
             .unwrap();
+            check_downstream_close(&server, domain, port, &root, downstream_h2).await;
             if !via_socks {
                 reject_invalid_tls(&server, &root, port, &downstream).await;
             }
