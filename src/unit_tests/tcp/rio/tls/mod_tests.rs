@@ -27,7 +27,7 @@ async fn rio_tls_uses_both_registered_directions_and_drains_after_cancellation()
         for capacity in [113, 32768] {
             let config = IoOptimizeConfig {
                 enabled: true,
-                buffer_size: Some(capacity),
+                buffer_size: capacity,
                 queue_size: Some(10000),
             };
             let service = RioService::start(&config, 2).await.unwrap();

@@ -153,7 +153,7 @@ pub struct OptimizeConfig {
 #[serde(deny_unknown_fields)]
 pub struct IoOptimizeConfig {
     pub enabled: bool,
-    pub buffer_size: Option<u32>,
+    pub buffer_size: u32,
     pub queue_size: Option<u32>,
 }
 

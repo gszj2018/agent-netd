@@ -12,7 +12,7 @@ use ::tokio::{
 };
 
 use crate::{
-    config::runtime::IoOptimizeConfig,
+    config::{platform, runtime::IoOptimizeConfig},
     relay::{self, TransferStats},
 };
 
@@ -31,10 +31,14 @@ mod tls;
 #[path = "../../unit_tests/tcp/tokio/mod_tests.rs"]
 mod tests;
 
-pub struct TokioService {
+#[derive(Clone, Copy)]
+enum Relay {
+    Buffered(usize),
     #[cfg(target_os = "linux")]
-    buffer_size: Option<u32>,
+    Splice(usize),
 }
+
+pub struct TokioService(Relay);
 
 impl Service for TokioService {
     type Stream = TcpStream;
@@ -42,21 +46,13 @@ impl Service for TokioService {
     type Session = TokioSession;
 
     async fn start(config: &IoOptimizeConfig, _max_connections: u32) -> io::Result<Self> {
-        #[cfg(not(target_os = "linux"))]
-        let _ = config;
+        let buffer_size =
+            platform::buffer_size(config).map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))? as usize;
         #[cfg(target_os = "linux")]
-        let buffer_size = if config.enabled {
-            Some(
-                crate::config::platform::buffer_size(config)
-                    .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?,
-            )
-        } else {
-            None
-        };
-        Ok(Self {
-            #[cfg(target_os = "linux")]
-            buffer_size,
-        })
+        if config.enabled {
+            return Ok(Self(Relay::Splice(buffer_size)));
+        }
+        Ok(Self(Relay::Buffered(buffer_size)))
     }
 
     async fn bind(&self, address: SocketAddr) -> io::Result<Self::Listener> {
@@ -66,8 +62,7 @@ impl Service for TokioService {
     fn session(&self) -> Self::Session {
         TokioSession {
             connector: TokioConnector,
-            #[cfg(target_os = "linux")]
-            buffer_size: self.buffer_size,
+            relay: self.0,
         }
     }
 
@@ -155,8 +150,7 @@ impl Connector for TokioConnector {
 
 pub struct TokioSession {
     connector: TokioConnector,
-    #[cfg(target_os = "linux")]
-    buffer_size: Option<u32>,
+    relay: Relay,
 }
 
 impl Session for TokioSession {
@@ -176,11 +170,11 @@ impl Session for TokioSession {
         mut target: Self::Stream,
         stats: &mut TransferStats,
     ) -> io::Result<()> {
-        #[cfg(target_os = "linux")]
-        if let Some(buffer_size) = self.buffer_size {
-            return splice::transfer(&client, &target, stats, buffer_size as usize).await;
+        match self.relay {
+            Relay::Buffered(size) => relay::transfer(&mut client, &mut target, stats, size).await,
+            #[cfg(target_os = "linux")]
+            Relay::Splice(size) => splice::transfer(&client, &target, stats, size).await,
         }
-        relay::transfer(&mut client, &mut target, stats).await
     }
 
     async fn finish(&mut self, _stats: &mut TransferStats) -> io::Result<()> {

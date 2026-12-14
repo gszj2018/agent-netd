@@ -6,7 +6,7 @@ use std::{
     task::{Context, Poll},
 };
 
-use tokio::io::{AsyncRead, AsyncWrite, ReadBuf, copy_bidirectional};
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf, copy_bidirectional_with_sizes};
 pub(crate) mod udp;
 
 #[cfg(test)]
@@ -63,7 +63,17 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for Metered<'_, S> {
     }
 }
 
-pub async fn transfer<A, B>(client: &mut A, target: &mut B, stats: &mut TransferStats) -> io::Result<()>
+/// Copy both directions using `buffer_size` bytes per direction.
+///
+/// # Panics
+///
+/// Panics if `buffer_size` is zero.
+pub async fn transfer<A, B>(
+    client: &mut A,
+    target: &mut B,
+    stats: &mut TransferStats,
+    buffer_size: usize,
+) -> io::Result<()>
 where
     A: AsyncRead + AsyncWrite + Unpin,
     B: AsyncRead + AsyncWrite + Unpin,
@@ -76,5 +86,7 @@ where
         stream: target,
         written: &mut stats.client_to_target,
     };
-    copy_bidirectional(&mut client, &mut target).await.map(|_| ())
+    copy_bidirectional_with_sizes(&mut client, &mut target, buffer_size, buffer_size)
+        .await
+        .map(|_| ())
 }

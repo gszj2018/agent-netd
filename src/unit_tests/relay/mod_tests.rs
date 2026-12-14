@@ -1,11 +1,27 @@
-use super::*;
-
 use std::time::Duration;
 
 use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt, duplex},
+    io::{AsyncReadExt, AsyncWriteExt, duplex, join, sink},
     time::timeout,
 };
+
+use crate::unit_test_kit::support::ProtocolIo;
+
+use super::*;
+
+#[tokio::test]
+async fn relay_uses_configured_buffer_size_in_both_directions() {
+    for size in [1, 5, 16 * 1024] {
+        let mut client = join(ProtocolIo::new(b"request", usize::MAX), sink());
+        let mut target = join(ProtocolIo::new(b"response", usize::MAX), sink());
+        let mut stats = TransferStats::default();
+        transfer(&mut client, &mut target, &mut stats, size).await.unwrap();
+        assert_eq!(client.reader().reads.iter().max(), Some(&size));
+        assert_eq!(target.reader().reads.iter().max(), Some(&size));
+        assert_eq!(stats.client_to_target, 7);
+        assert_eq!(stats.target_to_client, 8);
+    }
+}
 
 #[tokio::test]
 async fn relay_preserves_half_close_and_counts_both_directions() {
@@ -13,7 +29,7 @@ async fn relay_preserves_half_close_and_counts_both_directions() {
         let (mut client, mut downstream) = duplex(32);
         let (mut upstream, mut target) = duplex(32);
         let mut stats = TransferStats::default();
-        let relay = transfer(&mut downstream, &mut upstream, &mut stats);
+        let relay = transfer(&mut downstream, &mut upstream, &mut stats, 3);
         let exchange = async {
             client.write_all(b"request").await.unwrap();
             client.shutdown().await.unwrap();
@@ -70,7 +86,9 @@ async fn cancellation_preserves_partial_transfer_counts() {
             assert_eq!(&bytes, b"reply");
         };
         tokio::select! {
-            result = transfer(&mut downstream, &mut upstream, &mut stats) => panic!("relay ended unexpectedly: {result:?}"),
+            result = transfer(&mut downstream, &mut upstream, &mut stats, 3) => {
+                panic!("relay ended unexpectedly: {result:?}")
+            },
             () = exchange => {},
         }
         assert_eq!(stats.client_to_target, 7);

@@ -67,7 +67,7 @@ async fn reload_transaction_and_busy_admission() {
             assert!(second.udp_enabled);
             assert!(Arc::ptr_eq(&original.static_config, &second.static_config));
             assert!(second.static_config.optimize.io.enabled);
-            assert_eq!(second.static_config.optimize.io.buffer_size, Some(131072));
+            assert_eq!(second.static_config.optimize.io.buffer_size, 131072);
             assert_eq!(second.static_config.optimize.io.queue_size, Some(10_000));
             let key = |snapshot: &RuntimeConfig| {
                 snapshot

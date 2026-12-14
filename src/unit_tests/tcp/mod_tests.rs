@@ -22,7 +22,7 @@ async fn service<S: Service>(optimize: bool) -> S {
     S::start(
         &IoOptimizeConfig {
             enabled: optimize,
-            buffer_size: optimize.then_some(16 * 1024),
+            buffer_size: 16 * 1024,
             queue_size: optimize.then_some(10_000),
         },
         2,
@@ -31,12 +31,11 @@ async fn service<S: Service>(optimize: bool) -> S {
     .unwrap()
 }
 
-#[cfg(any(target_os = "linux", windows))]
 #[tokio::test]
-async fn optimized_backend_rejects_missing_or_invalid_settings() {
-    async fn check<S: Service>(buffer_size: Option<u32>, queue_size: Option<u32>, max_connections: u32) {
+async fn tcp_backends_reject_invalid_settings() {
+    async fn check<S: Service>(enabled: bool, buffer_size: u32, queue_size: Option<u32>, max_connections: u32) {
         let config = IoOptimizeConfig {
-            enabled: true,
+            enabled,
             buffer_size,
             queue_size,
         };
@@ -45,22 +44,23 @@ async fn optimized_backend_rejects_missing_or_invalid_settings() {
         );
     }
 
-    for buffer_size in [None, Some(0), Some(i32::MAX as u32 + 1)] {
-        #[cfg(target_os = "linux")]
-        check::<TokioService>(buffer_size, None, 1).await;
+    for buffer_size in [0, i32::MAX as u32 + 1] {
+        check::<TokioService>(false, buffer_size, None, 1).await;
+        #[cfg(not(windows))]
+        check::<TokioService>(true, buffer_size, None, 1).await;
         #[cfg(windows)]
-        check::<RioService>(buffer_size, Some(10_000), 1).await;
+        check::<RioService>(true, buffer_size, Some(10_000), 1).await;
     }
     #[cfg(windows)]
     {
         use windows_sys::Win32::Networking::WinSock::RIO_MAX_CQ_SIZE;
 
         for queue_size in [None, Some(0), Some(RIO_MAX_CQ_SIZE + 1)] {
-            check::<RioService>(Some(16 * 1024), queue_size, 1).await;
+            check::<RioService>(true, 16 * 1024, queue_size, 1).await;
         }
-        check::<RioService>(Some(16 * 1024), Some(10_000), 0).await;
+        check::<RioService>(true, 16 * 1024, Some(10_000), 0).await;
         if let Ok(limit) = u32::try_from(tokio::sync::Semaphore::MAX_PERMITS + 1) {
-            check::<RioService>(Some(16 * 1024), Some(10_000), limit).await;
+            check::<RioService>(true, 16 * 1024, Some(10_000), limit).await;
         }
     }
 }

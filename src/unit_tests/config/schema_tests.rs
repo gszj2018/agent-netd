@@ -52,6 +52,7 @@ fn requires_all_non_optional_config_fields() {
             &["optimize"],
             &["optimize", "io"],
             &["optimize", "io", "enabled"],
+            &["optimize", "io", "buffer_size"],
         ],
     );
     let mut policy = sample_policy();
@@ -124,9 +125,11 @@ fn rejects_invalid_optimization_values() {
         "io: {enabled: invalid, buffer_size: 65536}",
         "io: {enabled: true, buffer_size: invalid}",
         "io: {enabled: true, buffer_size: -1}",
-        "io: {enabled: true, queue_size: invalid}",
-        "io: {enabled: true, queue_size: -1}",
-        "io: {enabled: true, queue_size: 4294967296}",
+        "io: {enabled: false}",
+        "io: {enabled: false, buffer_size: null}",
+        "io: {enabled: true, buffer_size: 65536, queue_size: invalid}",
+        "io: {enabled: true, buffer_size: 65536, queue_size: -1}",
+        "io: {enabled: true, buffer_size: 65536, queue_size: 4294967296}",
         "io: {enabled: true, buffer_size: 65536, unknown: 1}",
         "io: {enabled: true, buffer_size: 65536}\nunknown: false",
         "io: {enabled: true, enabled: false, buffer_size: 65536}",

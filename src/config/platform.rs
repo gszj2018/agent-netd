@@ -1,32 +1,21 @@
 //! Platform-specific configuration validation and resource limits.
 
-#[cfg(any(target_os = "linux", windows))]
-use crate::error::Error;
-use crate::error::Result;
+use crate::error::{Error, Result};
 
 use super::runtime::IoOptimizeConfig;
 
 pub(super) fn check_io_optimization(config: &IoOptimizeConfig, max_connections: u32) -> Result<()> {
-    #[cfg(target_os = "linux")]
-    if config.enabled {
-        buffer_size(config)?;
-    }
     #[cfg(windows)]
     if config.enabled {
-        rio_settings(config, max_connections)?;
+        return rio_settings(config, max_connections).map(|_| ());
     }
     #[cfg(not(windows))]
     let _ = max_connections;
-    #[cfg(not(any(target_os = "linux", windows)))]
-    let _ = config;
-    Ok(())
+    buffer_size(config).map(|_| ())
 }
 
-#[cfg(any(target_os = "linux", windows))]
 pub(crate) fn buffer_size(config: &IoOptimizeConfig) -> Result<u32> {
-    let size = config
-        .buffer_size
-        .ok_or(Error::Config("enabled I/O optimization requires buffer_size"))?;
+    let size = config.buffer_size;
     if !(1..=i32::MAX as u32).contains(&size) {
         return Err(Error::Config(
             "I/O buffer size must be positive and fit in a signed 32-bit integer",

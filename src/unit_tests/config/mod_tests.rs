@@ -112,16 +112,11 @@ fn optimization_configuration_validates_and_preserves_values() {
             main["optimize"]["io"]["buffer_size"] = buffer_size.into();
             let config = compile_config(&main, &sample_policy(), EMPTY_CREDENTIALS).unwrap();
             assert_eq!(config.static_config.optimize.io.enabled, enabled);
-            assert_eq!(config.static_config.optimize.io.buffer_size, Some(buffer_size));
+            assert_eq!(config.static_config.optimize.io.buffer_size, buffer_size);
         }
         for buffer_size in [0u32, i32::MAX as u32 + 1] {
             main["optimize"]["io"]["buffer_size"] = buffer_size.into();
-            let result = compile_config(&main, &sample_policy(), EMPTY_CREDENTIALS);
-            if enabled && cfg!(any(target_os = "linux", windows)) {
-                assert!(result.is_err());
-            } else {
-                assert_eq!(result.unwrap().static_config.optimize.io.buffer_size, Some(buffer_size));
-            }
+            assert!(compile_config(&main, &sample_policy(), EMPTY_CREDENTIALS).is_err());
         }
         main["optimize"]["io"]["buffer_size"] = 131072.into();
         #[cfg(windows)]
@@ -157,40 +152,22 @@ fn optimization_configuration_validates_and_preserves_values() {
 }
 
 #[test]
-fn optimization_capacity_requirements_follow_platform_and_enabled_state() {
+fn queue_size_is_required_only_for_enabled_rio() {
     for enabled in [false, true] {
-        for buffer_size in [None, Some(131072u32)] {
-            for queue_size in [None, Some(4096u32)] {
-                for absent_as_null in [false, true] {
-                    let mut main = sample_config();
-                    main["optimize"]["io"]["enabled"] = enabled.into();
-                    let io = main["optimize"]["io"].as_mapping_mut().unwrap();
-                    for (field, size) in [("buffer_size", buffer_size), ("queue_size", queue_size)] {
-                        match size {
-                            Some(size) => {
-                                io.insert(field.into(), size.into());
-                            }
-                            None if absent_as_null => {
-                                io.insert(field.into(), Value::Null);
-                            }
-                            None => {
-                                io.remove(field);
-                            }
-                        }
-                    }
-                    let valid = !enabled
-                        || ((!cfg!(any(target_os = "linux", windows)) || buffer_size.is_some())
-                            && (!cfg!(windows) || queue_size.is_some()));
-                    let result = compile_config(&main, &sample_policy(), EMPTY_CREDENTIALS);
-                    if valid {
-                        let config = result.unwrap();
-                        assert_eq!(config.static_config.optimize.io.enabled, enabled);
-                        assert_eq!(config.static_config.optimize.io.buffer_size, buffer_size);
-                        assert_eq!(config.static_config.optimize.io.queue_size, queue_size);
-                    } else {
-                        assert!(result.is_err());
-                    }
-                }
+        for absent_as_null in [false, true] {
+            let mut main = sample_config();
+            let io = &mut main["optimize"]["io"];
+            io["enabled"] = enabled.into();
+            if absent_as_null {
+                io["queue_size"] = Value::Null;
+            } else {
+                io.as_mapping_mut().unwrap().remove("queue_size");
+            }
+            let result = compile_config(&main, &sample_policy(), EMPTY_CREDENTIALS);
+            if cfg!(windows) && enabled {
+                assert!(result.is_err());
+            } else {
+                assert_eq!(result.unwrap().static_config.optimize.io.queue_size, None);
             }
         }
     }
