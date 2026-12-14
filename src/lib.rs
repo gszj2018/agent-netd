@@ -3,6 +3,7 @@
 pub mod acl;
 mod app;
 pub mod audit;
+mod benchmark;
 mod cli;
 pub mod config;
 pub mod destination;

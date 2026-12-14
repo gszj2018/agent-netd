@@ -1,10 +1,12 @@
-use std::{net::SocketAddr, path::PathBuf, process::ExitCode};
+use std::{net::SocketAddr, num::NonZeroUsize, path::PathBuf, process::ExitCode};
 
 use clap::{Args, Parser, Subcommand};
 
 use crate::{
     app,
+    benchmark::{self, Mode},
     config::load_config,
+    destination::Destination,
     diagnostics,
     error::{Error, Result},
     rpc::{self, RpcEndpoint},
@@ -43,6 +45,46 @@ enum Command {
         #[command(flatten)]
         rpc: RpcOptions,
     },
+    /// Listen for one TCP benchmark connection at a time and verify incoming data.
+    BenchServer {
+        #[arg(long, value_name = "ADDRESS")]
+        listen: SocketAddr,
+        #[command(flatten)]
+        options: BenchmarkOptions,
+    },
+    /// Connect to a TCP benchmark server directly or via SOCKS5 and verify incoming data.
+    BenchClient {
+        #[arg(long, value_name = "ADDRESS", value_parser = Destination::parse_endpoint)]
+        target: Destination,
+        /// Use a SOCKS5 proxy without authentication.
+        #[arg(long, value_name = "ADDRESS", value_parser = parse_proxy)]
+        socks5: Option<SocketAddr>,
+        #[command(flatten)]
+        options: BenchmarkOptions,
+    },
+}
+
+#[derive(Args, Debug)]
+struct BenchmarkOptions {
+    /// Continuously send blocks of 1 to 16777216 bytes (default: receive only).
+    #[arg(long, value_name = "BYTES", value_parser = parse_block_size)]
+    send: Option<NonZeroUsize>,
+}
+
+fn parse_block_size(value: &str) -> std::result::Result<NonZeroUsize, &'static str> {
+    value
+        .parse::<NonZeroUsize>()
+        .ok()
+        .filter(|size| size.get() <= 16 * 1024 * 1024)
+        .ok_or("block size must be between 1 and 16777216 bytes")
+}
+
+fn parse_proxy(value: &str) -> std::result::Result<SocketAddr, &'static str> {
+    value
+        .parse::<SocketAddr>()
+        .ok()
+        .filter(|addr| addr.port() != 0)
+        .ok_or("expected a SOCKS5 IP address and a nonzero port")
 }
 
 #[derive(Args, Debug)]
@@ -98,6 +140,12 @@ impl RpcOptions {
 impl Cli {
     fn execute(self) -> Result<()> {
         match self.command {
+            Command::BenchServer { listen, options } => benchmark::run(Mode::Server(listen), options.send),
+            Command::BenchClient {
+                target,
+                socks5,
+                options,
+            } => benchmark::run(Mode::Client { target, socks5 }, options.send),
             Command::Check { config } => {
                 let candidate = load_config(&config)?;
                 candidate.check_ca_required()?;

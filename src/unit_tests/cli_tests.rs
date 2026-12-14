@@ -60,6 +60,55 @@ fn parser_enforces_command_arguments() {
 }
 
 #[test]
+fn benchmark_endpoints_and_send_sizes() {
+    let cli = Cli::try_parse_from(["agent-netd", "bench-server", "--listen", "[::1]:0"]).unwrap();
+    let Command::BenchServer { listen, options } = cli.command else {
+        panic!("expected benchmark server");
+    };
+    assert_eq!(listen, "[::1]:0".parse().unwrap());
+    assert!(options.send.is_none());
+
+    for size in ["1", "16777216"] {
+        let cli = Cli::try_parse_from([
+            "agent-netd",
+            "bench-client",
+            "--target",
+            "Bench.example:9000",
+            "--socks5",
+            "127.0.0.1:1080",
+            "--send",
+            size,
+        ])
+        .unwrap();
+        let Command::BenchClient {
+            target,
+            socks5,
+            options,
+        } = cli.command
+        else {
+            panic!("expected benchmark client");
+        };
+        assert_eq!(target, Destination::parse_endpoint("bench.example:9000").unwrap());
+        assert_eq!(socks5, Some("127.0.0.1:1080".parse().unwrap()));
+        assert_eq!(options.send, Some(size.parse().unwrap()));
+    }
+    for args in [
+        vec!["bench-server"],
+        vec!["bench-client"],
+        vec!["bench-client", "--target", "localhost:0"],
+        vec!["bench-client", "--target", "localhost:9000", "--socks5", "127.0.0.1:0"],
+        vec!["bench-server", "--listen", "127.0.0.1:0", "--send"],
+        vec!["bench-server", "--listen", "127.0.0.1:0", "--send", "0"],
+        vec!["bench-client", "--target", "localhost:9000", "--send", "16777217"],
+    ] {
+        assert!(
+            Cli::try_parse_from(std::iter::once("agent-netd").chain(args.iter().copied())).is_err(),
+            "{args:?}"
+        );
+    }
+}
+
+#[test]
 fn rpc_modes_and_required_reload_endpoint() {
     let cli = Cli::try_parse_from(["agent-netd", "serve", "--config", "config.yaml"]).unwrap();
     let Command::Serve { rpc, rpc_systemd, .. } = cli.command else {
