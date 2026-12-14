@@ -51,6 +51,7 @@ impl Connection {
         ticket: Ticket,
     ) -> io::Result<(Self, RioStream)> {
         let resources = (|| {
+            socket.set_tcp_nodelay(true)?;
             let local = local_addr(&socket)?;
             let peer = peer_addr(&socket)?;
             let read = RegisteredBuffer::new(api, client.buffer_size)?;

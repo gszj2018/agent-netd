@@ -88,7 +88,9 @@ impl Listener for TcpListener {
     }
 
     async fn accept(&mut self) -> io::Result<(Self::Stream, SocketAddr)> {
-        TcpListener::accept(self).await
+        let (stream, peer) = TcpListener::accept(self).await?;
+        stream.set_nodelay(true)?;
+        Ok((stream, peer))
     }
 }
 
@@ -145,7 +147,9 @@ impl Connector for TokioConnector {
     type Stream = TcpStream;
 
     async fn connect<A: ToSocketAddrs + Send>(&self, address: A) -> io::Result<Self::Stream> {
-        TcpStream::connect(address).await
+        let stream = TcpStream::connect(address).await?;
+        stream.set_nodelay(true)?;
+        Ok(stream)
     }
 }
 
