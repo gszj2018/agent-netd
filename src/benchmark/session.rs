@@ -1,6 +1,8 @@
 use std::{
     io::{self, Write},
+    net::SocketAddr,
     num::NonZeroUsize,
+    sync::Arc,
     time::Duration,
 };
 
@@ -19,30 +21,29 @@ mod tests;
 const RECEIVE_SIZE: usize = 1024 * 1024;
 const REPORT_INTERVAL: Duration = Duration::from_secs(1);
 
+#[derive(Clone)]
 pub(super) struct Benchmark {
     send: Option<NonZeroUsize>,
-    pattern: Pattern,
-    buffer: Vec<u8>,
-    meter: Meter,
+    pattern: Arc<Pattern>,
 }
 
 impl Benchmark {
     pub(super) fn new(send: Option<NonZeroUsize>) -> Self {
         Self {
             send,
-            pattern: Pattern::new(RECEIVE_SIZE.max(send.map_or(0, NonZeroUsize::get))),
-            buffer: vec![0; RECEIVE_SIZE],
-            meter: Meter::new(),
+            pattern: Arc::new(Pattern::new(RECEIVE_SIZE.max(send.map_or(0, NonZeroUsize::get)))),
         }
     }
 
-    pub(super) fn reset_meter(&mut self) {
-        self.meter = Meter::new();
-    }
-
-    pub(super) async fn transfer(&mut self, mut stream: TcpStream) -> io::Result<()> {
-        self.reset_meter();
-        let mut timer = time::interval_at(self.meter.start + REPORT_INTERVAL, REPORT_INTERVAL);
+    pub(super) async fn transfer(
+        &self,
+        mut stream: TcpStream,
+        peer: Option<SocketAddr>,
+        stop: impl Future<Output = io::Result<()>>,
+    ) -> io::Result<()> {
+        let mut buffer = vec![0; RECEIVE_SIZE];
+        let mut meter = Meter::new(peer);
+        let mut timer = time::interval_at(meter.start + REPORT_INTERVAL, REPORT_INTERVAL);
         timer.set_missed_tick_behavior(MissedTickBehavior::Skip);
         let (mut reader, mut writer) = stream.split();
         let pattern = &self.pattern;
@@ -57,37 +58,40 @@ impl Benchmark {
             }
         };
         // Keep partially written blocks alive across reads and reporting ticks.
-        tokio::pin!(send);
+        tokio::pin!(send, stop);
         loop {
             tokio::select! {
                 result = &mut send => return result,
-                _ = timer.tick() => self.meter.report(Instant::now(), io::stdout().lock())?,
-                result = reader.read(&mut self.buffer) => {
+                result = &mut stop => {
+                    result?;
+                    break;
+                }
+                _ = timer.tick() => meter.report(Instant::now(), io::stdout().lock())?,
+                result = reader.read(&mut buffer) => {
                     let length = result?;
                     if length == 0 {
-                        return self.meter.report(Instant::now(), io::stdout().lock());
+                        break;
                     }
-                    pattern.verify(self.meter.total, &self.buffer[..length])?;
-                    self.meter.total += length as u64;
+                    pattern.verify(meter.total, &buffer[..length])?;
+                    meter.total += length as u64;
                 }
             }
         }
-    }
-
-    pub(super) fn report(&mut self) -> io::Result<()> {
-        self.meter.report(Instant::now(), io::stdout().lock())
+        meter.report(Instant::now(), io::stdout().lock())
     }
 }
 
 struct Meter {
+    peer: Option<SocketAddr>,
     start: Instant,
     reported: u64,
     total: u64,
 }
 
 impl Meter {
-    fn new() -> Self {
+    fn new(peer: Option<SocketAddr>) -> Self {
         Self {
+            peer,
             start: Instant::now(),
             reported: 0,
             total: 0,
@@ -101,6 +105,9 @@ impl Meter {
             return Ok(());
         }
         let rate = (self.total - self.reported) as f64 / elapsed.max(Duration::from_nanos(1)).as_secs_f64();
+        if let Some(peer) = self.peer {
+            write!(output, "[{peer}] ").map_err(io::Error::other)?;
+        }
         writeln!(
             output,
             "RX: {:.2} MiB/s   {:.3} Gbit/s   total: {:.2} GiB",

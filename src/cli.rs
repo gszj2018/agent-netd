@@ -45,7 +45,7 @@ enum Command {
         #[command(flatten)]
         rpc: RpcOptions,
     },
-    /// Listen for one TCP benchmark connection at a time and verify incoming data.
+    /// Accept concurrent TCP benchmark connections and verify incoming data.
     BenchServer {
         #[arg(long, value_name = "ADDRESS")]
         listen: SocketAddr,

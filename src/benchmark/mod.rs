@@ -5,6 +5,8 @@ use std::{io, net::SocketAddr, num::NonZeroUsize};
 use tokio::{
     net::{TcpListener, TcpStream},
     runtime, signal,
+    sync::watch,
+    task::JoinSet,
 };
 
 use crate::{
@@ -36,13 +38,21 @@ pub(super) fn run(mode: Mode, send: Option<NonZeroUsize>) -> Result<()> {
             source,
         })?;
     let result = runtime.block_on(async {
-        let mut benchmark = Benchmark::new(send);
-        tokio::select! {
-            result = shutdown() => {
-                result?;
-                benchmark.report()
+        let benchmark = Benchmark::new(send);
+        match mode {
+            Mode::Server(address) => serve(address, benchmark).await,
+            Mode::Client { target, socks5 } => {
+                let stop = shutdown();
+                tokio::pin!(stop);
+                let stream = tokio::select! {
+                    result = &mut stop => return result,
+                    result = connect(target, socks5) => result?,
+                };
+                eprintln!("Benchmark connection established");
+                benchmark.transfer(stream, None, stop).await?;
+                eprintln!("Connection closed");
+                Ok(())
             }
-            result = execute(mode, &mut benchmark) => result,
         }
     });
     // A cancelled direct connection may still have a blocking DNS lookup in progress.
@@ -66,44 +76,72 @@ async fn shutdown() -> io::Result<()> {
     signal::ctrl_c().await
 }
 
-async fn execute(mode: Mode, benchmark: &mut Benchmark) -> io::Result<()> {
-    match mode {
-        Mode::Server(address) => {
-            let listener = TcpListener::bind(address).await?;
-            eprintln!("Listening on {}", listener.local_addr()?);
-            loop {
-                let result = async {
-                    let (stream, peer) = listener.accept().await?;
-                    stream.set_nodelay(true)?;
-                    eprintln!("Accepted connection from {peer}");
-                    benchmark.transfer(stream).await
-                }
-                .await;
-                match result {
-                    Ok(()) => {}
-                    // Avoid reporting a disconnected session if shutdown arrives while waiting for the next peer.
-                    Err(error) if is_connection_closed(&error) => benchmark.reset_meter(),
-                    Err(error) => return Err(error),
-                }
-                eprintln!("Connection closed");
+async fn serve(address: SocketAddr, benchmark: Benchmark) -> io::Result<()> {
+    let listener = TcpListener::bind(address).await?;
+    let mut sessions = JoinSet::<io::Result<()>>::new();
+    let (stop, _) = watch::channel(());
+    let signal = shutdown();
+    tokio::pin!(signal);
+    eprintln!("Listening on {}", listener.local_addr()?);
+    loop {
+        let accepted = tokio::select! {
+            result = &mut signal => {
+                result?;
+                break;
             }
-        }
-        Mode::Client { target, socks5 } => {
-            let mut stream = match socks5 {
-                Some(proxy) => TcpStream::connect(proxy).await?,
-                None => match &target.host {
-                    Host::Ip(ip) => TcpStream::connect((*ip, target.port.get())).await?,
-                    Host::Domain(name) => TcpStream::connect((name.as_str(), target.port.get())).await?,
-                },
-            };
+            Some(result) = sessions.join_next(), if !sessions.is_empty() => {
+                result??;
+                continue;
+            }
+            result = listener.accept() => result,
+        };
+        let (stream, peer) = match accepted.and_then(|(stream, peer)| {
             stream.set_nodelay(true)?;
-            if socks5.is_some() {
-                socks5::handshake(&mut stream, &target).await?;
+            Ok((stream, peer))
+        }) {
+            Ok(connection) => connection,
+            Err(error) if is_connection_closed(&error) => continue,
+            Err(error) => return Err(error),
+        };
+        eprintln!("Accepted connection from {peer}");
+        let benchmark = benchmark.clone();
+        let mut stopped = stop.subscribe();
+        sessions.spawn(async move {
+            let shutdown = async {
+                let _ = stopped.changed().await;
+                Ok(())
+            };
+            if let Err(error) = benchmark.transfer(stream, Some(peer), shutdown).await
+                && !is_connection_closed(&error)
+            {
+                eprintln!("Connection failed: {peer}");
+                return Err(error);
             }
-            eprintln!("Benchmark connection established");
-            benchmark.transfer(stream).await?;
-            eprintln!("Connection closed");
+            eprintln!("Connection closed: {peer}");
             Ok(())
-        }
+        });
     }
+    drop(listener);
+    // Wake even sessions that have not yet polled their shutdown future.
+    drop(stop);
+    let mut result = Ok(());
+    while let Some(joined) = sessions.join_next().await {
+        result = result.and(joined.map_err(io::Error::other).flatten());
+    }
+    result
+}
+
+async fn connect(target: Destination, socks5: Option<SocketAddr>) -> io::Result<TcpStream> {
+    let mut stream = match socks5 {
+        Some(proxy) => TcpStream::connect(proxy).await?,
+        None => match &target.host {
+            Host::Ip(ip) => TcpStream::connect((*ip, target.port.get())).await?,
+            Host::Domain(name) => TcpStream::connect((name.as_str(), target.port.get())).await?,
+        },
+    };
+    stream.set_nodelay(true)?;
+    if socks5.is_some() {
+        socks5::handshake(&mut stream, &target).await?;
+    }
+    Ok(stream)
 }

@@ -14,7 +14,7 @@ fn broken_report_output_is_not_a_peer_disconnect() {
         }
     }
 
-    let mut meter = Meter::new();
+    let mut meter = Meter::new(None);
     meter.total = 1024;
     let error = meter.report(meter.start + REPORT_INTERVAL, BrokenOutput).unwrap_err();
     assert_eq!(error.kind(), io::ErrorKind::Other);
@@ -23,7 +23,7 @@ fn broken_report_output_is_not_a_peer_disconnect() {
 
 #[test]
 fn reports_only_new_bytes_over_actual_window_time() {
-    let mut meter = Meter::new();
+    let mut meter = Meter::new(None);
     let start = meter.start;
     let mut output = Vec::new();
     meter.total = 1 << 30;

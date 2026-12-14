@@ -95,13 +95,37 @@ async fn server_sessions() {
         assert!(server.child.try_wait().unwrap().is_none(), "{}", server.diagnostics());
         sleep(Duration::from_millis(10)).await;
     }
-    stream.shutdown().await.unwrap();
-    tokio::io::copy(&mut stream, &mut tokio::io::sink()).await.unwrap();
+    let first_peer = stream.local_addr().unwrap();
+
+    // A second connection must make progress before the backpressured first connection closes.
+    let mut second = TcpStream::connect(address).await.unwrap();
+    let second_peer = second.local_addr().unwrap();
+    check_stream(&mut second).await;
+    second.write_all(&[0, 0, 0, 0, 1, 0, 0, 0, 2]).await.unwrap();
+    second.shutdown().await.unwrap();
+    tokio::io::copy(&mut second, &mut tokio::io::sink()).await.unwrap();
 
     let mut aborted = TcpStream::connect(address).await.unwrap();
     check_stream(&mut aborted).await;
+    let aborted_peer = aborted.local_addr().unwrap();
     aborted.set_zero_linger().unwrap();
     drop(aborted);
+    let closed = format!("Connection closed: {aborted_peer}");
+    while !server.diagnostics().contains(&closed) {
+        assert!(server.child.try_wait().unwrap().is_none(), "{}", server.diagnostics());
+        sleep(Duration::from_millis(10)).await;
+    }
+
+    // Continue at offset five after both EOF and reset on other connections.
+    stream.write_all(&[0, 0, 0, 2, 0, 0, 0]).await.unwrap();
+    stream.shutdown().await.unwrap();
+    tokio::io::copy(&mut stream, &mut tokio::io::sink()).await.unwrap();
+    let reports = fs::read_to_string(&server.stdout).unwrap();
+    assert!(
+        reports.matches(&format!("[{first_peer}] RX:")).count() >= 2,
+        "{reports}"
+    );
+    assert!(reports.contains(&format!("[{second_peer}] RX:")), "{reports}");
 
     // The same server must restart the pattern after a reset and still reject corrupt data.
     let mut next = TcpStream::connect(address).await.unwrap();
