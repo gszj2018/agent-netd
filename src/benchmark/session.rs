@@ -36,8 +36,12 @@ impl Benchmark {
         }
     }
 
-    pub(super) async fn transfer(&mut self, mut stream: TcpStream) -> io::Result<()> {
+    pub(super) fn reset_meter(&mut self) {
         self.meter = Meter::new();
+    }
+
+    pub(super) async fn transfer(&mut self, mut stream: TcpStream) -> io::Result<()> {
+        self.reset_meter();
         let mut timer = time::interval_at(self.meter.start + REPORT_INTERVAL, REPORT_INTERVAL);
         timer.set_missed_tick_behavior(MissedTickBehavior::Skip);
         let (mut reader, mut writer) = stream.split();
@@ -103,7 +107,8 @@ impl Meter {
             rate / 1_048_576.0,
             rate * 8.0 / 1e9,
             self.total as f64 / 1_073_741_824.0
-        )?;
+        )
+        .map_err(io::Error::other)?;
         self.reported = self.total;
         Ok(())
     }

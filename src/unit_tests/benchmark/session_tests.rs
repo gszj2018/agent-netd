@@ -1,6 +1,27 @@
 use super::*;
 
 #[test]
+fn broken_report_output_is_not_a_peer_disconnect() {
+    struct BrokenOutput;
+
+    impl Write for BrokenOutput {
+        fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+            Err(io::ErrorKind::BrokenPipe.into())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let mut meter = Meter::new();
+    meter.total = 1024;
+    let error = meter.report(meter.start + REPORT_INTERVAL, BrokenOutput).unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::Other);
+    assert_eq!(error.downcast::<io::Error>().unwrap().kind(), io::ErrorKind::BrokenPipe);
+}
+
+#[test]
 fn reports_only_new_bytes_over_actual_window_time() {
     let mut meter = Meter::new();
     let start = meter.start;

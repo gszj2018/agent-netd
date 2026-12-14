@@ -10,6 +10,7 @@ use tokio::{
 use crate::{
     destination::{Destination, Host},
     error::{Error, Result},
+    relay::is_connection_closed,
 };
 
 use self::session::Benchmark;
@@ -71,10 +72,19 @@ async fn execute(mode: Mode, benchmark: &mut Benchmark) -> io::Result<()> {
             let listener = TcpListener::bind(address).await?;
             eprintln!("Listening on {}", listener.local_addr()?);
             loop {
-                let (stream, peer) = listener.accept().await?;
-                stream.set_nodelay(true)?;
-                eprintln!("Accepted connection from {peer}");
-                benchmark.transfer(stream).await?;
+                let result = async {
+                    let (stream, peer) = listener.accept().await?;
+                    stream.set_nodelay(true)?;
+                    eprintln!("Accepted connection from {peer}");
+                    benchmark.transfer(stream).await
+                }
+                .await;
+                match result {
+                    Ok(()) => {}
+                    // Avoid reporting a disconnected session if shutdown arrives while waiting for the next peer.
+                    Err(error) if is_connection_closed(&error) => benchmark.reset_meter(),
+                    Err(error) => return Err(error),
+                }
                 eprintln!("Connection closed");
             }
         }

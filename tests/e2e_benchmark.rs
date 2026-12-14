@@ -98,6 +98,12 @@ async fn server_sessions() {
     stream.shutdown().await.unwrap();
     tokio::io::copy(&mut stream, &mut tokio::io::sink()).await.unwrap();
 
+    let mut aborted = TcpStream::connect(address).await.unwrap();
+    check_stream(&mut aborted).await;
+    aborted.set_zero_linger().unwrap();
+    drop(aborted);
+
+    // The same server must restart the pattern after a reset and still reject corrupt data.
     let mut next = TcpStream::connect(address).await.unwrap();
     check_stream(&mut next).await;
     next.write_all(&[0, 0, 0, 0, 2]).await.unwrap();
@@ -116,6 +122,15 @@ async fn direct_client() {
     tokio::io::copy(&mut stream, &mut tokio::io::sink()).await.unwrap();
     assert!(client.wait().await.success(), "{}", client.diagnostics());
     assert!(fs::read_to_string(&client.stdout).unwrap().contains("Gbit/s"));
+
+    let mut client = Benchmark::start(&["bench-client", "--target", &address, "--send", "4099"]);
+    let (mut stream, _) = listener.accept().await.unwrap();
+    // Wait for payload so the reset tests transfer, not connection establishment.
+    check_stream(&mut stream).await;
+    stream.set_zero_linger().unwrap();
+    drop(stream);
+    assert_eq!(client.wait().await.code(), Some(1), "{}", client.diagnostics());
+    assert!(client.diagnostics().contains("could not run TCP benchmark"));
 }
 
 async fn proxied_client() {
