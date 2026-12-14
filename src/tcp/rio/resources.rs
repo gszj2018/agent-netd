@@ -14,13 +14,13 @@ use windows_sys::{
     Win32::{
         Foundation::{ERROR_CONNECTION_REFUSED, INVALID_HANDLE_VALUE, WAIT_TIMEOUT},
         Networking::WinSock::{
-            LPFN_ACCEPTEX, LPFN_CONNECTEX, RIO_BUF, RIO_BUFFERID, RIO_CORRUPT_CQ, RIO_CQ, RIO_EXTENSION_FUNCTION_TABLE,
-            RIO_IOCP_COMPLETION, RIO_NOTIFICATION_COMPLETION, RIO_NOTIFICATION_COMPLETION_0,
-            RIO_NOTIFICATION_COMPLETION_0_1, RIO_RQ, RIORESULT, SIO_GET_EXTENSION_FUNCTION_POINTER,
-            SIO_GET_MULTIPLE_EXTENSION_FUNCTION_POINTER, SO_UPDATE_ACCEPT_CONTEXT, SO_UPDATE_CONNECT_CONTEXT,
-            SOCKADDR_STORAGE, SOCKET, SOCKET_ERROR, SOL_SOCKET, WSA_IO_INCOMPLETE, WSA_IO_PENDING, WSAECONNREFUSED,
-            WSAEINVAL, WSAENOTSOCK, WSAEOPNOTSUPP, WSAGetLastError, WSAGetOverlappedResult, WSAID_ACCEPTEX,
-            WSAID_CONNECTEX, WSAID_MULTIPLE_RIO, WSAIoctl, setsockopt,
+            LPFN_ACCEPTEX, LPFN_CONNECTEX, LPFN_RIODEREGISTERBUFFER, LPFN_RIORECEIVE, LPFN_RIOSEND, RIO_BUF,
+            RIO_BUFFERID, RIO_CORRUPT_CQ, RIO_CQ, RIO_EXTENSION_FUNCTION_TABLE, RIO_IOCP_COMPLETION,
+            RIO_NOTIFICATION_COMPLETION, RIO_NOTIFICATION_COMPLETION_0, RIO_NOTIFICATION_COMPLETION_0_1, RIO_RQ,
+            RIORESULT, SIO_GET_EXTENSION_FUNCTION_POINTER, SIO_GET_MULTIPLE_EXTENSION_FUNCTION_POINTER,
+            SO_UPDATE_ACCEPT_CONTEXT, SO_UPDATE_CONNECT_CONTEXT, SOCKADDR_STORAGE, SOCKET, SOCKET_ERROR, SOL_SOCKET,
+            WSA_IO_INCOMPLETE, WSA_IO_PENDING, WSAECONNREFUSED, WSAEINVAL, WSAENOTSOCK, WSAEOPNOTSUPP, WSAGetLastError,
+            WSAGetOverlappedResult, WSAID_ACCEPTEX, WSAID_CONNECTEX, WSAID_MULTIPLE_RIO, WSAIoctl, setsockopt,
         },
         System::IO::{CreateIoCompletionPort, GetQueuedCompletionStatus, OVERLAPPED, PostQueuedCompletionStatus},
     },
@@ -449,16 +449,16 @@ impl CompletionQueue {
         })
     }
 
-    pub(super) fn request_queue(&mut self, socket: &Socket, context: usize) -> io::Result<RIO_RQ> {
+    pub(super) fn request_queue(&mut self, socket: &Socket, context: usize, depth: u32) -> io::Result<RIO_RQ> {
         // Winsock enforces the actual fixed CQ capacity, including queues still closing.
         // SAFETY: Both socket and CQ are live and worker-owned. The context is opaque,
         // never dereferenced. The RQ's lifetime is bounded by the socket.
         let rq = unsafe {
             self.api.0.RIOCreateRequestQueue.unwrap()(
                 socket.as_raw_socket() as SOCKET,
+                depth,
                 1,
-                1,
-                1,
+                depth,
                 1,
                 self.id,
                 self.id,
@@ -475,6 +475,10 @@ impl CompletionQueue {
     pub(super) fn release(&mut self) {
         // The socket has been closed and all submitted RQ completions have been consumed.
         self.live_queues = self.live_queues.checked_sub(1).expect("RIO queue count underflow");
+    }
+
+    pub(super) fn armed(&self) -> bool {
+        self.armed
     }
 
     pub(super) fn arm(&mut self) -> io::Result<()> {
@@ -585,7 +589,9 @@ struct Memory {
 }
 
 pub(super) struct RegisteredBuffer {
-    api: Api,
+    receive: LPFN_RIORECEIVE,
+    send: LPFN_RIOSEND,
+    deregister: LPFN_RIODEREGISTERBUFFER,
     id: RIO_BUFFERID,
     capacity: u32,
     memory: Option<Memory>,
@@ -612,7 +618,9 @@ impl RegisteredBuffer {
             Length: 0,
         }];
         Ok(Self {
-            api,
+            receive: api.0.RIOReceive,
+            send: api.0.RIOSend,
+            deregister: api.0.RIODeregisterBuffer,
             id,
             capacity,
             memory: Some(Memory {
@@ -631,6 +639,27 @@ impl RegisteredBuffer {
     pub(super) fn bytes_mut(&mut self) -> &mut [u8] {
         assert!(!self.pending);
         self.memory.as_mut().unwrap().bytes.as_mut().unwrap()
+    }
+
+    // Closing a socket does not revoke a completed read or an application callback's loan.
+    // Only exclusive ownership of the old slot lets another connection use the registration.
+    pub(super) fn reclaim(&mut self) -> bool {
+        assert!(!self.pending);
+        let memory = self.memory.as_mut().unwrap();
+        if let Some(slot) = &mut self.slot {
+            let Some(slot) = Arc::get_mut(slot) else {
+                return false;
+            };
+            let shared = slot.bytes.get_mut().expect("RIO buffer slot mutex poisoned");
+            assert_ne!(shared.is_some(), memory.bytes.is_some());
+            if memory.bytes.is_none() {
+                memory.bytes = shared.take();
+            }
+            self.slot = None;
+        }
+        memory.descriptor[0].Offset = 0;
+        memory.descriptor[0].Length = 0;
+        true
     }
 
     pub(super) fn share(&mut self) -> Arc<BufferSlot> {
@@ -665,11 +694,7 @@ impl RegisteredBuffer {
         let descriptor = &mut memory.descriptor;
         descriptor[0].Offset = offset;
         descriptor[0].Length = length;
-        let operation = if send {
-            self.api.0.RIOSend.unwrap()
-        } else {
-            self.api.0.RIOReceive.unwrap()
-        };
+        let operation = if send { self.send } else { self.receive }.unwrap();
         // SAFETY: The worker owns the live RQ. The descriptor and memory remain valid and
         // untouched while the operation is outstanding. The context is opaque, not a pointer.
         let accepted = unsafe { operation(rq, descriptor.as_ptr(), 1, 0, context as *const c_void) };
@@ -697,7 +722,7 @@ impl Drop for RegisteredBuffer {
         } else {
             // SAFETY: No submitted request still refers to the registration. The
             // allocation is still owned by memory, the retained slot or its scoped loan.
-            unsafe { self.api.0.RIODeregisterBuffer.unwrap()(self.id) };
+            unsafe { self.deregister.unwrap()(self.id) };
         }
     }
 }

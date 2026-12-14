@@ -154,7 +154,18 @@ pub struct OptimizeConfig {
 pub struct IoOptimizeConfig {
     pub enabled: bool,
     pub buffer_size: u32,
-    pub queue_size: Option<u32>,
+    pub rio: Option<RioConfig>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RioConfig {
+    pub queue_size: u32,
+    pub max_buffers: u32,
+    pub low_watermark: u32,
+    pub depth: u32,
+    pub batch_size: u32,
+    pub completion_budget: u32,
 }
 
 impl OptimizeConfig {

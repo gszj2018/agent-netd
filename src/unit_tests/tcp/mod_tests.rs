@@ -1,4 +1,4 @@
-use crate::unit_test_kit::support::expect_protocol_bytes;
+use crate::unit_test_kit::support::{expect_protocol_bytes, io_config};
 
 #[cfg(windows)]
 use super::RioService;
@@ -19,48 +19,53 @@ use tokio::{
 };
 
 async fn service<S: Service>(optimize: bool) -> S {
-    S::start(
-        &IoOptimizeConfig {
-            enabled: optimize,
-            buffer_size: 16 * 1024,
-            queue_size: optimize.then_some(10_000),
-        },
-        2,
-    )
-    .await
-    .unwrap()
+    S::start(&io_config(optimize, 16 * 1024), 2).await.unwrap()
 }
 
 #[tokio::test]
 async fn tcp_backends_reject_invalid_settings() {
-    async fn check<S: Service>(enabled: bool, buffer_size: u32, queue_size: Option<u32>, max_connections: u32) {
-        let config = IoOptimizeConfig {
-            enabled,
-            buffer_size,
-            queue_size,
-        };
+    async fn check<S: Service>(config: IoOptimizeConfig, max_connections: u32) {
         assert!(
             matches!(S::start(&config, max_connections).await, Err(error) if error.kind() == io::ErrorKind::InvalidInput)
         );
     }
 
     for buffer_size in [0, i32::MAX as u32 + 1] {
-        check::<TokioService>(false, buffer_size, None, 1).await;
+        check::<TokioService>(io_config(false, buffer_size), 1).await;
         #[cfg(not(windows))]
-        check::<TokioService>(true, buffer_size, None, 1).await;
+        check::<TokioService>(io_config(true, buffer_size), 1).await;
         #[cfg(windows)]
-        check::<RioService>(true, buffer_size, Some(10_000), 1).await;
+        check::<RioService>(io_config(true, buffer_size), 1).await;
     }
     #[cfg(windows)]
     {
         use windows_sys::Win32::Networking::WinSock::RIO_MAX_CQ_SIZE;
 
-        for queue_size in [None, Some(0), Some(RIO_MAX_CQ_SIZE + 1)] {
-            check::<RioService>(true, 16 * 1024, queue_size, 1).await;
+        let config = || io_config(true, 16 * 1024);
+        for queue_size in [0, RIO_MAX_CQ_SIZE + 1] {
+            let mut invalid = config();
+            invalid.rio.as_mut().unwrap().queue_size = queue_size;
+            check::<RioService>(invalid, 1).await;
         }
-        check::<RioService>(true, 16 * 1024, Some(10_000), 0).await;
+        for (max_buffers, low_watermark) in [(3, 0), (8, 9)] {
+            let mut invalid = config();
+            let settings = invalid.rio.as_mut().unwrap();
+            settings.max_buffers = max_buffers;
+            settings.low_watermark = low_watermark;
+            check::<RioService>(invalid, 1).await;
+        }
+        let mut invalid = config();
+        invalid.rio.as_mut().unwrap().depth = 0;
+        check::<RioService>(invalid, 1).await;
+        let mut missing = config();
+        missing.rio = None;
+        check::<RioService>(missing, 1).await;
+        let mut invalid = config();
+        invalid.rio.as_mut().unwrap().completion_budget = 0;
+        check::<RioService>(invalid, 1).await;
+        check::<RioService>(config(), 0).await;
         if let Ok(limit) = u32::try_from(tokio::sync::Semaphore::MAX_PERMITS + 1) {
-            check::<RioService>(true, 16 * 1024, Some(10_000), limit).await;
+            check::<RioService>(config(), limit).await;
         }
     }
 }

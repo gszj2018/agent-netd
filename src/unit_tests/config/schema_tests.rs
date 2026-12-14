@@ -127,15 +127,21 @@ fn rejects_invalid_optimization_values() {
         "io: {enabled: true, buffer_size: -1}",
         "io: {enabled: false}",
         "io: {enabled: false, buffer_size: null}",
-        "io: {enabled: true, buffer_size: 65536, queue_size: invalid}",
-        "io: {enabled: true, buffer_size: 65536, queue_size: -1}",
-        "io: {enabled: true, buffer_size: 65536, queue_size: 4294967296}",
+        "io: {enabled: true, buffer_size: 65536, rio: invalid}",
         "io: {enabled: true, buffer_size: 65536, unknown: 1}",
         "io: {enabled: true, buffer_size: 65536}\nunknown: false",
         "io: {enabled: true, enabled: false, buffer_size: 65536}",
     ] {
         assert!(matches!(
             parse::<OptimizeConfig>(invalid, FileRole::MainConfig),
+            Err(Error::Yaml { .. })
+        ));
+    }
+    for (field, value) in [("queue_size", "invalid".into()), ("unknown", 1.into())] {
+        let mut main = sample_config();
+        main["optimize"]["io"]["rio"][field] = value;
+        assert!(matches!(
+            parse::<ConfigFile>(&yaml_serde::to_string(&main).unwrap(), FileRole::MainConfig),
             Err(Error::Yaml { .. })
         ));
     }

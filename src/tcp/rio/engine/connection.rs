@@ -13,14 +13,23 @@ use std::{
 use socket2::Socket;
 use windows_sys::Win32::Networking::WinSock::{RIO_RQ, RIORESULT};
 
-use super::super::{
-    control::{Client, Lease, Ticket, stopped_error},
-    resources::{Api, CompletionQueue, RegisteredBuffer, invalid_completion, local_addr, peer_addr},
-    stream::{IoState, Prefix, RioStream},
+use super::{
+    super::{
+        control::{Client, Lease, Ticket, stopped_error},
+        resources::{CompletionQueue, RegisteredBuffer, invalid_completion, local_addr, peer_addr},
+        stream::{IoState, Prefix, RioStream},
+    },
+    pool::BufferPool,
 };
 
 const RECEIVE: usize = 1;
 const SEND: usize = 2;
+
+pub(super) enum TransferPrefix {
+    Empty,
+    Bytes(Range<usize>),
+    Eof,
+}
 
 struct SendProgress {
     offset: u32,
@@ -44,7 +53,8 @@ pub(super) struct Connection {
 impl Connection {
     pub(super) fn new(
         cq: &mut CompletionQueue,
-        api: Api,
+        pool: &mut BufferPool,
+        depth: u32,
         id: usize,
         socket: Socket,
         client: &Client,
@@ -54,10 +64,16 @@ impl Connection {
             socket.set_tcp_nodelay(true)?;
             let local = local_addr(&socket)?;
             let peer = peer_addr(&socket)?;
-            let read = RegisteredBuffer::new(api, client.buffer_size)?;
-            let mut write = RegisteredBuffer::new(api, client.buffer_size)?;
+            let pair = pool.connection()?;
+            let queue = match cq.request_queue(&socket, id, depth) {
+                Ok(queue) => queue,
+                Err(error) => {
+                    pool.release(pair);
+                    return Err(error);
+                }
+            };
+            let [read, mut write] = pair;
             let slot = write.share();
-            let queue = cq.request_queue(&socket, id)?;
             Ok::<_, io::Error>((local, peer, read, write, slot, queue))
         })();
         let (local, peer, read, write, slot, queue) = match resources {
@@ -197,26 +213,47 @@ impl Connection {
         Ok(())
     }
 
-    pub(super) fn take_prefix(&mut self) -> io::Result<Prefix> {
+    pub(super) fn prepare_transfer(&mut self) -> io::Result<TransferPrefix> {
         if self.pending() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "RIO stream has outstanding protocol requests",
             ));
         }
-        let prefix = self.shared.take_prefix()?;
-        // The existing RQ stays attached to the connection. Deregister the idle
-        // ordinary buffers; the prefix retains the completed read allocation.
-        self.read = None;
-        self.write = None;
+        let read = self.read.as_mut().unwrap();
+        let prefix = match self.shared.take_prefix()? {
+            Prefix::Empty => TransferPrefix::Empty,
+            Prefix::Eof => TransferPrefix::Eof,
+            Prefix::Bytes { buffer, remaining } => {
+                if remaining.is_empty() || remaining.end > read.capacity() as usize {
+                    return Err(invalid_completion());
+                }
+                drop(buffer);
+                TransferPrefix::Bytes(remaining)
+            }
+        };
+        // The stream relinquished both slots. Leave the pair on the connection until both
+        // sides have passed this check, so a failed handoff can still retire normally.
+        if !read.reclaim() || !self.write.as_mut().unwrap().reclaim() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "RIO stream buffers still in use",
+            ));
+        }
         Ok(prefix)
     }
 
-    pub(super) fn retire(mut self, cq: &mut CompletionQueue) {
+    pub(super) fn take_buffers(&mut self) -> [RegisteredBuffer; 2] {
+        [self.read.take().unwrap(), self.write.take().unwrap()]
+    }
+
+    pub(super) fn retire(mut self, cq: &mut CompletionQueue, pool: &mut BufferPool) {
         assert!(self.finished());
         let ticket = self.ticket.take();
+        let buffers = [self.read.take(), self.write.take()];
         drop(self);
         cq.release();
+        pool.release(buffers.into_iter().flatten());
         // Publish the scope drain only after retiring the connection resources and updating CQ tracking.
         drop(ticket);
     }

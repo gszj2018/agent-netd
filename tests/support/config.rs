@@ -5,7 +5,7 @@ use yaml_serde::Value;
 pub(crate) fn sample_config(policy_file: &Path) -> Value {
     let mut config: Value = yaml_serde::from_str(include_str!("../../configs/config.yaml")).unwrap();
     config["policy"]["file"] = path_value(policy_file);
-    config["optimize"]["io"]["queue_size"] = 10_000.into();
+    config["optimize"]["io"]["rio"]["queue_size"] = 10_000.into();
     config
 }
 

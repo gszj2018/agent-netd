@@ -25,16 +25,47 @@ pub(crate) fn buffer_size(config: &IoOptimizeConfig) -> Result<u32> {
 }
 
 #[cfg(windows)]
-pub(crate) fn rio_settings(config: &IoOptimizeConfig, max_connections: u32) -> Result<(u32, u32)> {
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct RioSettings {
+    pub(crate) buffer_size: u32,
+    pub(crate) queue_size: u32,
+    pub(crate) max_buffers: usize,
+    pub(crate) low_watermark: usize,
+    pub(crate) depth: u32,
+    pub(crate) batch_size: usize,
+    pub(crate) completion_budget: usize,
+}
+
+#[cfg(windows)]
+pub(crate) fn rio_settings(config: &IoOptimizeConfig, max_connections: u32) -> Result<RioSettings> {
+    use windows_sys::Win32::Networking::WinSock::RIO_MAX_CQ_SIZE;
+
     let buffer_size = buffer_size(config)?;
-    let queue_size = config
-        .queue_size
-        .ok_or(Error::Config("enabled RIO optimization requires queue_size"))?;
-    if queue_size == 0 {
-        return Err(Error::Config("I/O queue size must be positive"));
+    let rio = config
+        .rio
+        .as_ref()
+        .ok_or(Error::Config("enabled RIO requires optimize.io.rio"))?;
+    if !(1..=RIO_MAX_CQ_SIZE).contains(&rio.queue_size) {
+        return Err(Error::Config(
+            "optimize.io.rio.queue_size must be in 1..=RIO_MAX_CQ_SIZE",
+        ));
     }
-    if queue_size > windows_sys::Win32::Networking::WinSock::RIO_MAX_CQ_SIZE {
-        return Err(Error::Config("I/O queue size exceeds RIO completion queue capacity"));
+    if rio.max_buffers < 4 {
+        return Err(Error::Config("optimize.io.rio.max_buffers must be at least 4"));
+    }
+    if rio.low_watermark > rio.max_buffers {
+        return Err(Error::Config(
+            "optimize.io.rio.low_watermark must not exceed max_buffers",
+        ));
+    }
+    if !(1..=256).contains(&rio.depth) {
+        return Err(Error::Config("optimize.io.rio.depth must be in 1..=256"));
+    }
+    if !(1..=1024).contains(&rio.batch_size) {
+        return Err(Error::Config("optimize.io.rio.batch_size must be in 1..=1024"));
+    }
+    if !(1..=65536).contains(&rio.completion_budget) {
+        return Err(Error::Config("optimize.io.rio.completion_budget must be in 1..=65536"));
     }
     if max_connections == 0 {
         return Err(Error::Config("RIO connection limit must be positive"));
@@ -42,5 +73,13 @@ pub(crate) fn rio_settings(config: &IoOptimizeConfig, max_connections: u32) -> R
     if max_connections as usize > tokio::sync::Semaphore::MAX_PERMITS {
         return Err(Error::Config("connection limit exceeds RIO semaphore capacity"));
     }
-    Ok((buffer_size, queue_size))
+    Ok(RioSettings {
+        buffer_size,
+        queue_size: rio.queue_size,
+        max_buffers: rio.max_buffers as usize,
+        low_watermark: rio.low_watermark as usize,
+        depth: rio.depth,
+        batch_size: rio.batch_size as usize,
+        completion_budget: rio.completion_budget as usize,
+    })
 }

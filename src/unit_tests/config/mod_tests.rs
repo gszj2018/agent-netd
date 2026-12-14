@@ -108,7 +108,7 @@ fn optimization_configuration_validates_and_preserves_values() {
     for enabled in [true, false] {
         let mut main = sample_config();
         main["optimize"]["io"]["enabled"] = enabled.into();
-        for buffer_size in [1u32, 65536, 131072, i32::MAX as u32] {
+        for buffer_size in [1u32, 65536, i32::MAX as u32] {
             main["optimize"]["io"]["buffer_size"] = buffer_size.into();
             let config = compile_config(&main, &sample_policy(), EMPTY_CREDENTIALS).unwrap();
             assert_eq!(config.static_config.optimize.io.enabled, enabled);
@@ -118,57 +118,23 @@ fn optimization_configuration_validates_and_preserves_values() {
             main["optimize"]["io"]["buffer_size"] = buffer_size.into();
             assert!(compile_config(&main, &sample_policy(), EMPTY_CREDENTIALS).is_err());
         }
-        main["optimize"]["io"]["buffer_size"] = 131072.into();
-        #[cfg(windows)]
-        let max_queue_size = windows_sys::Win32::Networking::WinSock::RIO_MAX_CQ_SIZE;
-        #[cfg(not(windows))]
-        let max_queue_size = u32::MAX;
-        for queue_size in [1, 4096, 10_000, max_queue_size] {
-            main["optimize"]["io"]["queue_size"] = queue_size.into();
-            let config = compile_config(&main, &sample_policy(), EMPTY_CREDENTIALS).unwrap();
-            assert_eq!(config.static_config.optimize.io.queue_size, Some(queue_size));
-        }
-        main["optimize"]["io"]["queue_size"] = 0.into();
-        let result = compile_config(&main, &sample_policy(), EMPTY_CREDENTIALS);
-        if enabled && cfg!(windows) {
-            assert!(result.is_err());
-        } else {
-            assert_eq!(result.unwrap().static_config.optimize.io.queue_size, Some(0));
-        }
-        #[cfg(windows)]
-        {
-            main["optimize"]["io"]["queue_size"] = (max_queue_size + 1).into();
-            let result = compile_config(&main, &sample_policy(), EMPTY_CREDENTIALS);
-            if enabled {
-                assert!(result.is_err());
-            } else {
-                assert_eq!(
-                    result.unwrap().static_config.optimize.io.queue_size,
-                    Some(max_queue_size + 1)
-                );
-            }
-        }
     }
 }
 
 #[test]
-fn queue_size_is_required_only_for_enabled_rio() {
+fn rio_mapping_is_required_only_for_enabled_windows_optimization() {
     for enabled in [false, true] {
         for absent_as_null in [false, true] {
             let mut main = sample_config();
             let io = &mut main["optimize"]["io"];
             io["enabled"] = enabled.into();
             if absent_as_null {
-                io["queue_size"] = Value::Null;
+                io["rio"] = Value::Null;
             } else {
-                io.as_mapping_mut().unwrap().remove("queue_size");
+                io.as_mapping_mut().unwrap().remove("rio");
             }
             let result = compile_config(&main, &sample_policy(), EMPTY_CREDENTIALS);
-            if cfg!(windows) && enabled {
-                assert!(result.is_err());
-            } else {
-                assert_eq!(result.unwrap().static_config.optimize.io.queue_size, None);
-            }
+            assert_eq!(result.is_err(), cfg!(windows) && enabled);
         }
     }
 }

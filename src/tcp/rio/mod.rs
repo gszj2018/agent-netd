@@ -31,9 +31,9 @@ impl Service for RioService {
     type Session = RioSession;
 
     async fn start(config: &IoOptimizeConfig, max_connections: u32) -> io::Result<Self> {
-        let (buffer_size, queue_size) = platform::rio_settings(config, max_connections)
+        let settings = platform::rio_settings(config, max_connections)
             .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
-        Worker::start(max_connections, buffer_size, queue_size).await.map(Self)
+        Worker::start(max_connections, settings).await.map(Self)
     }
 
     async fn bind(&self, address: SocketAddr) -> io::Result<Self::Listener> {

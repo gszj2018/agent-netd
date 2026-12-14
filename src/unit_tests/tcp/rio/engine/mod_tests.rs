@@ -17,7 +17,7 @@ use tokio::{
 use crate::{
     relay::is_connection_closed,
     tcp::{ProtocolRead, ProtocolWrite, tls::unbuffered::TlsTransport},
-    unit_test_kit::support::expect_protocol_bytes,
+    unit_test_kit::support::{expect_protocol_bytes, rio_settings},
 };
 
 use super::super::{
@@ -26,10 +26,9 @@ use super::super::{
 };
 
 const BUFFER_SIZE: u32 = 16 * 1024;
-const QUEUE_SIZE: u32 = 10_000;
 
 async fn listener_and_worker(slots: u32) -> (RioListener, Worker) {
-    let worker = Worker::start(slots, BUFFER_SIZE, QUEUE_SIZE).await.unwrap();
+    let worker = Worker::start(slots, rio_settings(BUFFER_SIZE)).await.unwrap();
     let listener = worker.client().bind("127.0.0.1:0".parse().unwrap()).await.unwrap();
     (listener, worker)
 }
@@ -46,8 +45,11 @@ async fn socket_pairs(listener: &mut RioListener, service: &Client) -> (TcpStrea
 #[tokio::test]
 async fn rio_transfers_after_protocol_io_and_preserves_half_close() {
     timeout(Duration::from_secs(10), async {
-        let (mut listener, worker) = listener_and_worker(1).await;
+        let mut settings = rio_settings(BUFFER_SIZE);
+        settings.depth = 2;
+        let worker = Worker::start(1, settings).await.unwrap();
         let service = worker.client();
+        let mut listener = service.bind("127.0.0.1:0".parse().unwrap()).await.unwrap();
         let (mut client, mut downstream, mut outbound, mut target) = socket_pairs(&mut listener, &service).await;
         // An abandoned larger read may complete before the exact protocol read.
         // Its unconsumed suffix must be transferred in order, not discarded.
@@ -112,8 +114,9 @@ async fn exchange(
     target: impl AsyncRead + AsyncWrite + Unpin,
     length: usize,
 ) {
-    let request: Vec<u8> = (0..length).map(|i| (i % 251) as u8).collect();
-    let response: Vec<u8> = (0..length).map(|i| (i % 239) as u8).collect();
+    // Distinguish every block, including swaps separated by a multiple of 64 KiB.
+    let request: Vec<u8> = (0u64..).flat_map(u64::to_le_bytes).take(length).collect();
+    let response: Vec<u8> = request.iter().map(|byte| !byte).collect();
     let (mut client_read, mut client_write) = tokio::io::split(client);
     let (mut target_read, mut target_write) = tokio::io::split(target);
     let send_client = async {
@@ -140,8 +143,11 @@ async fn exchange(
 #[tokio::test]
 async fn shared_queue_transfers_concurrent_sessions_with_backpressure() {
     timeout(Duration::from_secs(15), async {
-        let (mut listener, worker) = listener_and_worker(2).await;
+        let mut settings = rio_settings(BUFFER_SIZE);
+        settings.depth = 4;
+        let worker = Worker::start(2, settings).await.unwrap();
         let service = worker.client();
+        let mut listener = service.bind("127.0.0.1:0".parse().unwrap()).await.unwrap();
         let (client_a, downstream_a, outbound_a, target_a) = socket_pairs(&mut listener, &service).await;
         let (client_b, downstream_b, outbound_b, target_b) = socket_pairs(&mut listener, &service).await;
         for socket in [&client_a, &target_a, &client_b, &target_b] {
@@ -171,13 +177,104 @@ async fn shared_queue_transfers_concurrent_sessions_with_backpressure() {
 }
 
 #[tokio::test]
-async fn cancellation_drains_completions_and_releases_session_capacity() {
+async fn busy_queue_allows_new_connections_and_cancellation() {
+    timeout(Duration::from_secs(15), async {
+        let mut settings = rio_settings(BUFFER_SIZE);
+        settings.depth = 4;
+        // The second session can afford full depth but starts below the watermark.
+        settings.max_buffers = 32;
+        settings.low_watermark = 16;
+        settings.batch_size = 2;
+        settings.completion_budget = 3;
+        let worker = Worker::start(2, settings).await.unwrap();
+        let service = worker.client();
+        let mut listener = service.bind("127.0.0.1:0".parse().unwrap()).await.unwrap();
+        let (mut client, downstream, outbound, mut target) = socket_pairs(&mut listener, &service).await;
+        let scope = downstream.scope();
+        let mut active = service.transfer(downstream, outbound).await.unwrap();
+        client.write_all(b"ready").await.unwrap();
+        let mut ready = [0; 5];
+        target.read_exact(&mut ready).await.unwrap();
+        assert_eq!(&ready, b"ready");
+        // A single reverse response must not wait for more completions or a half-close.
+        target.write_all(b"!").await.unwrap();
+        assert_eq!(client.read_u8().await.unwrap(), b'!');
+
+        let traffic = async {
+            let data = [42; 4096];
+            let mut received = [0; 4096];
+            loop {
+                client.write_all(&data).await.unwrap();
+                target.read_exact(&mut received).await.unwrap();
+                assert_eq!(received, data);
+            }
+        };
+        let other = async {
+            let (client, downstream, outbound, target) = socket_pairs(&mut listener, &service).await;
+            let mut transfer = service.transfer(downstream, outbound).await.unwrap();
+            let (outcome, ()) = tokio::join!(transfer.wait(), exchange(client, target, 65537));
+            outcome.result.unwrap();
+        };
+        tokio::select! {
+            _ = traffic => unreachable!(),
+            () = other => {}
+        }
+        active.cancel();
+        active.wait().await.result.unwrap();
+        scope.wait().await;
+        drop((client, target, listener));
+        worker.shutdown().await.unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn failed_handoff_drains_the_second_streams_protocol_receive() {
     timeout(Duration::from_secs(10), async {
         let (mut listener, worker) = listener_and_worker(1).await;
         let service = worker.client();
+        let (client, downstream, mut outbound, mut target) = socket_pairs(&mut listener, &service).await;
+        let scope = downstream.scope();
+        // Keep the receive pending while the write confirms that the worker processed the requests.
+        tokio::select! {
+            biased;
+            result = outbound.receive_byte() => panic!("unexpected input: {result:?}"),
+            () = std::future::ready(()) => {}
+        }
+        outbound.send_segments(&mut [IoSlice::new(b"x")]).await.unwrap();
+        outbound.flush_writes().await.unwrap();
+        assert_eq!(target.read_u8().await.unwrap(), b'x');
+        let mut transfer = service.transfer(downstream, outbound).await.unwrap();
+        let outcome = transfer.wait().await;
+        assert_eq!(outcome.result.unwrap_err().kind(), io::ErrorKind::InvalidInput);
+        scope.wait().await;
+        drop((client, target, listener));
+        worker.shutdown().await.unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn cancellation_drains_completions_and_releases_session_capacity() {
+    timeout(Duration::from_secs(10), async {
+        let mut settings = rio_settings(BUFFER_SIZE);
+        settings.depth = 4;
+        settings.max_buffers = 4;
+        let worker = Worker::start(1, settings).await.unwrap();
+        let service = worker.client();
+        let mut listener = service.bind("127.0.0.1:0".parse().unwrap()).await.unwrap();
         for _ in 0..2 {
             let (mut client, downstream, outbound, mut target) = socket_pairs(&mut listener, &service).await;
             let scope = downstream.scope();
+            // Both pairs are leased. A third connection fails, but handoff needs no more buffers.
+            let extra = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let error = service.connect(&scope, extra.local_addr().unwrap()).await.unwrap_err();
+            assert_eq!(
+                error.raw_os_error(),
+                Some(windows_sys::Win32::Networking::WinSock::WSAENOBUFS)
+            );
             let mut transfer = service.transfer(downstream, outbound).await.unwrap();
             client.write_all(b"partial").await.unwrap();
             client.shutdown().await.unwrap();
@@ -211,8 +308,11 @@ async fn cancellation_drains_completions_and_releases_session_capacity() {
 #[tokio::test]
 async fn connection_closure_ends_both_directions_with_completed_counts() {
     timeout(Duration::from_secs(10), async {
-        let (mut listener, worker) = listener_and_worker(1).await;
+        let mut settings = rio_settings(BUFFER_SIZE);
+        settings.depth = 4;
+        let worker = Worker::start(1, settings).await.unwrap();
         let service = worker.client();
+        let mut listener = service.bind("127.0.0.1:0".parse().unwrap()).await.unwrap();
         for downstream_closed in [false, true] {
             let (client, downstream, outbound, target) = socket_pairs(&mut listener, &service).await;
             let scope = downstream.scope();
@@ -251,7 +351,7 @@ async fn connection_closure_ends_both_directions_with_completed_counts() {
 async fn protocol_fields_span_tiny_buffers_and_switch_to_ciphertext_slots() {
     timeout(Duration::from_secs(20), async {
         for capacity in [1, 4, BUFFER_SIZE] {
-            let worker = Worker::start(1, capacity, QUEUE_SIZE).await.unwrap();
+            let worker = Worker::start(1, rio_settings(capacity)).await.unwrap();
             let mut listener = worker.client().bind("127.0.0.1:0".parse().unwrap()).await.unwrap();
             let (peer, accepted) = tokio::join!(TcpStream::connect(listener.local_addr()), listener.accept());
             let mut peer = peer.unwrap();
@@ -337,10 +437,65 @@ async fn protocol_fields_span_tiny_buffers_and_switch_to_ciphertext_slots() {
     .unwrap();
 }
 
+#[test]
+fn request_queue_failure_returns_both_ordinary_buffers() {
+    use std::time::Instant;
+
+    use super::{
+        super::resources::{CompletionQueue, Event, NativeRequest, registered_socket, update_connect_context},
+        connection::Connection,
+        pool::BufferPool,
+    };
+
+    let mut settings = rio_settings(64);
+    settings.max_buffers = 4;
+    settings.depth = 2;
+    settings.queue_size = 2; // One RQ would need four slots, independently of the pool limit.
+    let api = Api::load().unwrap();
+    let mut pool = BufferPool::new(api, settings);
+    let port = Arc::new(CompletionPort::new().unwrap());
+    let mut cq = CompletionQueue::new(api, port.clone(), settings.queue_size).unwrap();
+    let (commands, _receiver) = mpsc::channel(1);
+    let client = Client {
+        control: Arc::new(Control {
+            port: port.clone(),
+            wake_pending: AtomicBool::new(false),
+            wake_failed: AtomicBool::new(false),
+            stopping: AtomicBool::new(false),
+        }),
+        commands,
+        connecting: Arc::new(Semaphore::new(1)),
+        buffer_size: settings.buffer_size,
+    };
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let socket = registered_socket(socket2::Domain::IPV4).unwrap();
+    let request = NativeRequest::connect(port.clone(), &socket, listener.local_addr().unwrap()).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        match port.wait().unwrap() {
+            Event::Native { token, result } => {
+                assert_eq!(token, request.token());
+                request.complete(Some(&socket), result).unwrap();
+                break;
+            }
+            Event::Timeout if Instant::now() < deadline => continue,
+            _ => panic!("expected ConnectEx completion"),
+        }
+    }
+    update_connect_context(&socket).unwrap();
+    let ticket = client.scope().ticket().unwrap();
+    let result = Connection::new(&mut cq, &mut pool, settings.depth, 1, socket, &client, ticket);
+    assert_eq!(
+        result.err().unwrap().raw_os_error(),
+        Some(windows_sys::Win32::Networking::WinSock::WSAENOBUFS)
+    );
+    let _pairs = [pool.connection().unwrap(), pool.connection().unwrap()];
+}
+
 #[tokio::test]
 async fn ordinary_io_reuses_fixed_buffers_across_different_operation_sizes() {
     timeout(Duration::from_secs(10), async {
-        let worker = Worker::start(1, BUFFER_SIZE, QUEUE_SIZE).await.unwrap();
+        let worker = Worker::start(1, rio_settings(BUFFER_SIZE)).await.unwrap();
         let service = worker.client();
         let scope = service.scope();
         let target = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -383,7 +538,7 @@ async fn ordinary_io_reuses_fixed_buffers_across_different_operation_sizes() {
 #[tokio::test]
 async fn ordinary_streams_share_queue_and_recover_scope_resources() {
     timeout(Duration::from_secs(10), async {
-        let worker = Worker::start(1, BUFFER_SIZE, QUEUE_SIZE).await.unwrap();
+        let worker = Worker::start(1, rio_settings(BUFFER_SIZE)).await.unwrap();
         let service = worker.client();
         let scope = service.scope();
         let target = TcpListener::bind("127.0.0.1:0").await.unwrap();

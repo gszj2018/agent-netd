@@ -11,6 +11,8 @@ use std::{
 
 use tokio::sync::{Semaphore, mpsc, oneshot};
 
+use crate::config::platform::RioSettings;
+
 use self::driver::Engine;
 use super::{
     control::{Client, Control, stopped_error},
@@ -19,6 +21,8 @@ use super::{
 
 mod connection;
 mod driver;
+mod pipeline;
+mod pool;
 mod transfer;
 
 #[cfg(test)]
@@ -33,7 +37,7 @@ pub(super) struct Worker {
 }
 
 impl Worker {
-    pub(super) async fn start(max_connections: u32, buffer_size: u32, queue_size: u32) -> io::Result<Self> {
+    pub(super) async fn start(max_connections: u32, settings: RioSettings) -> io::Result<Self> {
         let api = Api::load()?;
         let control = Arc::new(Control {
             port: Arc::new(CompletionPort::new()?),
@@ -47,7 +51,7 @@ impl Worker {
         let thread = thread::Builder::new().name("agent-netd-rio".into()).spawn({
             let control = control.clone();
             move || {
-                let result = match Engine::new(api, control.clone(), queue_size, buffer_size, receiver) {
+                let result = match Engine::new(api, control.clone(), settings, receiver) {
                     Ok(engine) => {
                         if ready.send(Ok(())).is_ok() {
                             engine.run()
@@ -70,7 +74,7 @@ impl Worker {
                 control,
                 commands,
                 connecting: Arc::new(Semaphore::new(max_connections as usize)),
-                buffer_size,
+                buffer_size: settings.buffer_size,
             },
             done: finished,
             finished: false,

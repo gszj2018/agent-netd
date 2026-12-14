@@ -26,8 +26,28 @@ pub(crate) fn config_root() -> &'static str {
 pub(crate) fn sample_config() -> Value {
     let mut config: Value = yaml_serde::from_str(include_str!("../../configs/config.yaml")).unwrap();
     config["policy"]["file"] = format!("{}/policy.yaml", config_root()).into();
-    config["optimize"]["io"]["queue_size"] = 10_000.into();
+    config["optimize"]["io"]["rio"]["queue_size"] = 10_000.into();
     config
+}
+
+pub(crate) fn io_config(enabled: bool, buffer_size: u32) -> crate::config::runtime::IoOptimizeConfig {
+    crate::config::runtime::IoOptimizeConfig {
+        enabled,
+        buffer_size,
+        rio: enabled.then_some(crate::config::runtime::RioConfig {
+            queue_size: 10_000,
+            max_buffers: 128,
+            low_watermark: 0,
+            depth: 1,
+            batch_size: 64,
+            completion_budget: 256,
+        }),
+    }
+}
+
+#[cfg(windows)]
+pub(crate) fn rio_settings(buffer_size: u32) -> crate::config::platform::RioSettings {
+    crate::config::platform::rio_settings(&io_config(true, buffer_size), 1).unwrap()
 }
 
 pub(crate) fn sample_policy() -> Value {

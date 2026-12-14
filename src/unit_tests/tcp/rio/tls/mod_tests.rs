@@ -13,10 +13,12 @@ use tokio::{
 };
 
 use crate::{
-    config::runtime::IoOptimizeConfig,
     relay::TransferStats,
     tcp::{Connector, Listener, ProtocolRead, ProtocolWrite, RioService, Service, Session, tls::Backend},
-    unit_test_kit::support::tls::{DOMAIN, configs},
+    unit_test_kit::support::{
+        io_config,
+        tls::{DOMAIN, configs},
+    },
 };
 
 use super::{RioBuffers, RioTls, unbuffered};
@@ -25,11 +27,8 @@ use super::{RioBuffers, RioTls, unbuffered};
 async fn rio_tls_uses_both_registered_directions_and_drains_after_cancellation() {
     timeout(Duration::from_secs(30), async {
         for capacity in [113, 32768] {
-            let config = IoOptimizeConfig {
-                enabled: true,
-                buffer_size: capacity,
-                queue_size: Some(10000),
-            };
+            let mut config = io_config(true, capacity);
+            config.rio.as_mut().unwrap().depth = 4;
             let service = RioService::start(&config, 2).await.unwrap();
             let mut listener = service.bind("127.0.0.1:0".parse().unwrap()).await.unwrap();
             let address = Listener::local_addr(&listener).unwrap();

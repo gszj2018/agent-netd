@@ -20,11 +20,44 @@ use super::{
         resources::{self, Api, CompletionQueue, Event, NativeRequest, invalid_completion},
         stream::{RioListener, RioStream},
     },
+    RioSettings,
     connection::Connection,
+    pool::BufferPool,
     transfer::TransferState,
 };
 
-const BATCH_SIZE: usize = 64;
+#[cfg(test)]
+#[path = "../../../unit_tests/tcp/rio/engine/driver_tests.rs"]
+mod tests;
+
+const CONTROL_BATCH_SIZE: usize = 64;
+
+struct Batch {
+    count: usize,
+    yield_now: bool,
+}
+
+fn drain_completions(settings: RioSettings, mut process: impl FnMut(usize) -> io::Result<Batch>) -> io::Result<()> {
+    let mut remaining = settings.completion_budget;
+    while remaining != 0 {
+        let Batch { count, yield_now } = process(settings.batch_size.min(remaining))?;
+        if count == 0 || yield_now {
+            break;
+        }
+        remaining -= count;
+    }
+    Ok(())
+}
+
+// The first record has already been routed. Never skip over another session or ordinary I/O.
+fn transfer_run(first: RIORESULT, rest: &[RIORESULT], sockets: [usize; 2]) -> impl Iterator<Item = RIORESULT> + '_ {
+    let sockets = sockets.map(|id| id as u64);
+    std::iter::once(first).chain(
+        rest.iter()
+            .copied()
+            .take_while(move |record| sockets.contains(&record.SocketContext)),
+    )
+}
 
 struct Listening {
     socket: Option<Socket>,
@@ -62,11 +95,12 @@ pub(super) struct Engine {
     connections: HashMap<usize, Connection>,
     transfers: HashMap<usize, TransferState>,
     transfer_sockets: HashMap<usize, usize>,
+    pool: BufferPool,
     queue: CompletionQueue,
-    api: Api,
     control: Arc<Control>,
     commands: mpsc::Receiver<Command>,
-    buffer_size: u32,
+    settings: RioSettings,
+    records: Vec<RIORESULT>,
     next_id: usize,
 }
 
@@ -74,22 +108,27 @@ impl Engine {
     pub(super) fn new(
         api: Api,
         control: Arc<Control>,
-        queue_size: u32,
-        buffer_size: u32,
+        settings: RioSettings,
         commands: mpsc::Receiver<Command>,
     ) -> io::Result<Self> {
-        let queue = CompletionQueue::new(api, control.port.clone(), queue_size)?;
+        let mut records = Vec::new();
+        records
+            .try_reserve_exact(settings.batch_size)
+            .map_err(|_| io::ErrorKind::OutOfMemory)?;
+        records.resize(settings.batch_size, RIORESULT::default());
+        let queue = CompletionQueue::new(api, control.port.clone(), settings.queue_size)?;
         Ok(Self {
             listeners: HashMap::new(),
             native: HashMap::new(),
             connections: HashMap::new(),
             transfers: HashMap::new(),
             transfer_sockets: HashMap::new(),
+            pool: BufferPool::new(api, settings),
             queue,
-            api,
             control,
             commands,
-            buffer_size,
+            settings,
+            records,
             next_id: 0,
         })
     }
@@ -112,6 +151,10 @@ impl Engine {
         self.control.stopping.load(Ordering::Acquire)
     }
 
+    fn pending(&self) -> bool {
+        self.connections.values().any(Connection::pending) || self.transfers.values().any(TransferState::pending)
+    }
+
     fn run_inner(&mut self) -> io::Result<()> {
         loop {
             if self.control.wake_failed.load(Ordering::Acquire) {
@@ -126,8 +169,7 @@ impl Engine {
             {
                 return Ok(());
             }
-            if self.connections.values().any(Connection::pending) || self.transfers.values().any(TransferState::pending)
-            {
+            if !self.queue.armed() && self.pending() {
                 self.queue.arm()?;
             }
             match self.control.port.wait()? {
@@ -137,7 +179,7 @@ impl Engine {
                 }
                 Event::Completion(token) => {
                     self.queue.notified(token)?;
-                    self.process_completions()?;
+                    drain_completions(self.settings, |limit| self.process_completions(limit))?;
                 }
                 Event::Native { token, result } => self.complete_native(token, result)?,
                 Event::Timeout => {}
@@ -205,7 +247,7 @@ impl Engine {
             }
         }
         self.finish_closed();
-        for _ in 0..BATCH_SIZE {
+        for _ in 0..CONTROL_BATCH_SIZE {
             let Ok(command) = self.commands.try_recv() else { break };
             match command {
                 Command::Bind {
@@ -414,7 +456,15 @@ impl Engine {
                 return Err(error);
             }
         };
-        let (connection, stream) = Connection::new(&mut self.queue, self.api, id, socket, client, ticket)?;
+        let (connection, stream) = Connection::new(
+            &mut self.queue,
+            &mut self.pool,
+            self.settings.depth,
+            id,
+            socket,
+            client,
+            ticket,
+        )?;
         assert!(self.connections.insert(id, connection).is_none());
         Ok(stream)
     }
@@ -439,10 +489,10 @@ impl Engine {
         if stopping {
             session.close(Ok(()));
         } else {
-            session.start(self.api, self.buffer_size);
+            session.start(&mut self.pool);
         }
         if session.finished() {
-            session.finish(&mut self.queue);
+            session.finish(&mut self.queue, &mut self.pool);
         } else {
             let id = ids[0];
             for socket in ids {
@@ -452,33 +502,39 @@ impl Engine {
         }
     }
 
-    fn process_completions(&mut self) -> io::Result<()> {
-        let mut records = [RIORESULT::default(); BATCH_SIZE];
-        let count = self.queue.dequeue(&mut records)?;
+    fn process_completions(&mut self, limit: usize) -> io::Result<Batch> {
+        let count = self.queue.dequeue(&mut self.records[..limit])?;
         let stopping = self.stopping();
-        for completion in records.into_iter().take(count) {
+        let mut index = 0;
+        while index < count {
+            let completion = self.records[index];
             let id = usize::try_from(completion.SocketContext).map_err(|_| invalid_completion())?;
             if let Some(&transfer) = self.transfer_sockets.get(&id) {
                 let session = self.transfers.get_mut(&transfer).ok_or_else(invalid_completion)?;
-                if stopping || session.cancelled() {
-                    session.close(Ok(()));
-                }
-                session.completed(completion)?;
+                let run = transfer_run(completion, &self.records[index + 1..count], session.ids());
+                index += session.complete_run(run, stopping)?;
                 if session.finished() {
                     self.finish_transfer(transfer);
                 }
             } else {
+                index += 1;
                 let connection = self.connections.get_mut(&id).ok_or_else(invalid_completion)?;
                 if stopping || connection.cancelled() {
                     connection.close(stopped_error());
                 }
                 connection.completed(completion)?;
                 if connection.finished() {
-                    self.connections.remove(&id).unwrap().retire(&mut self.queue);
+                    self.connections
+                        .remove(&id)
+                        .unwrap()
+                        .retire(&mut self.queue, &mut self.pool);
                 }
             }
         }
-        Ok(())
+        let yield_now = self.control.wake_pending.load(Ordering::Acquire)
+            || self.stopping()
+            || self.control.wake_failed.load(Ordering::Acquire);
+        Ok(Batch { count, yield_now })
     }
 
     fn finish_closed(&mut self) {
@@ -488,7 +544,10 @@ impl Engine {
             .filter_map(|(&id, connection)| connection.finished().then_some(id))
             .collect();
         for id in closed {
-            self.connections.remove(&id).unwrap().retire(&mut self.queue);
+            self.connections
+                .remove(&id)
+                .unwrap()
+                .retire(&mut self.queue, &mut self.pool);
         }
         let closed: Vec<_> = self
             .transfers
@@ -505,6 +564,6 @@ impl Engine {
         for socket in session.ids() {
             self.transfer_sockets.remove(&socket);
         }
-        session.finish(&mut self.queue);
+        session.finish(&mut self.queue, &mut self.pool);
     }
 }

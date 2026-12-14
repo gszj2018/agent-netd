@@ -8,94 +8,59 @@ use std::{
     },
 };
 
-use windows_sys::Win32::Networking::WinSock::{RIO_RQ, RIORESULT};
+use windows_sys::Win32::Networking::WinSock::RIORESULT;
 
 use crate::relay::TransferStats;
 
 use super::{
     super::{
         control::{Reply, TransferResult, stopped_error},
-        resources::{Api, CompletionQueue, RegisteredBuffer, invalid_completion},
-        stream::{Prefix, RioStream},
+        resources::{CompletionQueue, invalid_completion},
+        stream::RioStream,
     },
     connection::Connection,
+    pipeline::{Pipeline, Request},
+    pool::BufferPool,
 };
 
 #[cfg(test)]
 #[path = "../../../unit_tests/tcp/rio/engine/transfer_tests.rs"]
 mod tests;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Operation {
-    Receive,
-    Send { offset: u32, length: u32 },
+const PUMP_BATCH_SIZE: usize = 8;
+
+// A batch never outlives a contiguous run of this session's dequeued records.
+#[derive(Default)]
+struct PumpBatch {
+    count: usize,
+    first: usize,
+    both: bool,
 }
 
-impl Operation {
-    fn context(self, direction: usize) -> usize {
-        // Contexts are opaque integer tokens; zero is never used.
-        direction * 2 + if matches!(self, Self::Receive) { 1 } else { 2 }
-    }
-
-    fn socket(self, direction: usize) -> usize {
-        if matches!(self, Self::Receive) {
-            direction
-        } else {
-            1 - direction
+impl PumpBatch {
+    fn schedule(&mut self, direction: usize, urgent: bool) -> bool {
+        if self.count == 0 {
+            self.first = direction;
+        } else if self.first != direction {
+            self.both = true;
         }
-    }
-}
-
-struct Direction {
-    buffer: RegisteredBuffer,
-    pending: Option<Operation>,
-    eof: bool,
-}
-
-impl Direction {
-    fn new(api: Api, capacity: u32) -> io::Result<Self> {
-        Ok(Self {
-            buffer: RegisteredBuffer::new(api, capacity)?,
-            pending: None,
-            eof: false,
-        })
+        self.count += 1;
+        urgent || self.count == PUMP_BATCH_SIZE
     }
 
-    fn submit(&mut self, rq: RIO_RQ, direction: usize, operation: Operation) -> io::Result<()> {
-        let (send, offset, length) = match operation {
-            Operation::Receive => (false, 0, self.buffer.capacity()),
-            Operation::Send { offset, length } => (true, offset, length),
-        };
-        self.buffer
-            .submit(rq, send, offset, length, operation.context(direction))?;
-        self.pending = Some(operation);
-        Ok(())
-    }
-
-    fn complete(&mut self, direction: usize, completion: &RIORESULT) -> io::Result<Operation> {
-        let operation = self.pending.ok_or_else(invalid_completion)?;
-        if completion.RequestContext != operation.context(direction) as u64 {
-            return Err(invalid_completion());
-        }
-        self.pending = None;
-        self.buffer.complete();
-        if completion.Status == 0 {
-            let length = match operation {
-                Operation::Receive => self.buffer.capacity(),
-                Operation::Send { length, .. } => length,
-            };
-            if completion.BytesTransferred > length {
-                return Err(invalid_completion());
-            }
-        }
-        Ok(operation)
+    fn take(&mut self) -> impl Iterator<Item = usize> {
+        let batch = std::mem::take(self);
+        (batch.count != 0)
+            .then_some(batch.first)
+            .into_iter()
+            .chain(batch.both.then_some(1 - batch.first))
     }
 }
 
 pub(super) struct TransferState {
     // Connections close their sockets before directions can drop registered memory.
     connections: [Connection; 2],
-    directions: Option<[Direction; 2]>,
+    directions: Option<[Pipeline; 2]>,
     streams: [RioStream; 2],
     cancelled: Arc<AtomicBool>,
     result: Reply<TransferResult>,
@@ -125,30 +90,26 @@ impl TransferState {
         self.connections.each_ref().map(|connection| connection.id)
     }
 
-    pub(super) fn start(&mut self, api: Api, capacity: u32) {
+    pub(super) fn start(&mut self, pool: &mut BufferPool) {
         if self.cancelled() {
             self.close(Ok(()));
             return;
         }
         let result = (|| {
-            let prefixes = [self.connections[0].take_prefix()?, self.connections[1].take_prefix()?];
-            self.directions = Some([Direction::new(api, capacity)?, Direction::new(api, capacity)?]);
-            for (direction, prefix) in prefixes.into_iter().enumerate() {
-                match prefix {
-                    Prefix::Empty => self.receive(direction)?,
-                    Prefix::Bytes { buffer, remaining } => {
-                        let length = u32::try_from(remaining.len()).map_err(io::Error::other)?;
-                        let target = &mut self.directions.as_mut().unwrap()[direction].buffer;
-                        if length == 0 || length > target.capacity() {
-                            return Err(invalid_completion());
-                        }
-                        buffer.with_bytes(|bytes| {
-                            target.bytes_mut()[..remaining.len()].copy_from_slice(&bytes[remaining]);
-                        });
-                        self.send(direction, 0, length)?;
-                    }
-                    Prefix::Eof => self.eof(direction)?,
+            let client = self.connections[0].prepare_transfer()?;
+            let target = self.connections[1].prepare_transfer()?;
+            let [forward, reverse] = pool.extensions()?;
+            // Install both leases before cancellation or the first submit can interrupt startup.
+            self.directions = Some([
+                Pipeline::new(self.connections[0].take_buffers(), forward, client),
+                Pipeline::new(self.connections[1].take_buffers(), reverse, target),
+            ]);
+            for index in 0..2 {
+                if self.cancelled() {
+                    self.close(Ok(()));
+                    return Ok(());
                 }
+                self.directions.as_mut().unwrap()[index].pump(index, &self.connections)?;
             }
             Ok(())
         })();
@@ -158,33 +119,11 @@ impl TransferState {
         self.check_eof();
     }
 
-    fn receive(&mut self, direction: usize) -> io::Result<()> {
-        self.directions.as_mut().unwrap()[direction].submit(
-            self.connections[direction].queue,
-            direction,
-            Operation::Receive,
-        )
-    }
-
-    fn send(&mut self, direction: usize, offset: u32, length: u32) -> io::Result<()> {
-        self.directions.as_mut().unwrap()[direction].submit(
-            self.connections[1 - direction].queue,
-            direction,
-            Operation::Send { offset, length },
-        )
-    }
-
-    fn eof(&mut self, direction: usize) -> io::Result<()> {
-        self.directions.as_mut().unwrap()[direction].eof = true;
-        self.connections[1 - direction].shutdown_write()
-    }
-
     fn check_eof(&mut self) {
-        if self.closing.is_none()
-            && self
-                .directions
-                .as_ref()
-                .is_some_and(|directions| directions.iter().all(|direction| direction.eof))
+        if self
+            .directions
+            .as_ref()
+            .is_some_and(|directions| directions.iter().all(Pipeline::shut_down))
         {
             self.close(Ok(()));
         }
@@ -212,44 +151,68 @@ impl TransferState {
             || self
                 .directions
                 .as_ref()
-                .is_some_and(|directions| directions.iter().any(|direction| direction.pending.is_some()))
+                .is_some_and(|directions| directions.iter().any(Pipeline::pending))
     }
 
     pub(super) fn finished(&self) -> bool {
         self.closing.is_some() && !self.pending()
     }
 
-    pub(super) fn completed(&mut self, completion: RIORESULT) -> io::Result<()> {
-        let socket_id = usize::try_from(completion.SocketContext).map_err(|_| invalid_completion())?;
+    pub(super) fn complete_run(
+        &mut self,
+        records: impl Iterator<Item = RIORESULT>,
+        stopping: bool,
+    ) -> io::Result<usize> {
+        let mut batch = PumpBatch::default();
+        let mut consumed = 0;
+        for record in records {
+            if stopping || self.cancelled() {
+                self.close(Ok(()));
+            }
+            self.completed(record, &mut batch)?;
+            consumed += 1;
+            if self.finished() {
+                break;
+            }
+        }
+        self.flush(&mut batch);
+        Ok(consumed)
+    }
+
+    fn flush(&mut self, batch: &mut PumpBatch) {
+        for direction in batch.take() {
+            if self.closing.is_some() {
+                return;
+            }
+            if self.cancelled() {
+                self.close(Ok(()));
+                return;
+            }
+            let pipeline = &mut self.directions.as_mut().unwrap()[direction];
+            if let Err(error) = pipeline.pump(direction, &self.connections) {
+                self.close(Err(error));
+            } else if pipeline.shut_down() {
+                self.check_eof();
+            }
+        }
+    }
+
+    fn completed(&mut self, completion: RIORESULT, batch: &mut PumpBatch) -> io::Result<()> {
+        let sockets = self.ids();
         let Some(directions) = &mut self.directions else {
-            // If entry failed before transfer initialization, drain any remaining
-            // ordinary protocol requests using their original completion contexts.
+            // Entry failed before both streams relinquished their protocol requests.
             return self
                 .connections
                 .iter_mut()
-                .find(|connection| connection.id == socket_id)
+                .find(|connection| connection.id as u64 == completion.SocketContext)
                 .ok_or_else(invalid_completion)?
                 .completed(completion);
         };
-        let direction = match completion.RequestContext {
-            1 | 2 => 0,
-            3 | 4 => 1,
-            _ => return Err(invalid_completion()),
-        };
-        let pending = directions[direction].pending.ok_or_else(invalid_completion)?;
-        if self.connections[pending.socket(direction)].id != socket_id {
-            return Err(invalid_completion());
-        }
-        let operation = directions[direction].complete(direction, &completion)?;
-        let count = completion.BytesTransferred;
-        if completion.Status == 0 && matches!(operation, Operation::Send { .. }) {
-            let written = if direction == 0 {
-                &mut self.stats.client_to_target
-            } else {
-                &mut self.stats.target_to_client
-            };
-            *written = written.saturating_add(u64::from(count));
-        }
+        let request = Request::decode(&completion, sockets)?;
+        let pipeline = &mut directions[request.direction];
+        let operation = pipeline.retire(request, &completion)?;
+        // A successful send still counts during cancellation, but must never restart I/O.
+        account(&mut self.stats, request.direction, request.send, &completion);
         if self.closing.is_some() {
             return Ok(());
         }
@@ -257,23 +220,18 @@ impl TransferState {
             self.close(Err(io::Error::from_raw_os_error(completion.Status)));
             return Ok(());
         }
-        let result = match operation {
-            Operation::Receive if count == 0 => self.eof(direction),
-            Operation::Receive => self.send(direction, 0, count),
-            Operation::Send { .. } if count == 0 => Err(io::ErrorKind::WriteZero.into()),
-            Operation::Send { offset, length } => match remaining_send(offset, length, count) {
-                Some((offset, length)) => self.send(direction, offset, length),
-                None => self.receive(direction),
-            },
-        };
-        if let Err(error) = result {
-            self.close(Err(error));
+        match pipeline.advance(request, operation, completion.BytesTransferred) {
+            Ok(urgent) => {
+                if batch.schedule(request.direction, urgent) {
+                    self.flush(batch);
+                }
+            }
+            Err(error) => self.close(Err(error)),
         }
-        self.check_eof();
         Ok(())
     }
 
-    pub(super) fn finish(self, cq: &mut CompletionQueue) {
+    pub(super) fn finish(self, cq: &mut CompletionQueue, pool: &mut BufferPool) {
         assert!(self.finished());
         let Self {
             connections,
@@ -284,11 +242,15 @@ impl TransferState {
             closing,
             ..
         } = self;
-        drop(directions);
-        for connection in connections {
-            connection.retire(cq);
-        }
         drop(streams);
+        if let Some(directions) = directions {
+            for direction in directions {
+                direction.release(pool);
+            }
+        }
+        for connection in connections {
+            connection.retire(cq, pool);
+        }
         let _ = result.send(Ok(TransferResult {
             result: closing.unwrap(),
             stats,
@@ -315,10 +277,13 @@ impl TransferState {
     }
 }
 
-fn remaining_send(offset: u32, length: u32, count: u32) -> Option<(u32, u32)> {
-    if count == length {
-        None
-    } else {
-        Some((offset + count, length - count))
+fn account(stats: &mut TransferStats, direction: usize, send: bool, completion: &RIORESULT) {
+    if send && completion.Status == 0 {
+        let written = if direction == 0 {
+            &mut stats.client_to_target
+        } else {
+            &mut stats.target_to_client
+        };
+        *written = written.saturating_add(u64::from(completion.BytesTransferred));
     }
 }
