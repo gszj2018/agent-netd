@@ -37,6 +37,30 @@ fn a_retired_loan_keeps_its_data_and_capacity_until_the_last_reader_releases_it(
 }
 
 #[test]
+fn tls_expansion_clears_reused_slots_and_leaves_room_for_an_upstream() {
+    let mut limited = pool(4, 0);
+    let _downstream = limited.connection().unwrap();
+    assert!(limited.tls_pair(true).unwrap().is_none());
+    let _upstream = limited.connection().unwrap();
+    assert!(limited.tls_pair(false).unwrap().is_none());
+
+    let mut shared = pool(6, 4);
+    let _ordinary = shared.connection().unwrap();
+    let mut dirty = shared.connection().unwrap();
+    for block in &mut dirty {
+        block.bytes_mut().fill(0x5a);
+    }
+    shared.release(dirty);
+    let mut extra = shared.tls_pair(true).unwrap().unwrap();
+    for block in &mut extra {
+        assert!(block.bytes_mut().iter().all(|byte| *byte == 0));
+    }
+    assert!(shared.tls_pair(false).unwrap().is_none());
+    shared.release(extra);
+    assert!(shared.tls_pair(false).unwrap().is_some());
+}
+
+#[test]
 fn transfers_count_idle_and_unregistered_capacity_and_recover_after_pressure() {
     let mut pool = pool(24, 8);
     let mut sessions = Vec::new();

@@ -24,6 +24,7 @@ use self::slots::RioBuffers;
 use super::stream::RioStream;
 
 pub(super) mod slots;
+pub(super) mod traffic;
 
 #[cfg(test)]
 #[path = "../../../unit_tests/tcp/rio/tls/mod_tests.rs"]

@@ -26,9 +26,11 @@ use super::{RioBuffers, RioTls, unbuffered};
 #[tokio::test]
 async fn rio_tls_uses_both_registered_directions_and_drains_after_cancellation() {
     timeout(Duration::from_secs(30), async {
-        for capacity in [113, 32768] {
+        for (capacity, blocks) in [(113, 10), (32768, 4), (32768, 10), (131072, 10)] {
             let mut config = io_config(true, capacity);
-            config.rio.as_mut().unwrap().depth = 4;
+            let rio = config.rio.as_mut().unwrap();
+            rio.depth = 4;
+            rio.max_buffers = blocks;
             let service = RioService::start(&config, 2).await.unwrap();
             let mut listener = service.bind("127.0.0.1:0".parse().unwrap()).await.unwrap();
             let address = Listener::local_addr(&listener).unwrap();
@@ -69,19 +71,35 @@ async fn rio_tls_uses_both_registered_directions_and_drains_after_cancellation()
                     let mut reply = [0; 5];
                     client.read_exact(&mut reply).await.unwrap();
                     assert_eq!(&reply, b"reply");
-                    let payload = vec![0x55; 65539];
+                    let length = if capacity == 131072 { 524303 } else { 65539 };
+                    let payload: Vec<u8> = (0..length).map(|n| (n % 251) as u8).collect();
+                    let reverse: Vec<u8> = payload.iter().rev().copied().collect();
+                    let (mut client_read, mut client_write) = tokio::io::split(&mut client);
+                    let (mut server_read, mut server_write) = tokio::io::split(&mut server_tls);
                     let send = async {
-                        client.write_all(&payload).await.unwrap();
-                        client.shutdown().await.unwrap();
+                        let parts = [io::IoSlice::new(&payload[..9]), io::IoSlice::new(&payload[9..])];
+                        let accepted = client_write.write_vectored(&parts).await.unwrap();
+                        if capacity == 131072 {
+                            assert_eq!(accepted, 65536);
+                        }
+                        client_write.write_all(&payload[accepted..]).await.unwrap();
+                        client_write.shutdown().await.unwrap();
                     };
                     let receive = async {
                         let mut bytes = Vec::new();
-                        server_tls.read_to_end(&mut bytes).await.unwrap();
+                        server_read.read_to_end(&mut bytes).await.unwrap();
                         assert_eq!(bytes, payload);
-                        server_tls.shutdown().await.unwrap();
                     };
-                    tokio::join!(send, receive);
-                    assert_eq!(client.read(&mut byte).await.unwrap(), 0);
+                    let respond = async {
+                        server_write.write_all(&reverse).await.unwrap();
+                        server_write.flush().await.unwrap();
+                    };
+                    let mut bytes = vec![0; reverse.len()];
+                    let (_, _, _, result) = tokio::join!(send, receive, respond, client_read.read_exact(&mut bytes));
+                    result.unwrap();
+                    assert_eq!(bytes, reverse);
+                    server_write.shutdown().await.unwrap();
+                    assert_eq!(client_read.read(&mut byte).await.unwrap(), 0);
                 }
                 drop((client, server_tls));
                 drop(server);

@@ -15,7 +15,7 @@ use windows_sys::{
         Foundation::{ERROR_CONNECTION_REFUSED, INVALID_HANDLE_VALUE, WAIT_TIMEOUT},
         Networking::WinSock::{
             LPFN_ACCEPTEX, LPFN_CONNECTEX, LPFN_RIODEREGISTERBUFFER, LPFN_RIORECEIVE, LPFN_RIOSEND, RIO_BUF,
-            RIO_BUFFERID, RIO_CORRUPT_CQ, RIO_CQ, RIO_EXTENSION_FUNCTION_TABLE, RIO_IOCP_COMPLETION,
+            RIO_BUFFERID, RIO_CORRUPT_CQ, RIO_CQ, RIO_EXTENSION_FUNCTION_TABLE, RIO_IOCP_COMPLETION, RIO_MSG_DEFER,
             RIO_NOTIFICATION_COMPLETION, RIO_NOTIFICATION_COMPLETION_0, RIO_NOTIFICATION_COMPLETION_0_1, RIO_RQ,
             RIORESULT, SIO_GET_EXTENSION_FUNCTION_POINTER, SIO_GET_MULTIPLE_EXTENSION_FUNCTION_POINTER,
             SO_UPDATE_ACCEPT_CONTEXT, SO_UPDATE_CONNECT_CONTEXT, SOCKADDR_STORAGE, SOCKET, SOCKET_ERROR, SOL_SOCKET,
@@ -26,6 +26,10 @@ use windows_sys::{
     },
     core::GUID,
 };
+
+#[cfg(test)]
+#[path = "../../unit_tests/tcp/rio/resources_tests.rs"]
+mod tests;
 
 // The SDK defines RIO_INVALID_BUFFERID as (RIO_BUFFERID)0xFFFFFFFF.
 const INVALID_BUFFER_ID: RIO_BUFFERID = u32::MAX as RIO_BUFFERID;
@@ -678,6 +682,7 @@ impl RegisteredBuffer {
         offset: u32,
         length: u32,
         context: usize,
+        defer: bool,
     ) -> io::Result<()> {
         if self.pending || length == 0 || offset.checked_add(length).is_none_or(|end| end > self.capacity()) {
             return Err(io::Error::new(
@@ -695,9 +700,10 @@ impl RegisteredBuffer {
         descriptor[0].Offset = offset;
         descriptor[0].Length = length;
         let operation = if send { self.send } else { self.receive }.unwrap();
+        let flags = if defer { RIO_MSG_DEFER } else { 0 };
         // SAFETY: The worker owns the live RQ. The descriptor and memory remain valid and
         // untouched while the operation is outstanding. The context is opaque, not a pointer.
-        let accepted = unsafe { operation(rq, descriptor.as_ptr(), 1, 0, context as *const c_void) };
+        let accepted = unsafe { operation(rq, descriptor.as_ptr(), 1, flags, context as *const c_void) };
         if accepted == 0 {
             let error = last_socket_error();
             if error.raw_os_error() != Some(WSA_IO_PENDING) {

@@ -103,7 +103,8 @@ impl Flow {
         slot
     }
 
-    fn pump(&mut self, mut submit: impl FnMut(usize, Operation) -> io::Result<()>) -> io::Result<()> {
+    // Each accepted request is in flight even if a later submission fails to trigger the batch.
+    fn pump(&mut self, mut submit: impl FnMut(usize, Operation, bool) -> io::Result<()>) -> io::Result<()> {
         // Every outstanding receive is in ordered. If they account for the whole queue,
         // there is no ready data or EOF to inspect, even after a send frees capacity.
         while self.ordered.len() > self.receiving && self.sending < self.depth {
@@ -114,8 +115,14 @@ impl Flow {
                     if self.input == Input::Ended {
                         return Err(io::Error::new(io::ErrorKind::InvalidData, "RIO data after ordered EOF"));
                     }
+                    // Defer only if this pump can submit the very next send before a gap, EOF or backpressure.
+                    let defer = self.sending + 1 < self.depth
+                        && self
+                            .ordered
+                            .get(1)
+                            .is_some_and(|&next| matches!(self.slots[next], Slot::Ready { .. }));
                     let operation = Operation::Send { offset, length };
-                    submit(slot, operation)?;
+                    submit(slot, operation, defer)?;
                     self.slots[slot] = Slot::Pending(operation);
                     self.sending += 1;
                 }
@@ -128,10 +135,15 @@ impl Flow {
             }
             self.ordered.pop_front();
         }
-        while self.input == Input::Open && self.receiving < self.depth {
-            let Some(&slot) = self.free.last() else { break };
+        if self.input != Input::Open {
+            return Ok(());
+        }
+        // The final receive triggers this refill even when free slots, not depth, limit the batch.
+        let count = (self.depth - self.receiving).min(self.free.len());
+        for index in 0..count {
+            let slot = *self.free.last().unwrap();
             debug_assert!(matches!(self.slots[slot], Slot::Free));
-            submit(slot, Operation::Receive)?;
+            submit(slot, Operation::Receive, index + 1 < count)?;
             self.free.pop();
             self.slots[slot] = Slot::Pending(Operation::Receive);
             self.ordered.push_back(slot);
@@ -239,7 +251,7 @@ impl Pipeline {
     }
 
     pub(super) fn pump(&mut self, direction: usize, connections: &[Connection; 2]) -> io::Result<()> {
-        self.flow.pump(|slot, operation| {
+        self.flow.pump(|slot, operation, defer| {
             let (send, offset, length) = match operation {
                 Operation::Receive => (false, 0, self.capacity),
                 Operation::Send { offset, length } => (true, offset, length),
@@ -251,6 +263,7 @@ impl Pipeline {
                 offset,
                 length,
                 request.context(),
+                defer,
             )
         })?;
         if self.flow.should_shutdown() {

@@ -437,6 +437,43 @@ async fn protocol_fields_span_tiny_buffers_and_switch_to_ciphertext_slots() {
     .unwrap();
 }
 
+#[tokio::test]
+async fn tls_switch_keeps_the_last_input_and_cancels_a_silent_prefetch_on_view_drop() {
+    timeout(Duration::from_secs(10), async {
+        for capacity in [4, 6] {
+            let mut settings = rio_settings(64);
+            settings.max_buffers = capacity;
+            let worker = Worker::start(1, settings).await.unwrap();
+            let mut listener = worker.client().bind("127.0.0.1:0".parse().unwrap()).await.unwrap();
+            let (peer, accepted) = tokio::join!(TcpStream::connect(listener.local_addr()), listener.accept());
+            let mut peer = peer.unwrap();
+            let mut stream = accepted.unwrap().0;
+            let scope = stream.scope();
+            let mut view = RioBuffers::new(&mut stream).unwrap();
+            peer.write_all(b"!\x01\x02\x03\x04\x05").await.unwrap();
+            assert_eq!(poll_fn(|cx| view.poll_receive(cx, 0..1)).await.unwrap(), 1);
+            view.start_traffic(true).await.unwrap();
+            assert_eq!(view.prefetching(), capacity == 6);
+            view.received(|bytes| assert_eq!(bytes[0], b'!')).unwrap();
+            for expected in 1..=5 {
+                assert_eq!(poll_fn(|cx| view.poll_receive(cx, 0..1)).await.unwrap(), 1);
+                view.received(|bytes| assert_eq!(bytes[0], expected)).unwrap();
+                if view.prefetching() {
+                    view.release_received();
+                }
+            }
+            let mut cx = Context::from_waker(Waker::noop());
+            assert!(view.poll_receive(&mut cx, 0..64).is_pending());
+            drop(view);
+            scope.wait().await;
+            drop((stream, peer, listener));
+            worker.shutdown().await.unwrap();
+        }
+    })
+    .await
+    .unwrap();
+}
+
 #[test]
 fn request_queue_failure_returns_both_ordinary_buffers() {
     use std::time::Instant;

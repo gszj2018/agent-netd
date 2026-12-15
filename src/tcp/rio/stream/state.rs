@@ -9,20 +9,20 @@ use std::{
     task::{Context, Poll, Waker, ready},
 };
 
+use tokio::sync::oneshot;
+
 use crate::tcp::protocol;
 
-use super::super::{control::Control, resources::BufferSlot};
+use super::super::{
+    clone_error,
+    control::{Control, Reply, stopped_error},
+    resources::BufferSlot,
+    tls::traffic::Traffic,
+};
 
 #[cfg(test)]
 #[path = "../../../unit_tests/tcp/rio/stream/state_tests.rs"]
 mod tests;
-
-fn clone_error(error: &io::Error) -> io::Error {
-    match error.raw_os_error() {
-        Some(code) => io::Error::from_raw_os_error(code),
-        None => io::Error::new(error.kind(), error.to_string()),
-    }
-}
 
 enum ReadState {
     Idle,
@@ -62,6 +62,7 @@ struct State {
     read_waker: Option<Waker>,
     write_waker: Option<Waker>,
     failure: Option<io::Error>,
+    upgrade: Option<Upgrade>,
 }
 
 impl State {
@@ -90,7 +91,15 @@ impl State {
     }
 }
 
+pub(in crate::tcp::rio) struct Upgrade {
+    pub(in crate::tcp::rio) downstream: bool,
+    pub(in crate::tcp::rio) held: bool,
+    pub(in crate::tcp::rio) write: Arc<BufferSlot>,
+    pub(in crate::tcp::rio) result: Reply<Option<Arc<Traffic>>>,
+}
+
 pub(in crate::tcp::rio) struct Requests {
+    pub(in crate::tcp::rio) upgrade: Option<Upgrade>,
     pub(in crate::tcp::rio) read: Option<Range<u32>>,
     pub(in crate::tcp::rio) write: Option<u32>,
     pub(in crate::tcp::rio) shutdown: bool,
@@ -121,6 +130,7 @@ impl IoState {
                 read_waker: None,
                 write_waker: None,
                 failure: None,
+                upgrade: None,
             }),
             buffer_size,
         }
@@ -144,6 +154,40 @@ impl IoState {
 
     pub(in crate::tcp::rio) fn check_idle(&self) -> io::Result<()> {
         self.lock().check_idle()
+    }
+
+    pub(in crate::tcp::rio) async fn start_traffic(
+        &self,
+        downstream: bool,
+        held: bool,
+        control: &Control,
+    ) -> io::Result<Option<Arc<Traffic>>> {
+        let (result, reply) = oneshot::channel();
+        {
+            let mut state = self.lock();
+            state.check_idle()?;
+            // Keep the ordinary path if it still owns a protocol suffix or EOF.
+            if !matches!(state.read, ReadState::Idle) {
+                return Ok(None);
+            }
+            // Revoke ordinary access before unlocking, including while a cancelled
+            // caller's activation is being processed by the worker.
+            let write = state.write_buffer.take().unwrap();
+            state.upgrade = Some(Upgrade {
+                downstream,
+                held,
+                write,
+                result,
+            });
+        }
+        control.wake();
+        reply.await.unwrap_or_else(|_| Err(stopped_error()))
+    }
+
+    pub(in crate::tcp::rio) fn keep_single_buffer(&self, write: Arc<BufferSlot>) {
+        let mut state = self.lock();
+        assert!(state.write_buffer.is_none());
+        state.write_buffer = Some(write);
     }
 
     pub(super) async fn receive<T>(
@@ -215,6 +259,9 @@ impl IoState {
         if let Some(error) = &state.failure {
             return Poll::Ready(Err(clone_error(error)));
         }
+        if state.write_buffer.is_none() {
+            return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
+        }
         let submit = matches!(state.read, ReadState::Idle);
         if submit {
             let end = range.end.min(self.buffer_size as usize);
@@ -265,7 +312,7 @@ impl IoState {
         if let Some(error) = &state.failure {
             return Poll::Ready(Err(clone_error(error)));
         }
-        if state.shutdown != Shutdown::Open {
+        if state.shutdown != Shutdown::Open || state.write_buffer.is_none() {
             return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
         }
         if !matches!(state.write, WriteState::Idle) {
@@ -383,7 +430,12 @@ impl IoState {
         if shutdown {
             state.shutdown = Shutdown::InFlight;
         }
-        Requests { read, write, shutdown }
+        Requests {
+            read,
+            write,
+            shutdown,
+            upgrade: state.upgrade.take(),
+        }
     }
 
     pub(in crate::tcp::rio) fn received(&self, data: Option<(Arc<BufferSlot>, Range<usize>)>) {
@@ -432,7 +484,14 @@ impl IoState {
         state.write = WriteState::Idle;
         state.write_buffer = None;
         let wakers = [state.read_waker.take(), state.write_waker.take()];
+        let upgrade = state
+            .upgrade
+            .take()
+            .map(|request| (request.result, clone_error(state.failure.as_ref().unwrap())));
         drop(state);
+        if let Some((result, error)) = upgrade {
+            let _ = result.send(Err(error));
+        }
         for waker in wakers.into_iter().flatten() {
             waker.wake();
         }

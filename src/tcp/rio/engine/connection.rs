@@ -1,4 +1,4 @@
-//! Worker-owned connected socket, request queue and ordinary RIO operations.
+//! Worker-owned connected socket, request queue and protocol/TLS RIO operations.
 
 use std::{
     io,
@@ -18,12 +18,54 @@ use super::{
         control::{Client, Lease, Ticket, stopped_error},
         resources::{CompletionQueue, RegisteredBuffer, invalid_completion, local_addr, peer_addr},
         stream::{IoState, Prefix, RioStream},
+        tls::traffic::{Received, Traffic},
     },
     pool::BufferPool,
 };
 
 const RECEIVE: usize = 1;
 const SEND: usize = 2;
+
+// The active buffers stay in Connection, sharing the ordinary completion and
+// short-send path. Only switch a direction after its previous request retired.
+struct DoubleBuffers {
+    traffic: Arc<Traffic>,
+    read: RegisteredBuffer,
+    write: RegisteredBuffer,
+    read_index: usize,
+    write_index: usize,
+}
+
+impl DoubleBuffers {
+    fn pump(
+        &mut self,
+        queue: RIO_RQ,
+        read: &mut RegisteredBuffer,
+        write: &mut RegisteredBuffer,
+        reading: &mut Option<Range<u32>>,
+        writing: &mut Option<SendProgress>,
+    ) -> io::Result<()> {
+        let (receive, send) = self.traffic.take(reading.is_none(), writing.is_none());
+        if let Some(index) = receive {
+            if index != self.read_index {
+                std::mem::swap(read, &mut self.read);
+                self.read_index = index;
+            }
+            let length = read.capacity().min(u16::MAX.into());
+            read.submit(queue, false, 0, length, RECEIVE + 2 * index, false)?;
+            *reading = Some(0..length);
+        }
+        if let Some((index, length)) = send {
+            if index != self.write_index {
+                std::mem::swap(write, &mut self.write);
+                self.write_index = index;
+            }
+            write.submit(queue, true, 0, length, SEND + 2 * index, false)?;
+            *writing = Some(SendProgress { offset: 0, length });
+        }
+        Ok(())
+    }
+}
 
 pub(super) enum TransferPrefix {
     Empty,
@@ -43,6 +85,7 @@ pub(super) struct Connection {
     write: Option<RegisteredBuffer>,
     reading: Option<Range<u32>>,
     writing: Option<SendProgress>,
+    tls: Option<Box<DoubleBuffers>>,
     pub(super) id: usize,
     pub(super) queue: RIO_RQ,
     closed: Arc<AtomicBool>,
@@ -93,6 +136,7 @@ impl Connection {
             write: Some(write),
             reading: None,
             writing: None,
+            tls: None,
             id,
             queue,
             closed: stream.lease.closed.clone(),
@@ -108,6 +152,9 @@ impl Connection {
 
     pub(super) fn close(&mut self, error: io::Error) {
         if self.socket.take().is_some() {
+            if let Some(tls) = &self.tls {
+                tls.traffic.fail(&error);
+            }
             self.shared.fail(error);
         }
     }
@@ -120,21 +167,62 @@ impl Connection {
         self.socket.is_none() && !self.pending()
     }
 
-    pub(super) fn process(&mut self) -> io::Result<()> {
+    fn pump_tls(&mut self) -> io::Result<()> {
+        if let Some(tls) = &mut self.tls {
+            tls.pump(
+                self.queue,
+                self.read.as_mut().unwrap(),
+                self.write.as_mut().unwrap(),
+                &mut self.reading,
+                &mut self.writing,
+            )?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn process(&mut self, pool: &mut BufferPool) -> io::Result<()> {
         if self.socket.is_none() {
             return Ok(());
         }
         let requests = self.shared.take_requests();
+        if let Some(upgrade) = requests.upgrade {
+            assert!(!self.pending() && self.tls.is_none());
+            if upgrade.result.is_closed() {
+                return Err(stopped_error());
+            }
+            match pool.tls_pair(upgrade.downstream) {
+                Ok(Some([read, mut write])) => {
+                    let writes = [upgrade.write, write.share()];
+                    let traffic = Arc::new(Traffic::new(upgrade.held, writes));
+                    self.tls = Some(Box::new(DoubleBuffers {
+                        traffic: traffic.clone(),
+                        read,
+                        write,
+                        read_index: 0,
+                        write_index: 0,
+                    }));
+                    upgrade.result.send(Ok(Some(traffic))).map_err(|_| stopped_error())?;
+                }
+                Ok(None) => {
+                    self.shared.keep_single_buffer(upgrade.write);
+                    return upgrade.result.send(Ok(None)).map_err(|_| stopped_error());
+                }
+                Err(error) => {
+                    let _ = upgrade.result.send(Err(error));
+                    return Err(stopped_error());
+                }
+            }
+        }
         if let Some(range) = requests.read {
             assert!(self.reading.is_none());
             let buffer = self.read.as_mut().unwrap();
-            buffer.submit(self.queue, false, range.start, range.end - range.start, RECEIVE)?;
+            buffer.submit(self.queue, false, range.start, range.end - range.start, RECEIVE, false)?;
             self.reading = Some(range);
         }
         if let Some(length) = requests.write {
             assert!(self.writing.is_none());
             let buffer = self.write.as_mut().unwrap();
-            buffer.submit(self.queue, true, 0, length, SEND)?;
+            buffer.submit(self.queue, true, 0, length, SEND, false)?;
             self.writing = Some(SendProgress { offset: 0, length });
         }
         if requests.shutdown {
@@ -142,7 +230,7 @@ impl Connection {
             self.shutdown_write()?;
             self.shared.shut_down();
         }
-        Ok(())
+        self.pump_tls()
     }
 
     pub(super) fn shutdown_write(&self) -> io::Result<()> {
@@ -155,8 +243,10 @@ impl Connection {
     pub(super) fn completed(&mut self, completion: RIORESULT) -> io::Result<()> {
         let count = completion.BytesTransferred;
         let status = completion.Status;
+        let read_index = self.tls.as_ref().map_or(0, |tls| tls.read_index);
+        let write_index = self.tls.as_ref().map_or(0, |tls| tls.write_index);
         let result = match completion.RequestContext {
-            value if value == RECEIVE as u64 => {
+            value if value == (RECEIVE + 2 * read_index) as u64 => {
                 let range = self.reading.take().ok_or_else(invalid_completion)?;
                 let buffer = self.read.as_mut().unwrap();
                 buffer.complete();
@@ -169,13 +259,21 @@ impl Connection {
                 if status != 0 {
                     Err(io::Error::from_raw_os_error(status))
                 } else {
-                    let start = range.start as usize;
-                    let data = (count != 0).then(|| (buffer.share(), start..start + count as usize));
-                    self.shared.received(data);
+                    if let Some(tls) = &self.tls {
+                        tls.traffic.received((count != 0).then(|| Received {
+                            index: read_index,
+                            buffer: buffer.share(),
+                            length: count as usize,
+                        }));
+                    } else {
+                        let start = range.start as usize;
+                        let data = (count != 0).then(|| (buffer.share(), start..start + count as usize));
+                        self.shared.received(data);
+                    }
                     Ok(())
                 }
             }
-            value if value == SEND as u64 => {
+            value if value == (SEND + 2 * write_index) as u64 => {
                 let progress = self.writing.take().ok_or_else(invalid_completion)?;
                 let buffer = self.write.as_mut().unwrap();
                 buffer.complete();
@@ -190,8 +288,12 @@ impl Connection {
                 } else if count == 0 {
                     Err(io::ErrorKind::WriteZero.into())
                 } else if count == progress.length {
-                    buffer.share();
-                    self.shared.sent();
+                    let slot = buffer.share();
+                    if let Some(tls) = &self.tls {
+                        tls.traffic.sent(write_index, slot);
+                    } else {
+                        self.shared.sent();
+                    }
                     Ok(())
                 } else {
                     let progress = SendProgress {
@@ -199,7 +301,14 @@ impl Connection {
                         length: progress.length - count,
                     };
                     buffer
-                        .submit(self.queue, true, progress.offset, progress.length, SEND)
+                        .submit(
+                            self.queue,
+                            true,
+                            progress.offset,
+                            progress.length,
+                            SEND + 2 * write_index,
+                            false,
+                        )
                         .map(|()| {
                             self.writing = Some(progress);
                         })
@@ -207,14 +316,14 @@ impl Connection {
             }
             _ => return Err(invalid_completion()),
         };
-        if let Err(error) = result {
+        if let Err(error) = result.and_then(|()| self.pump_tls()) {
             self.close(error);
         }
         Ok(())
     }
 
     pub(super) fn prepare_transfer(&mut self) -> io::Result<TransferPrefix> {
-        if self.pending() {
+        if self.pending() || self.tls.is_some() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "RIO stream has outstanding protocol requests",
@@ -251,9 +360,10 @@ impl Connection {
         assert!(self.finished());
         let ticket = self.ticket.take();
         let buffers = [self.read.take(), self.write.take()];
+        let extra = self.tls.take().map(|tls| [tls.read, tls.write]);
         drop(self);
         cq.release();
-        pool.release(buffers.into_iter().flatten());
+        pool.release(buffers.into_iter().flatten().chain(extra.into_iter().flatten()));
         // Publish the scope drain only after retiring the connection resources and updating CQ tracking.
         drop(ticket);
     }

@@ -2,10 +2,10 @@ use super::*;
 
 const DEEP_PIPELINE: usize = 256;
 
-fn pump(flow: &mut Flow) -> Vec<(usize, Operation)> {
+fn pump(flow: &mut Flow) -> Vec<(usize, Operation, bool)> {
     let mut submitted = Vec::new();
-    flow.pump(|slot, operation| {
-        submitted.push((slot, operation));
+    flow.pump(|slot, operation, defer| {
+        submitted.push((slot, operation, defer));
         Ok(())
     })
     .unwrap();
@@ -14,14 +14,14 @@ fn pump(flow: &mut Flow) -> Vec<(usize, Operation)> {
 
 fn receives<const N: usize>(flow: &mut Flow) -> [usize; N] {
     let submitted: [_; N] = pump(flow).try_into().unwrap();
-    submitted.map(|(slot, operation)| {
+    submitted.map(|(slot, operation, _)| {
         assert_eq!(operation, Operation::Receive);
         slot
     })
 }
 
 fn send_and_receive(flow: &mut Flow, ready: usize, length: u32) -> usize {
-    let [(slot, operation), (next, Operation::Receive)] = pump(flow)[..] else {
+    let [(slot, operation, false), (next, Operation::Receive, false)] = pump(flow)[..] else {
         panic!("expected a send followed by a receive");
     };
     assert_eq!(slot, ready);
@@ -55,7 +55,7 @@ fn receive_can_finish_before_send_and_short_suffixes_take_priority() {
     for (count, offset, length) in [(1024, 1024, 15360), (4096, 5120, 11264)] {
         complete(&mut flow, first, true, count).unwrap();
         assert!(flow.needs_immediate_pump());
-        assert_eq!(pump(&mut flow), [(first, Operation::Send { offset, length })]);
+        assert_eq!(pump(&mut flow), [(first, Operation::Send { offset, length }, false)]);
     }
     complete(&mut flow, first, true, 11264).unwrap();
     send_and_receive(&mut flow, second, 11);
@@ -71,8 +71,8 @@ fn handoff_sends_only_the_unconsumed_range_from_the_original_read_buffer() {
     let original = pair[0].bytes_mut().as_ptr();
     let mut pipeline = Pipeline::new(pair, Vec::new(), TransferPrefix::Bytes(5..9));
     let [
-        (slot, Operation::Send { offset: 0, length: 4 }),
-        (_, Operation::Receive),
+        (slot, Operation::Send { offset: 0, length: 4 }, false),
+        (_, Operation::Receive, false),
     ] = pump(&mut pipeline.flow)[..]
     else {
         panic!("expected a prefix and a receive");
@@ -88,8 +88,8 @@ fn prefix_and_eof_wait_for_both_completions_in_either_order() {
         let mut flow = Flow::new(1);
         flow.prefix(17);
         let [
-            (prefix, Operation::Send { offset: 0, length: 17 }),
-            (receive, Operation::Receive),
+            (prefix, Operation::Send { offset: 0, length: 17 }, false),
+            (receive, Operation::Receive, false),
         ] = pump(&mut flow)[..]
         else {
             panic!("expected the prefix send followed by a receive");
@@ -107,12 +107,52 @@ fn prefix_and_eof_wait_for_both_completions_in_either_order() {
 }
 
 #[test]
+fn receive_batches_trigger_at_the_depth_or_free_slot_limit() {
+    let mut flow = Flow::new(3);
+    let [
+        (_, Operation::Receive, true),
+        (second, Operation::Receive, true),
+        (third, Operation::Receive, false),
+    ] = pump(&mut flow)[..]
+    else {
+        panic!("expected only the last initial receive to trigger execution");
+    };
+    // Leave the head pending so ready data fills the slots without starting sends.
+    complete(&mut flow, second, false, 12).unwrap();
+    complete(&mut flow, third, false, 13).unwrap();
+    let [(fourth, Operation::Receive, true), (fifth, Operation::Receive, false)] = pump(&mut flow)[..] else {
+        panic!("expected a two-receive refill");
+    };
+    complete(&mut flow, fourth, false, 14).unwrap();
+    complete(&mut flow, fifth, false, 15).unwrap();
+    assert!(matches!(pump(&mut flow)[..], [(_, Operation::Receive, false)]));
+    assert!(pump(&mut flow).is_empty());
+
+    // Keep the head pending across two rounds so only two slots remain for three receive vacancies.
+    let mut flow = Flow::new(5);
+    let [_, second, third, fourth, _] = receives(&mut flow);
+    for slot in [second, third, fourth] {
+        complete(&mut flow, slot, false, 16).unwrap();
+    }
+    for slot in receives::<3>(&mut flow) {
+        complete(&mut flow, slot, false, 16).unwrap();
+    }
+    assert_eq!((flow.depth - flow.receiving, flow.free.len()), (3, 2));
+    assert!(matches!(
+        pump(&mut flow)[..],
+        [(_, Operation::Receive, true), (_, Operation::Receive, false)]
+    ));
+}
+
+#[test]
 fn partial_submission_failure_only_drains_accepted_requests() {
     let mut flow = Flow::new(2);
     flow.prefix(13);
     let mut accepted = Vec::new();
     let error = flow
-        .pump(|slot, operation| {
+        .pump(|slot, operation, defer| {
+            // The prefix send is immediate, the first receive deferred, and the triggering receive fails.
+            assert_eq!(defer, accepted.len() == 1);
             if accepted.len() == 2 {
                 return Err(io::ErrorKind::ConnectionReset.into());
             }
@@ -135,6 +175,42 @@ fn partial_submission_failure_only_drains_accepted_requests() {
         assert!(flow.retire(request, 16384, &cancelled).is_err());
     }
     assert_eq!((flow.receiving, flow.sending), (0, 0));
+}
+
+#[test]
+fn failed_send_trigger_leaves_only_accepted_sends_in_flight() {
+    let mut flow = Flow::new(3);
+    let [a, b, c] = receives(&mut flow);
+    for slot in [a, b, c] {
+        complete(&mut flow, slot, false, 17).unwrap();
+    }
+    let mut attempts = Vec::new();
+    let error = flow
+        .pump(|slot, operation, defer| {
+            assert!(matches!(operation, Operation::Send { .. }));
+            attempts.push((slot, defer));
+            if slot == c {
+                return Err(io::ErrorKind::ConnectionReset.into());
+            }
+            Ok(())
+        })
+        .unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::ConnectionReset);
+    assert_eq!(attempts, [(a, true), (b, true), (c, false)]);
+    assert_eq!((flow.sending, flow.receiving), (2, 0));
+    let cancelled = RIORESULT {
+        Status: 995,
+        ..Default::default()
+    };
+    for slot in [b, a] {
+        let request = Request {
+            direction: 0,
+            slot,
+            send: true,
+        };
+        flow.retire(request, 16384, &cancelled).unwrap();
+    }
+    assert_eq!(flow.sending, 0);
 }
 
 #[test]
@@ -275,8 +351,8 @@ fn later_receives_wait_for_the_gap_and_resume_in_submission_order_under_backpres
     assert_eq!(
         pump(&mut flow),
         [
-            (a, Operation::Send { offset: 0, length: 11 }),
-            (b, Operation::Send { offset: 0, length: 22 }),
+            (a, Operation::Send { offset: 0, length: 11 }, true),
+            (b, Operation::Send { offset: 0, length: 22 }, false),
         ]
     );
     complete(&mut flow, b, true, 22).unwrap();
@@ -284,7 +360,7 @@ fn later_receives_wait_for_the_gap_and_resume_in_submission_order_under_backpres
     complete(&mut flow, next, false, 0).unwrap();
     assert!(pump(&mut flow).is_empty());
     complete(&mut flow, a, true, 11).unwrap();
-    assert_eq!(pump(&mut flow), [(d, Operation::Send { offset: 0, length: 44 })]);
+    assert_eq!(pump(&mut flow), [(d, Operation::Send { offset: 0, length: 44 }, false)]);
     for (slot, length) in [(d, 44), (c, 33)] {
         assert!(!flow.should_shutdown());
         complete(&mut flow, slot, true, length).unwrap();
@@ -302,9 +378,9 @@ fn batched_receives_refill_a_low_window_and_send_the_closed_gap_in_order() {
     complete(&mut flow, first, false, 11).unwrap();
     assert!(flow.needs_immediate_pump());
     let submitted = pump(&mut flow);
-    assert_eq!(submitted[0], (first, Operation::Send { offset: 0, length: 11 }));
-    assert_eq!(submitted[1], (second, Operation::Send { offset: 0, length: 12 }));
-    let [(_, Operation::Receive), (_, Operation::Receive)] = submitted[2..] else {
+    assert_eq!(submitted[0], (first, Operation::Send { offset: 0, length: 11 }, true));
+    assert_eq!(submitted[1], (second, Operation::Send { offset: 0, length: 12 }, false));
+    let [(_, Operation::Receive, true), (_, Operation::Receive, false)] = submitted[2..] else {
         panic!("expected both receives to be replenished");
     };
     complete(&mut flow, fourth, false, 0).unwrap();
@@ -312,18 +388,30 @@ fn batched_receives_refill_a_low_window_and_send_the_closed_gap_in_order() {
     assert!(pump(&mut flow).is_empty());
     complete(&mut flow, third, false, 13).unwrap();
     assert!(flow.needs_immediate_pump());
-    assert_eq!(pump(&mut flow), [(third, Operation::Send { offset: 0, length: 13 })]);
+    assert_eq!(
+        pump(&mut flow),
+        [(third, Operation::Send { offset: 0, length: 13 }, false)]
+    );
 }
 
 #[test]
 fn early_eof_stops_replenishment_but_waits_for_earlier_data_and_later_receives() {
-    let mut flow = Flow::new(3);
-    let [first, eof, last] = receives(&mut flow);
+    let mut flow = Flow::new(4);
+    let [first, second, eof, last] = receives(&mut flow);
     complete(&mut flow, eof, false, 0).unwrap();
     assert!(pump(&mut flow).is_empty());
     assert!(!flow.should_shutdown());
+    complete(&mut flow, second, false, 18).unwrap();
+    assert!(pump(&mut flow).is_empty());
     complete(&mut flow, first, false, 17).unwrap();
-    assert_eq!(pump(&mut flow), [(first, Operation::Send { offset: 0, length: 17 })]);
+    assert_eq!(
+        pump(&mut flow),
+        [
+            (first, Operation::Send { offset: 0, length: 17 }, true),
+            (second, Operation::Send { offset: 0, length: 18 }, false),
+        ]
+    );
+    complete(&mut flow, second, true, 18).unwrap();
     complete(&mut flow, first, true, 17).unwrap();
     assert!(pump(&mut flow).is_empty());
     assert!(!flow.should_shutdown());
@@ -339,7 +427,7 @@ fn data_beyond_an_ordered_eof_is_never_forwarded() {
     complete(&mut flow, first, false, 0).unwrap();
     assert!(pump(&mut flow).is_empty());
     complete(&mut flow, second, false, 7).unwrap();
-    assert!(flow.pump(|_, _| panic!("unexpected submission after EOF")).is_err());
+    assert!(flow.pump(|_, _, _| panic!("unexpected submission after EOF")).is_err());
 }
 
 #[test]

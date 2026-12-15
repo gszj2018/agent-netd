@@ -28,6 +28,30 @@ fn state_with_buffer(capacity: u32) -> (IoState, RegisteredBuffer, Arc<BufferSlo
 }
 
 #[test]
+fn cancelled_tls_switch_revokes_the_ordinary_slot_and_drops_the_reply() {
+    let control = control();
+    let (stream, _buffer, slot) = state_with_buffer(64);
+    let mut cx = Context::from_waker(Waker::noop());
+    assert!(
+        pin!(stream.start_traffic(true, true, &control))
+            .poll(&mut cx)
+            .is_pending()
+    );
+    let upgrade = stream.take_requests().upgrade.unwrap();
+    assert!(upgrade.result.is_closed());
+    assert!(Arc::ptr_eq(&upgrade.write, &slot));
+    assert!(matches!(
+        stream.poll_chunk(&mut cx, 0..1, &control),
+        Poll::Ready(Err(_))
+    ));
+    assert!(stream.outgoing().is_err());
+    assert!(matches!(
+        stream.poll_write_vectored(&mut cx, &[IoSlice::new(b"!")], &control),
+        Poll::Ready(Err(_))
+    ));
+}
+
+#[test]
 fn pending_write_does_not_accept_a_cancelled_callers_slice() {
     let control = control();
     let (stream, _buffer, slot) = state_with_buffer(4);

@@ -23,6 +23,13 @@ mod resources;
 mod stream;
 mod tls;
 
+fn clone_error(error: &io::Error) -> io::Error {
+    match error.raw_os_error() {
+        Some(code) => io::Error::from_raw_os_error(code),
+        None => io::Error::new(error.kind(), error.to_string()),
+    }
+}
+
 pub struct RioService(Worker);
 
 impl Service for RioService {

@@ -237,7 +237,7 @@ impl Engine {
         for connection in self.connections.values_mut() {
             if stopping || connection.cancelled() {
                 connection.close(stopped_error());
-            } else if let Err(error) = connection.process() {
+            } else if let Err(error) = connection.process(&mut self.pool) {
                 connection.close(error);
             }
         }
