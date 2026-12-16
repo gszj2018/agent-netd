@@ -26,7 +26,7 @@ use crate::{
     destination::{Destination, Host},
     outbound::{Route, SelectedRoute},
     relay::TransferStats,
-    tcp::{Session, tls::Backend},
+    tcp::tls::Backend,
 };
 
 use super::{
@@ -36,20 +36,20 @@ use super::{
     http::{prepare_request, prepare_response},
 };
 
-pub(crate) struct ProviderSession<S: Session> {
+pub(crate) struct ProviderSession {
     tasks: Tasks,
     completed: mpsc::UnboundedReceiver<Completion>,
     pending_completion: Option<Completion>,
-    state: Arc<State<S>>,
+    state: Arc<State>,
 }
 
-struct State<S: Session> {
+struct State {
     context: SessionContext,
     config: Arc<RuntimeConfig>,
     target: Destination,
     route: Route,
     audit: AuditLog,
-    client: HttpsClient<S>,
+    client: HttpsClient,
     next_id: AtomicU64,
     slots: Arc<Semaphore>,
     completed: mpsc::UnboundedSender<Completion>,
@@ -57,18 +57,17 @@ struct State<S: Session> {
     received: Arc<AtomicU64>,
 }
 
-impl<S: Session> ProviderSession<S> {
+impl ProviderSession {
     pub(crate) fn new(
         config: Arc<RuntimeConfig>,
         target: Destination,
         route: SelectedRoute,
         context: SessionContext,
         audit: AuditLog,
-        tcp: S::Connector,
     ) -> Self {
         let tasks = Tasks::new();
         let route_kind = route.kind();
-        let client = connector::client::<S>(&config, target.clone(), route, tasks.executor(), tcp);
+        let client = connector::client(&config, target.clone(), route, tasks.executor());
         let slots = Arc::new(Semaphore::new(
             config.static_config.limits.max_http_streams_per_connection as usize,
         ));
@@ -93,8 +92,8 @@ impl<S: Session> ProviderSession<S> {
         }
     }
 
-    pub(crate) async fn run(&mut self, client: &mut S::Stream, server: Arc<ServerConfig>) -> Outcome {
-        let (tls, h2) = match S::Tls::accept(client, server).await {
+    pub(crate) async fn run<B: Backend>(&mut self, client: &mut B::Stream, server: Arc<ServerConfig>) -> Outcome {
+        let (tls, h2) = match B::accept(client, server).await {
             Ok(tls) => tls,
             Err(_) => {
                 tracing::debug!(
@@ -170,7 +169,7 @@ impl<S: Session> ProviderSession<S> {
     }
 }
 
-impl<S: Session> State<S> {
+impl State {
     async fn handle(&self, mut request: Request<Incoming>) -> Response<ProxyBody> {
         let version = request.version();
         // Completed records retain their permits until the session drains them,

@@ -18,7 +18,7 @@ async fn releasing_the_last_handshake_slot_allows_two_prefetches_without_another
         let mut view = RioBuffers::new(&mut stream).unwrap();
         peer.write_all(b"!").await.unwrap();
         assert_eq!(poll_fn(|cx| view.poll_receive(cx, 0..1)).await.unwrap(), 1);
-        view.start_traffic(true).await.unwrap();
+        view.start_traffic().await.unwrap();
         view.received(|bytes| assert_eq!(bytes[0], b'!')).unwrap();
         view.release_received();
         view.release_received();

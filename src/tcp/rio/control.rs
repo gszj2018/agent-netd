@@ -264,7 +264,7 @@ impl Client {
 
     async fn connect_one(&self, scope: &Scope, address: SocketAddr) -> io::Result<RioStream> {
         // Bound outstanding native connection setup (including cancelled requests).
-        // Established connections do not retain a permit; Provider pool size is unchanged.
+        // Established connections do not retain a connection setup permit.
         let permit = self
             .connecting
             .clone()

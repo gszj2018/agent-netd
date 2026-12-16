@@ -1,4 +1,4 @@
-//! Unbuffered TLS over exclusive, completion-based ciphertext slots.
+//! Unbuffered TLS server over exclusive, completion-based ciphertext slots.
 
 use std::{
     future::poll_fn,
@@ -9,9 +9,7 @@ use std::{
 };
 
 use rustls::{
-    ClientConfig, ServerConfig,
-    client::{ClientConnectionData, UnbufferedClientConnection},
-    pki_types::ServerName,
+    ServerConfig,
     server::{ServerConnectionData, UnbufferedServerConnection},
     unbuffered::{
         ConnectionState, EncodeError, EncodeTlsData, EncryptError, TransmitTlsData, UnbufferedStatus, WriteTraffic,
@@ -69,58 +67,15 @@ fn invalid() -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, "invalid TLS record or buffer state")
 }
 
-trait Connection: Send + Unpin + 'static {
-    type Data: Send;
-    fn records<'c, 'i>(&'c mut self, input: &'i mut [u8]) -> UnbufferedStatus<'c, 'i, Self::Data>;
-    fn handshaking(&self) -> bool;
-    fn h2(&self) -> bool;
-}
-
-macro_rules! connection {
-    ($connection:ty, $data:ty) => {
-        impl Connection for $connection {
-            type Data = $data;
-
-            fn records<'c, 'i>(&'c mut self, input: &'i mut [u8]) -> UnbufferedStatus<'c, 'i, Self::Data> {
-                self.process_tls_records(input)
-            }
-
-            fn handshaking(&self) -> bool {
-                self.is_handshaking()
-            }
-
-            fn h2(&self) -> bool {
-                self.alpn_protocol() == Some(b"h2")
-            }
-        }
-    };
-}
-
-connection!(UnbufferedClientConnection, ClientConnectionData);
-connection!(UnbufferedServerConnection, ServerConnectionData);
-
-pub(in crate::tcp) async fn connect<'a, T: TlsTransport + 'a>(
-    io: T,
-    config: Arc<ClientConfig>,
-    name: ServerName<'static>,
-) -> io::Result<TlsStream<'a, T, UnbufferedClientConnection>> {
-    if config.enable_early_data {
-        return Err(invalid());
-    }
-    let client = UnbufferedClientConnection::new_with_alpn(config, name, vec![b"h2".to_vec(), b"http/1.1".to_vec()])
-        .map_err(|_| invalid())?;
-    TlsStream::handshake(io, client, false).await
-}
-
 pub(in crate::tcp) async fn accept<'a, T: TlsTransport + 'a>(
     io: T,
     config: Arc<ServerConfig>,
-) -> io::Result<TlsStream<'a, T, UnbufferedServerConnection>> {
+) -> io::Result<TlsStream<'a, T>> {
     if config.max_early_data_size != 0 {
         return Err(invalid());
     }
     let server = UnbufferedServerConnection::new(config).map_err(|_| invalid())?;
-    TlsStream::handshake(io, server, true).await
+    TlsStream::handshake(io, server).await
 }
 
 #[derive(Default)]
@@ -155,11 +110,11 @@ impl Plaintext {
 }
 
 // Only states borrowing the connection (not the incoming slice) may leave a loan.
-enum Step<'c, D> {
+enum Step<'c> {
     Read,
-    Write(WriteTraffic<'c, D>),
-    Encode(EncodeTlsData<'c, D>),
-    Transmit(TransmitTlsData<'c, D>),
+    Write(WriteTraffic<'c, ServerConnectionData>),
+    Encode(EncodeTlsData<'c, ServerConnectionData>),
+    Transmit(TransmitTlsData<'c, ServerConnectionData>),
     NeedInput,
     PeerClosed,
     Closed,
@@ -188,7 +143,9 @@ impl ReadBatch<'_, '_> {
     }
 }
 
-fn control_encoder<D>(mut state: EncodeTlsData<'_, D>) -> impl FnMut(&mut [u8]) -> io::Result<Result<usize, usize>> {
+fn control_encoder(
+    mut state: EncodeTlsData<'_, ServerConnectionData>,
+) -> impl FnMut(&mut [u8]) -> io::Result<Result<usize, usize>> {
     move |bytes| match state.encode(bytes) {
         Ok(n) => Ok(Ok(n)),
         Err(EncodeError::InsufficientSize(error)) => Ok(Err(error.required_size)),
@@ -196,29 +153,29 @@ fn control_encoder<D>(mut state: EncodeTlsData<'_, D>) -> impl FnMut(&mut [u8]) 
     }
 }
 
-struct Records<C> {
-    connection: C,
+struct Records {
+    connection: UnbufferedServerConnection,
     input: Input,
     plaintext: Plaintext,
 }
 
-struct Core<T, C> {
+struct Core<T> {
     io: T,
-    records: Records<C>,
+    records: Records,
     output: Output,
     gather: Vec<u8>,
     peer_closed: bool,
     closing: bool,
 }
 
-impl<C: Connection> Records<C> {
+impl Records {
     fn decode<'c>(
-        connection: &'c mut C,
+        connection: &'c mut UnbufferedServerConnection,
         plaintext: &mut Plaintext,
         input: &mut [u8],
         mut target: Option<&mut ReadBuf<'_>>,
-    ) -> io::Result<(usize, Step<'c, C::Data>)> {
-        let UnbufferedStatus { mut discard, state } = connection.records(input);
+    ) -> io::Result<(usize, Step<'c>)> {
+        let UnbufferedStatus { mut discard, state } = connection.process_tls_records(input);
         let step = match state.map_err(|_| invalid())? {
             ConnectionState::ReadTraffic(mut traffic) => {
                 while let Some(record) = traffic.next_record() {
@@ -240,7 +197,7 @@ impl<C: Connection> Records<C> {
     }
 
     // Writers and the control driver only see the prefix left open by the last step.
-    fn step(&mut self, io: &mut impl TlsTransport) -> io::Result<Step<'_, C::Data>> {
+    fn step(&mut self, io: &mut impl TlsTransport) -> io::Result<Step<'_>> {
         let (discard, step) = self.input.access(io, |input| {
             Self::decode(&mut self.connection, &mut self.plaintext, input, None)
         })?;
@@ -304,7 +261,7 @@ impl<C: Connection> Records<C> {
     }
 }
 
-impl<T: TlsTransport, C: Connection> Core<T, C> {
+impl<T: TlsTransport> Core<T> {
     fn poll_input(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         // Consume completed receives before reporting a later transport failure.
         // When blocked, drive short sends without waiting for them to finish.
@@ -330,7 +287,7 @@ impl<T: TlsTransport, C: Connection> Core<T, C> {
                     tx.done();
                 }
                 Step::PeerClosed | Step::Closed => {
-                    if self.records.connection.handshaking() {
+                    if self.records.connection.is_handshaking() {
                         return Err(io::ErrorKind::UnexpectedEof.into());
                     }
                     self.peer_closed = true;
@@ -338,7 +295,7 @@ impl<T: TlsTransport, C: Connection> Core<T, C> {
                     return Ok(self);
                 }
                 Step::NeedInput | Step::Write(_) => {
-                    if !self.records.connection.handshaking() {
+                    if !self.records.connection.is_handshaking() {
                         return Ok(self);
                     }
                     poll_fn(|cx| self.records.input.poll_more(&mut self.io, cx, false)).await?;
@@ -366,26 +323,25 @@ impl Wake for Waiters {
     }
 }
 
-type Control<'a, T, C> = Pin<Box<dyn Future<Output = io::Result<Core<T, C>>> + Send + 'a>>;
+type Control<'a, T> = Pin<Box<dyn Future<Output = io::Result<Core<T>>> + Send + 'a>>;
 
 #[cfg_attr(
     not(windows),
     expect(unreachable_pub, reason = "public associated type only on Windows")
 )]
-pub struct TlsStream<'a, T, C> {
-    core: Option<Core<T, C>>,
-    control: Option<Control<'a, T, C>>,
+pub struct TlsStream<'a, T> {
+    core: Option<Core<T>>,
+    control: Option<Control<'a, T>>,
     read_error: Option<io::Error>,
     waiters: Arc<Waiters>,
     relay: Waker,
     pub(in crate::tcp) h2: bool,
 }
 
-impl<'a, T, C> TlsStream<'a, T, C> {
-    async fn handshake(io: T, connection: C, downstream: bool) -> io::Result<Self>
+impl<'a, T> TlsStream<'a, T> {
+    async fn handshake(io: T, connection: UnbufferedServerConnection) -> io::Result<Self>
     where
         T: TlsTransport + 'a,
-        C: Connection,
     {
         if io.capacity() == 0 {
             return Err(invalid());
@@ -405,12 +361,12 @@ impl<'a, T, C> TlsStream<'a, T, C> {
         .control()
         .await?;
         if !core.peer_closed {
-            core.io.start_traffic(downstream).await?;
+            core.io.start_traffic().await?;
             core.records.input.release_consumed(&mut core.io);
         }
         let waiters = Arc::<Waiters>::default();
         Ok(Self {
-            h2: core.records.connection.h2(),
+            h2: core.records.connection.alpn_protocol() == Some(b"h2"),
             core: Some(core),
             control: None,
             read_error: None,
@@ -423,11 +379,10 @@ impl<'a, T, C> TlsStream<'a, T, C> {
         &mut self,
         cx: &mut Context<'_>,
         writer: bool,
-        mut operation: impl FnMut(&mut Core<T, C>, &mut Context<'_>) -> Poll<io::Result<Option<R>>>,
+        mut operation: impl FnMut(&mut Core<T>, &mut Context<'_>) -> Poll<io::Result<Option<R>>>,
     ) -> Poll<io::Result<R>>
     where
         T: TlsTransport + 'a,
-        C: Connection,
     {
         let index = usize::from(writer);
         self.waiters.0.lock().unwrap()[index] = Some(cx.waker().clone());
@@ -459,7 +414,7 @@ impl<'a, T, C> TlsStream<'a, T, C> {
     }
 }
 
-impl<'a, T: TlsTransport + 'a, C: Connection> AsyncRead for TlsStream<'a, T, C> {
+impl<'a, T: TlsTransport + 'a> AsyncRead for TlsStream<'a, T> {
     fn poll_read(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
         if buf.remaining() == 0 {
             return Poll::Ready(Ok(()));
@@ -523,14 +478,30 @@ impl<'a, T: TlsTransport + 'a, C: Connection> AsyncRead for TlsStream<'a, T, C> 
     }
 }
 
-impl<'a, T: TlsTransport + 'a, C: Connection> AsyncWrite for TlsStream<'a, T, C> {
+impl<'a, T: TlsTransport + 'a> AsyncWrite for TlsStream<'a, T> {
     fn poll_write(mut self: Pin<&mut Self>, cx: &mut Context<'_>, data: &[u8]) -> Poll<io::Result<usize>> {
         let prefix = &data[..data.len().min(WRITE_BUDGET)];
         self.as_mut().poll_write_vectored(cx, &[IoSlice::new(prefix)])
     }
 
-    fn is_write_vectored(&self) -> bool {
-        true
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        self.poll_io(cx, true, |core, cx| {
+            core.output.poll_flush(&mut core.io, cx).map_ok(Some)
+        })
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        self.poll_io(cx, true, |core, cx| {
+            ready!(core.output.poll_flush(&mut core.io, cx))?;
+            if !core.closing {
+                if core.encrypt(None)?.is_none() {
+                    return Poll::Ready(Ok(None));
+                }
+                core.closing = true;
+                ready!(core.output.poll_flush(&mut core.io, cx))?;
+            }
+            core.io.poll_shutdown(cx).map_ok(Some)
+        })
     }
 
     fn poll_write_vectored(
@@ -556,28 +527,12 @@ impl<'a, T: TlsTransport + 'a, C: Connection> AsyncWrite for TlsStream<'a, T, C>
         })
     }
 
-    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        self.poll_io(cx, true, |core, cx| {
-            core.output.poll_flush(&mut core.io, cx).map_ok(Some)
-        })
-    }
-
-    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        self.poll_io(cx, true, |core, cx| {
-            ready!(core.output.poll_flush(&mut core.io, cx))?;
-            if !core.closing {
-                if core.encrypt(None)?.is_none() {
-                    return Poll::Ready(Ok(None));
-                }
-                core.closing = true;
-                ready!(core.output.poll_flush(&mut core.io, cx))?;
-            }
-            core.io.poll_shutdown(cx).map_ok(Some)
-        })
+    fn is_write_vectored(&self) -> bool {
+        true
     }
 }
 
-impl<T: TlsTransport, C: Connection> Core<T, C> {
+impl<T: TlsTransport> Core<T> {
     fn encrypt(&mut self, segments: Option<&[IoSlice<'_>]>) -> io::Result<Option<usize>> {
         let mut write = match self.records.step(&mut self.io)? {
             Step::Write(write) => write,

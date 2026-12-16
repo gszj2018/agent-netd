@@ -1,4 +1,4 @@
-//! Business TCP transport contracts. The concrete backend is selected at service startup.
+//! Business TCP transport contracts. Provider HTTPS always uses Tokio for outbound connections.
 
 use std::{fmt::Debug, future::Future, io, net::SocketAddr};
 
@@ -16,6 +16,7 @@ mod tokio;
 #[path = "../unit_tests/tcp/mod_tests.rs"]
 mod tests;
 
+pub(crate) use self::tokio::TokioConnector;
 pub use self::tokio::TokioService;
 pub use protocol::{ProtocolRead, ProtocolWrite};
 #[cfg(windows)]

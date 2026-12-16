@@ -5,60 +5,58 @@ use std::{
     time::Duration,
 };
 
-use hyper_util::client::legacy::connect::Connection;
 use rustls::version;
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
+    net::TcpStream,
     time::timeout,
 };
+use tokio_rustls::TlsConnector;
 
 use crate::{
     relay::TransferStats,
-    tcp::{Connector, Listener, ProtocolRead, ProtocolWrite, RioService, Service, Session, tls::Backend},
+    tcp::{Listener, ProtocolRead, RioService, Service, Session, tls::Backend},
     unit_test_kit::support::{
         io_config,
         tls::{DOMAIN, configs},
     },
 };
 
-use super::{RioBuffers, RioTls, unbuffered};
+use super::RioTls;
 
 #[tokio::test]
 async fn rio_tls_uses_both_registered_directions_and_drains_after_cancellation() {
     timeout(Duration::from_secs(30), async {
-        for (capacity, blocks) in [(113, 10), (32768, 4), (32768, 10), (131072, 10)] {
+        for (capacity, watermark) in [(113, 0), (32768, 4), (32768, 0), (131072, 0)] {
             let mut config = io_config(true, capacity);
             let rio = config.rio.as_mut().unwrap();
             rio.depth = 4;
-            rio.max_buffers = blocks;
+            rio.max_buffers = 4;
+            rio.low_watermark = watermark;
             let service = RioService::start(&config, 2).await.unwrap();
             let mut listener = service.bind("127.0.0.1:0".parse().unwrap()).await.unwrap();
             let address = Listener::local_addr(&listener).unwrap();
             for cancel in [true, false] {
-                let mut upstream = service.session();
                 let mut downstream = service.session();
-                let (client, accepted) = tokio::join!(upstream.connector().connect(address), listener.accept());
+                let (client, accepted) = tokio::join!(TcpStream::connect(address), listener.accept());
                 let mut client = client.unwrap();
                 let (mut server, _) = accepted.unwrap();
                 downstream.track_downstream(&server);
-                client.send_segments(&mut [io::IoSlice::new(b"ready")]).await.unwrap();
-                client.flush_writes().await.unwrap();
+                client.write_all(b"ready").await.unwrap();
                 server
                     .receive_exact(5, |bytes| assert_eq!(bytes, b"ready"))
                     .await
                     .unwrap();
                 let (client_config, server_config) = configs(&version::TLS13);
+                let connector = TlsConnector::from(client_config);
                 let (client, server_tls) = tokio::join!(
-                    unbuffered::connect(
-                        RioBuffers::new(client).unwrap(),
-                        client_config,
-                        DOMAIN.try_into().unwrap()
-                    ),
+                    connector.connect(DOMAIN.try_into().unwrap(), client),
                     RioTls::accept(&mut server, server_config),
                 );
                 let mut client = client.unwrap();
                 let (mut server_tls, h2) = server_tls.unwrap();
-                assert!(h2 && client.connected().is_negotiated_h2());
+                assert!(h2);
+                assert_eq!(client.get_ref().1.alpn_protocol(), Some(b"h2".as_slice()));
                 let mut byte = [0];
                 assert!(
                     pin!(server_tls.read(&mut byte))
@@ -77,12 +75,7 @@ async fn rio_tls_uses_both_registered_directions_and_drains_after_cancellation()
                     let (mut client_read, mut client_write) = tokio::io::split(&mut client);
                     let (mut server_read, mut server_write) = tokio::io::split(&mut server_tls);
                     let send = async {
-                        let parts = [io::IoSlice::new(&payload[..9]), io::IoSlice::new(&payload[9..])];
-                        let accepted = client_write.write_vectored(&parts).await.unwrap();
-                        if capacity == 131072 {
-                            assert_eq!(accepted, 65536);
-                        }
-                        client_write.write_all(&payload[accepted..]).await.unwrap();
+                        client_write.write_all(&payload).await.unwrap();
                         client_write.shutdown().await.unwrap();
                     };
                     let receive = async {
@@ -91,7 +84,12 @@ async fn rio_tls_uses_both_registered_directions_and_drains_after_cancellation()
                         assert_eq!(bytes, payload);
                     };
                     let respond = async {
-                        server_write.write_all(&reverse).await.unwrap();
+                        let parts = [io::IoSlice::new(&reverse[..9]), io::IoSlice::new(&reverse[9..])];
+                        let accepted = server_write.write_vectored(&parts).await.unwrap();
+                        if capacity == 131072 {
+                            assert_eq!(accepted, 65536);
+                        }
+                        server_write.write_all(&reverse[accepted..]).await.unwrap();
                         server_write.flush().await.unwrap();
                     };
                     let mut bytes = vec![0; reverse.len()];
@@ -101,10 +99,10 @@ async fn rio_tls_uses_both_registered_directions_and_drains_after_cancellation()
                     server_write.shutdown().await.unwrap();
                     assert_eq!(client_read.read(&mut byte).await.unwrap(), 0);
                 }
-                drop((client, server_tls));
+                drop(server_tls);
                 drop(server);
                 downstream.finish(&mut TransferStats::default()).await.unwrap();
-                upstream.finish(&mut TransferStats::default()).await.unwrap();
+                drop(client);
             }
             drop(listener);
             service.shutdown().await.unwrap();

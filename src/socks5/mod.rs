@@ -84,7 +84,7 @@ struct Session<S: tcp::Session> {
     command: Option<Command>,
     target: Option<Target>,
     stats: TransferStats,
-    provider: Option<ProviderSession<S>>,
+    provider: Option<ProviderSession>,
     tcp: S,
 }
 
@@ -179,9 +179,8 @@ impl<S: tcp::Session> Session<S> {
                 route,
                 self.context,
                 audit.clone(),
-                self.tcp.connector().clone(),
             ));
-            return provider.run(&mut client, server).await;
+            return provider.run::<S::Tls>(&mut client, server).await;
         }
 
         let connected = match outbound::connect(&target, &route, self.tcp.connector()).await {

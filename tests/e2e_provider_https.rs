@@ -17,15 +17,8 @@ use hyper::{
     service::service_fn,
 };
 use hyper_util::rt::{TokioExecutor, TokioIo};
-use rcgen::{
-    BasicConstraints, CertificateParams, CertifiedIssuer, DnType, ExtendedKeyUsagePurpose, IsCa, KeyPair,
-    KeyUsagePurpose,
-};
-use rustls::{
-    ClientConfig, RootCertStore, ServerConfig,
-    crypto::aws_lc_rs,
-    pki_types::{CertificateDer, PrivatePkcs8KeyDer, ServerName, pem::PemObject},
-};
+use rcgen::{CertifiedIssuer, KeyPair};
+use rustls::pki_types::ServerName;
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::TcpListener,
@@ -33,9 +26,14 @@ use tokio::{
     task::JoinSet,
     time::timeout,
 };
-use tokio_rustls::{TlsAcceptor, TlsConnector, client::TlsStream};
+use tokio_rustls::client::TlsStream;
 
-use support::{config::path_value, e2e::run_cli, socks5::Server};
+use support::{
+    config::path_value,
+    e2e::run_cli,
+    provider::{connect_tls, connector, root_ca, tls_endpoint, tunnel, write_file},
+    socks5::Server,
+};
 
 mod support;
 
@@ -58,50 +56,6 @@ fn full(value: &'static str) -> TestBody {
     Full::new(Bytes::from_static(value.as_bytes())).boxed_unsync()
 }
 
-fn root_ca(name: &str) -> CertifiedIssuer<'static, KeyPair> {
-    let mut params = CertificateParams::default();
-    params.distinguished_name.push(DnType::CommonName, name);
-    params.is_ca = IsCa::Ca(BasicConstraints::Constrained(0));
-    params.key_usages = vec![KeyUsagePurpose::KeyCertSign];
-    CertifiedIssuer::self_signed(params, KeyPair::generate().unwrap()).unwrap()
-}
-
-fn write_file(root: &Path, name: &str, content: &str) {
-    let path = root.join(name);
-    fs::write(&path, content).unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
-    }
-}
-
-async fn tunnel(server: &Server, domain: &str, port: u16) -> tokio::net::TcpStream {
-    let mut stream = server.connect().await;
-    let mut request = vec![5, 1, 0, 5, 1, 0, 3, domain.len() as u8];
-    request.extend(domain.as_bytes());
-    request.extend(port.to_be_bytes());
-    stream.write_all(&request).await.unwrap();
-    let mut reply = [0; 12];
-    stream.read_exact(&mut reply).await.unwrap();
-    assert_eq!(reply, [5, 0, 5, 0, 0, 1, 0, 0, 0, 0, 0, 0]);
-    stream
-}
-
-fn connector(root: &Path, h2: bool) -> TlsConnector {
-    let mut roots = RootCertStore::empty();
-    roots
-        .add(CertificateDer::from_pem_file(root.join("downstream.crt")).unwrap())
-        .unwrap();
-    let mut config = ClientConfig::builder_with_provider(Arc::new(aws_lc_rs::default_provider()))
-        .with_safe_default_protocol_versions()
-        .unwrap()
-        .with_root_certificates(roots)
-        .with_no_client_auth();
-    config.alpn_protocols = vec![if h2 { b"h2".to_vec() } else { b"http/1.1".to_vec() }];
-    TlsConnector::from(Arc::new(config))
-}
-
 async fn connect(
     server: &Server,
     domain: &'static str,
@@ -109,35 +63,7 @@ async fn connect(
     root: &Path,
     h2: bool,
 ) -> TlsStream<tokio::net::TcpStream> {
-    let stream = tunnel(server, domain, port).await;
-    let tls = connector(root, h2)
-        .connect(ServerName::try_from(domain).unwrap(), stream)
-        .await
-        .unwrap();
-    let expected = if h2 { b"h2".as_slice() } else { b"http/1.1" };
-    assert_eq!(tls.get_ref().1.alpn_protocol(), Some(expected));
-    tls
-}
-
-fn tls_endpoint(domain: &str, issuer: &CertifiedIssuer<'_, KeyPair>, h2: bool) -> TlsAcceptor {
-    let key = KeyPair::generate().unwrap();
-    let mut params = CertificateParams::new(vec![domain.to_owned()]).unwrap();
-    params.distinguished_name.push(DnType::CommonName, domain);
-    params.key_usages = vec![KeyUsagePurpose::DigitalSignature];
-    params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
-    params.use_authority_key_identifier_extension = true;
-    let cert = params.signed_by(&key, issuer).unwrap();
-    let mut tls = ServerConfig::builder_with_provider(Arc::new(aws_lc_rs::default_provider()))
-        .with_safe_default_protocol_versions()
-        .unwrap()
-        .with_no_client_auth()
-        .with_single_cert(
-            vec![cert.der().clone()],
-            PrivatePkcs8KeyDer::from(key.serialize_der()).into(),
-        )
-        .unwrap();
-    tls.alpn_protocols = vec![if h2 { b"h2".to_vec() } else { b"http/1.1".to_vec() }];
-    TlsAcceptor::from(Arc::new(tls))
+    connect_tls(server.connect().await, domain, port, root, h2).await
 }
 
 async fn check_downstream_close(server: &Server, domain: &'static str, port: u16, root: &Path, h2: bool) {
@@ -165,7 +91,7 @@ async fn check_downstream_close(server: &Server, domain: &'static str, port: u16
 }
 
 async fn reject_invalid_tls(server: &Server, root: &Path, port: u16, downstream: &CertifiedIssuer<'_, KeyPair>) {
-    let stream = tunnel(server, "localhost", port).await;
+    let stream = tunnel(server.connect().await, "localhost", port).await;
     let address = stream.local_addr().unwrap();
     let wrong_name = ServerName::try_from("wrong.example").unwrap();
     assert!(connector(root, false).connect(wrong_name, stream).await.is_err());
@@ -196,10 +122,14 @@ async fn reject_invalid_tls(server: &Server, root: &Path, port: u16, downstream:
 
 #[tokio::test]
 async fn provider_https_service() {
-    timeout(Duration::from_secs(60), async {
-        let cases = [(false, true, false), (true, false, true)];
+    timeout(Duration::from_secs(150), async {
+        let cases = [(false, false), (false, true), (true, false), (true, true)];
         let modes = [true].into_iter().chain(cfg!(windows).then_some(false));
-        for (optimize, (downstream_h2, upstream_h2, via_socks)) in modes.flat_map(|mode| cases.map(|case| (mode, case))) {
+        let matrix = modes.flat_map(|mode| cases.map(|case| (mode, false, case)));
+        #[cfg(windows)]
+        let matrix = matrix.chain([(true, true, (false, false)), (true, true, (true, false))]);
+        for (optimize, limited, (downstream_h2, upstream_h2)) in matrix {
+            let via_socks = downstream_h2;
             let temp = tempfile::tempdir().unwrap();
             let root = temp.path().canonicalize().unwrap();
             let downstream = root_ca("Test Downstream Root CA");
@@ -250,7 +180,8 @@ async fn provider_https_service() {
                         }
                         let tls = acceptor.accept(tcp).await.unwrap();
                         assert_eq!(tls.get_ref().1.server_name(), Some(domain));
-                        assert_eq!(tls.get_ref().1.alpn_protocol() == Some(b"h2"), upstream_h2);
+                        let expected = if upstream_h2 { b"h2".as_slice() } else { b"http/1.1" };
+                        assert_eq!(tls.get_ref().1.alpn_protocol(), Some(expected));
                         let service = service_fn(move |request: Request<Incoming>| {
                             let seen = seen.clone();
                             let stream_receiver = stream_receiver.clone();
@@ -305,6 +236,11 @@ async fn provider_https_service() {
                 |main, policy| {
                     drop(rpc_reservation);
                     main["optimize"]["io"]["enabled"] = optimize.into();
+                    if limited {
+                        // Two active downstreams consume the entire pool without either upgrading.
+                        main["optimize"]["io"]["rio"]["max_buffers"] = 4.into();
+                        main["optimize"]["io"]["rio"]["low_watermark"] = 4.into();
+                    }
                     main["provider_auth"]["ca"]["cert_file"] = path_value(&root.join("downstream.crt"));
                     main["provider_auth"]["ca"]["key_file"] = path_value(&root.join("downstream.key"));
                     main["provider_auth"]["upstream_ca_file"] = path_value(&root.join("upstream.crt"));
@@ -357,15 +293,18 @@ async fn provider_https_service() {
                     .unwrap();
                 assert_eq!(response.status(), StatusCode::OK);
                 let mut body = response.into_body();
-                assert_eq!(
-                    body.frame().await.unwrap().unwrap().into_data().unwrap(),
-                    b"data: first\n\n".as_slice()
-                );
+                let mut first = Vec::new();
+                while first.len() < b"data: first\n\n".len() {
+                    first.extend(body.frame().await.unwrap().unwrap().into_data().unwrap());
+                }
+                assert_eq!(first, b"data: first\n\n");
                 // Commit new credentials while an HTTP/2 SSE stream is active.
                 write_file(&root, "secrets.yaml", &secrets("fictional-new-key"));
                 let output = run_cli(&root, &["reload", "--rpc-tcp", &rpc]);
                 assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
                 assert!(String::from_utf8_lossy(&output.stdout).contains("generation 2"));
+                // With SSE still active, an HTTP/1.1 upstream needs another socket even at the pool limit.
+                let second = connect(&server, domain, port, &root, true).await;
                 let response = sender
                     .send_request(request("/old-session", Some("placeholder")))
                     .await
@@ -375,7 +314,6 @@ async fn provider_https_service() {
                     response.into_body().collect().await.unwrap().to_bytes(),
                     b"response".as_slice()
                 );
-                let second = connect(&server, domain, port, &root, true).await;
                 let (mut second_sender, connection) =
                     hyper::client::conn::http2::handshake(TokioExecutor::new(), TokioIo::new(second))
                         .await

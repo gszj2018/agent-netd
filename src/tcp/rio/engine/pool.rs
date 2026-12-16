@@ -87,11 +87,9 @@ impl BufferPool {
         Ok([self.idle.pop().unwrap(), self.idle.pop().unwrap()])
     }
 
-    pub(super) fn tls_pair(&mut self, downstream: bool) -> io::Result<Option<[RegisteredBuffer; 2]>> {
+    pub(super) fn tls_pair(&mut self) -> io::Result<Option<[RegisteredBuffer; 2]>> {
         self.reclaim_retired();
-        // Don't spend the last pair on a downstream before it can open its first upstream.
-        let needed = if downstream { 4 } else { 2 };
-        if self.available() < self.settings.low_watermark.max(needed) {
+        if self.available() < self.settings.low_watermark.max(2) {
             return Ok(None);
         }
         // Unlike transparent slots, TLS loans expose the allocation to callbacks.

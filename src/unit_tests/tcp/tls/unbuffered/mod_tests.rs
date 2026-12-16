@@ -6,12 +6,13 @@ use std::{
     time::Duration,
 };
 
-use rustls::{SupportedProtocolVersion, version};
+use rustls::{ClientConnection, SupportedProtocolVersion, version};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt, DuplexStream, duplex, split},
     task::JoinSet,
     time::timeout,
 };
+use tokio_rustls::TlsConnector;
 
 use crate::unit_test_kit::support::tls::{DOMAIN, configs};
 
@@ -76,7 +77,7 @@ impl TlsTransport for Memory {
         self.rx.len()
     }
 
-    async fn start_traffic(&mut self, _: bool) -> io::Result<()> {
+    async fn start_traffic(&mut self) -> io::Result<()> {
         self.started = true;
         Ok(())
     }
@@ -169,8 +170,27 @@ impl TlsTransport for Memory {
     }
 }
 
-type Client = TlsStream<'static, Memory, UnbufferedClientConnection>;
-type Server = TlsStream<'static, Memory, UnbufferedServerConnection>;
+type Client = tokio_rustls::client::TlsStream<DuplexStream>;
+type Server = TlsStream<'static, Memory>;
+
+fn flight(connection: &mut ClientConnection) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    while connection.wants_write() {
+        assert_ne!(connection.write_tls(&mut bytes).unwrap(), 0);
+    }
+    bytes
+}
+
+// Take the peer's actual ciphertext before it reaches the wire, so the test can choose completion boundaries.
+fn ciphertext(client: &mut Client, data: &[u8]) -> Vec<u8> {
+    let (_, connection) = client.get_mut();
+    let mut bytes = Vec::new();
+    for part in data.chunks(MAX_PLAINTEXT) {
+        connection.writer().write_all(part).unwrap();
+        bytes.extend(flight(connection));
+    }
+    bytes
+}
 
 async fn pair(version: &'static SupportedProtocolVersion, capacity: usize, chunk: usize) -> (Client, Server) {
     pair_with_wire(version, capacity, chunk, 4096).await
@@ -185,12 +205,12 @@ async fn pair_with_wire(
     let (client, server) = configs(version);
     let (left, right) = duplex(wire);
     let (client, server) = tokio::join!(
-        connect(Memory::new(left, capacity, chunk), client, DOMAIN.try_into().unwrap()),
+        TlsConnector::from(client).connect(DOMAIN.try_into().unwrap(), left),
         accept(Memory::new(right, capacity, chunk), server)
     );
     let (client, server) = (client.unwrap(), server.unwrap());
-    assert!(client.h2 && server.h2);
-    client.core.as_ref().unwrap().io.assert_drained();
+    assert!(server.h2);
+    assert_eq!(client.get_ref().1.alpn_protocol(), Some(b"h2".as_slice()));
     server.core.as_ref().unwrap().io.assert_drained();
     (client, server)
 }
@@ -200,7 +220,7 @@ async fn aggregate_writes_encrypt_a_bounded_prefix_in_one_submission() {
     timeout(TIMEOUT, async {
         for version in [&version::TLS12, &version::TLS13] {
             let (mut client, mut server) = pair(version, 131072, usize::MAX).await;
-            assert!(client.is_write_vectored());
+            assert!(server.is_write_vectored());
             let payload: Vec<_> = (0..WRITE_BUDGET + 1).map(|i| i as u8).collect();
             let header = [0x73; 9];
             let mut expected = payload[..WRITE_BUDGET].to_vec();
@@ -208,9 +228,9 @@ async fn aggregate_writes_encrypt_a_bounded_prefix_in_one_submission() {
             expected.extend_from_slice(&payload[..MAX_PLAINTEXT]);
             expected.extend_from_slice(&payload[..WRITE_BUDGET]);
             let send = async {
-                let before = client.core.as_ref().unwrap().io.completed;
-                assert_eq!(client.write_vectored(&[IoSlice::new(&[])]).await.unwrap(), 0);
-                assert_eq!(client.write(&payload).await.unwrap(), WRITE_BUDGET);
+                let before = server.core.as_ref().unwrap().io.completed;
+                assert_eq!(server.write_vectored(&[IoSlice::new(&[])]).await.unwrap(), 0);
+                assert_eq!(server.write(&payload).await.unwrap(), WRITE_BUDGET);
                 let parts = [
                     IoSlice::new(&[]),
                     IoSlice::new(&header),
@@ -218,18 +238,18 @@ async fn aggregate_writes_encrypt_a_bounded_prefix_in_one_submission() {
                     IoSlice::new(&payload[..MAX_PLAINTEXT]),
                 ];
                 assert_eq!(
-                    client.write_vectored(&parts).await.unwrap(),
+                    server.write_vectored(&parts).await.unwrap(),
                     header.len() + MAX_PLAINTEXT
                 );
                 let parts = [IoSlice::new(&payload[..13]), IoSlice::new(&payload[13..])];
-                assert_eq!(client.write_vectored(&parts).await.unwrap(), WRITE_BUDGET);
-                client.flush().await.unwrap();
-                let io = &client.core.as_ref().unwrap().io;
+                assert_eq!(server.write_vectored(&parts).await.unwrap(), WRITE_BUDGET);
+                server.flush().await.unwrap();
+                let io = &server.core.as_ref().unwrap().io;
                 io.assert_drained();
                 assert_eq!(io.completed - before, 3);
             };
             let mut received = vec![0; expected.len()];
-            let (_, result) = tokio::join!(send, server.read_exact(&mut received));
+            let (_, result) = tokio::join!(send, client.read_exact(&mut received));
             result.unwrap();
             assert_eq!(received, expected);
         }
@@ -245,19 +265,19 @@ async fn vectored_progress_resumes_at_the_segment_limit_and_flush_observes_a_lat
         let bytes: Vec<_> = (0..70u8).collect();
         let mut parts = vec![IoSlice::new(&[]); 80];
         parts.extend(bytes.chunks(1).map(IoSlice::new));
-        let first = client.write_vectored(&parts).await.unwrap();
+        let first = server.write_vectored(&parts).await.unwrap();
         assert_eq!(first, 64);
         let mut rest = parts.as_mut_slice();
         IoSlice::advance_slices(&mut rest, first);
-        assert_eq!(client.write_vectored(rest).await.unwrap(), bytes.len() - first);
-        client.flush().await.unwrap();
+        assert_eq!(server.write_vectored(rest).await.unwrap(), bytes.len() - first);
+        server.flush().await.unwrap();
         let mut received = [0; 70];
-        server.read_exact(&mut received).await.unwrap();
+        client.read_exact(&mut received).await.unwrap();
         assert_eq!(received.as_slice(), bytes);
 
-        assert_eq!(client.write(b"accepted").await.unwrap(), 8);
-        drop(server);
-        assert_eq!(client.flush().await.unwrap_err().kind(), io::ErrorKind::BrokenPipe);
+        assert_eq!(server.write(b"accepted").await.unwrap(), 8);
+        drop(client);
+        assert_eq!(server.flush().await.unwrap_err().kind(), io::ErrorKind::BrokenPipe);
     })
     .await
     .unwrap();
@@ -331,22 +351,22 @@ async fn fragmented_handshakes_coalesced_records_and_half_close() {
         for version in [&version::TLS12, &version::TLS13] {
             for (capacity, chunk) in [(1, 1), (512, 11), (131072, usize::MAX)] {
                 let (mut client, mut server) = pair(version, capacity, chunk).await;
-                let before = client.core.as_ref().unwrap().io.loans;
                 client.write_all(b"first record").await.unwrap();
                 client.write_all(b"another").await.unwrap();
                 client.flush().await.unwrap();
-                let io = &client.core.as_ref().unwrap().io;
-                io.assert_drained();
-                if capacity > 64 {
-                    assert_eq!(io.loans - before, 2);
-                } else {
-                    assert!(io.loans - before > 19);
-                }
                 let mut first = [0; 3];
                 server.read_exact(&mut first).await.unwrap();
                 assert_eq!(&first, b"fir");
+                let before = server.core.as_ref().unwrap().io.loans;
                 server.write_all(b"ack").await.unwrap();
                 server.flush().await.unwrap();
+                let io = &server.core.as_ref().unwrap().io;
+                io.assert_drained();
+                if capacity > 64 {
+                    assert_eq!(io.loans - before, 1);
+                } else {
+                    assert!(io.loans - before > 3);
+                }
                 let mut tail = [0; 16];
                 server.read_exact(&mut tail).await.unwrap();
                 assert_eq!(&tail, b"st recordanother");
@@ -396,30 +416,18 @@ async fn a_full_read_releases_consumed_ciphertext_but_keeps_unoffered_records() 
     .unwrap();
 }
 
-// Capture real application ciphertext so the tests control native completion boundaries,
-// independently of TLS record boundaries and of the duplex stream's read sizes.
-async fn ciphertext(client: &mut Client, server: &mut Server, data: &[u8]) -> Vec<u8> {
-    assert_eq!(client.write(data).await.unwrap(), data.len());
-    let len = client.core.as_ref().unwrap().io.sending.as_ref().unwrap().len();
-    client.flush().await.unwrap();
-    let mut block = vec![0; len];
-    let io = &mut server.core.as_mut().unwrap().io;
-    io.wire.read_exact(&mut block).await.unwrap();
-    io.prefetch = true;
-    block
-}
-
 #[tokio::test]
 async fn batch_extends_once_across_ready_blocks_and_preserves_a_split_record_on_a_miss() {
     timeout(TIMEOUT, async {
         for version in [&version::TLS12, &version::TLS13] {
             for split in [0, 7] {
                 let (mut client, mut server) = pair(version, 32768, usize::MAX).await;
-                let mut first = ciphertext(&mut client, &mut server, b"one").await;
-                let second = ciphertext(&mut client, &mut server, b"two").await;
+                let mut first = ciphertext(&mut client, b"one");
+                let second = ciphertext(&mut client, b"two");
                 first.extend_from_slice(&second[..split]);
-                let third = ciphertext(&mut client, &mut server, b"three").await;
+                let third = ciphertext(&mut client, b"three");
                 let io = &mut server.core.as_mut().unwrap().io;
+                io.prefetch = true;
                 io.completed_reads.extend([first, second[split..].to_vec(), third]);
                 let mut data = [0; 64];
                 let n = server.read(&mut data).await.unwrap();
@@ -429,8 +437,8 @@ async fn batch_extends_once_across_ready_blocks_and_preserves_a_split_record_on_
                 assert_eq!(&data[..n], b"three");
                 assert!(server.core.as_ref().unwrap().io.reading.is_none());
 
-                let mut first = ciphertext(&mut client, &mut server, b"four").await;
-                let last = ciphertext(&mut client, &mut server, b"five").await;
+                let mut first = ciphertext(&mut client, b"four");
+                let last = ciphertext(&mut client, b"five");
                 first.extend_from_slice(&last[..split]);
                 server.core.as_mut().unwrap().io.completed_reads.push_back(first);
                 let n = server.read(&mut data).await.unwrap();
@@ -442,15 +450,7 @@ async fn batch_extends_once_across_ready_blocks_and_preserves_a_split_record_on_
                 client.read_exact(&mut data[..3]).await.unwrap();
                 assert_eq!(&data[..3], b"ack");
                 assert!(poll_once(server.read(&mut data)).is_pending());
-                client
-                    .core
-                    .as_mut()
-                    .unwrap()
-                    .io
-                    .wire
-                    .write_all(&last[split..])
-                    .await
-                    .unwrap();
+                client.get_mut().0.write_all(&last[split..]).await.unwrap();
                 let n = server.read(&mut data).await.unwrap();
                 assert_eq!(&data[..n], b"five");
             }
@@ -464,12 +464,14 @@ async fn batch_extends_once_across_ready_blocks_and_preserves_a_split_record_on_
 async fn cross_block_batches_share_record_and_byte_budgets() {
     timeout(TIMEOUT, async {
         let (mut client, mut server) = pair_with_wire(&version::TLS13, 131072, usize::MAX, 131072).await;
-        let loans = server.core.as_ref().unwrap().io.receive_loans.clone();
+        let io = &mut server.core.as_mut().unwrap().io;
+        io.prefetch = true;
+        let loans = io.receive_loans.clone();
         let mut blocks = [Vec::new(), Vec::new()];
         for byte in 0..10 {
-            blocks[usize::from(byte >= 5)].extend(ciphertext(&mut client, &mut server, &[byte]).await);
+            blocks[usize::from(byte >= 5)].extend(ciphertext(&mut client, &[byte]));
         }
-        server.core.as_mut().unwrap().io.completed_reads.extend(blocks);
+        io.completed_reads.extend(blocks);
         let mut data = vec![0; 2 * READ_BUDGET];
         let before = loans.load(Ordering::Relaxed);
         let n = server.read(&mut data).await.unwrap();
@@ -479,8 +481,8 @@ async fn cross_block_batches_share_record_and_byte_budgets() {
         assert_eq!(&data[..n], &[8, 9]);
         assert_eq!(loans.load(Ordering::Relaxed) - before, 3);
 
-        let first = ciphertext(&mut client, &mut server, &vec![1; 2 * MAX_PLAINTEXT]).await;
-        let second = ciphertext(&mut client, &mut server, &vec![2; 3 * MAX_PLAINTEXT]).await;
+        let first = ciphertext(&mut client, &vec![1; 2 * MAX_PLAINTEXT]);
+        let second = ciphertext(&mut client, &vec![2; 3 * MAX_PLAINTEXT]);
         server.core.as_mut().unwrap().io.completed_reads.extend([first, second]);
         let before = loans.load(Ordering::Relaxed);
         let n = server.read(&mut data).await.unwrap();
@@ -500,21 +502,15 @@ async fn cross_block_batches_share_record_and_byte_budgets() {
 async fn prefetched_key_update_preserves_progress_and_allows_a_reverse_write() {
     timeout(TIMEOUT, async {
         let (mut client, mut server) = pair(&version::TLS13, 32768, usize::MAX).await;
-        let first = ciphertext(&mut client, &mut server, b"before").await;
-        let core = client.core.as_mut().unwrap();
-        let Step::Write(write) = core.records.step(&mut core.io).unwrap() else {
-            panic!("expected traffic keys");
-        };
-        write.refresh_traffic_keys().unwrap();
-        assert!(poll_once(client.write(b"discard")).is_pending());
-        client.flush().await.unwrap();
+        let first = ciphertext(&mut client, b"before");
+        let (_, connection) = client.get_mut();
+        connection.refresh_traffic_keys().unwrap();
+        let update = flight(connection);
+        assert!(!update.is_empty());
 
         // Only the control flight is in the second completion. The peer sends no more data yet.
         let io = &mut server.core.as_mut().unwrap().io;
-        let mut update = vec![0; 4096];
-        let len = io.wire.read(&mut update).await.unwrap();
-        assert_ne!(len, 0);
-        update.truncate(len);
+        io.prefetch = true;
         io.completed_reads.extend([first, update]);
         let mut data = [0; 64];
         let n = server.read(&mut data).await.unwrap();
@@ -541,8 +537,9 @@ async fn prefetched_errors_and_close_follow_already_delivered_plaintext() {
             None,
         ] {
             let (mut client, mut server) = pair(&version::TLS13, 32768, usize::MAX).await;
-            let first = ciphertext(&mut client, &mut server, b"intact").await;
+            let first = ciphertext(&mut client, b"intact");
             let io = &mut server.core.as_mut().unwrap().io;
+            io.prefetch = true;
             let mut next = Vec::new();
             match expected {
                 Some(io::ErrorKind::UnexpectedEof) => {}
@@ -575,12 +572,11 @@ async fn a_split_record_rejoins_a_full_prefetch_without_losing_the_following_rec
             server.core.as_mut().unwrap().io.prefetch = true;
             let payload: Vec<_> = (0..65536).map(|n| (n % 251) as u8).collect();
             let mut received = vec![0; payload.len()];
-            client.core.as_mut().unwrap().io.chunk = 13;
-            client.write_all(&payload).await.unwrap();
-            assert!(poll_once(client.flush()).is_pending());
+            let bytes = ciphertext(&mut client, &payload);
+            let (wire, _) = client.get_mut();
+            wire.write_all(&bytes[..13]).await.unwrap();
             assert!(poll_once(server.read(&mut received)).is_pending());
-            client.core.as_mut().unwrap().io.chunk = usize::MAX;
-            client.flush().await.unwrap();
+            wire.write_all(&bytes[13..]).await.unwrap();
             server.read_exact(&mut received).await.unwrap();
             assert_eq!(received, payload);
         }
@@ -624,7 +620,7 @@ async fn reads_batch_only_ready_records_and_preserve_a_later_error() {
 
             client.write_all(b"intact").await.unwrap();
             client.flush().await.unwrap();
-            let wire = &mut client.core.as_mut().unwrap().io.wire;
+            let (wire, _) = client.get_mut();
             wire.write_all(&[0xff, 3, 3, 0, 1, 0]).await.unwrap();
             let before = loans.load(Ordering::Relaxed);
             let count = server.read(&mut target).await.unwrap();
@@ -641,32 +637,27 @@ async fn reads_batch_only_ready_records_and_preserve_a_later_error() {
 }
 
 #[tokio::test]
-async fn a_client_loan_ends_at_a_partial_record_and_close_follows_its_plaintext() {
+async fn a_receive_loan_ends_at_a_partial_record_and_close_follows_its_plaintext() {
     timeout(TIMEOUT, async {
         for version in [&version::TLS12, &version::TLS13] {
             let (mut client, mut server) = pair(version, 32768, usize::MAX).await;
-            // Drain any session tickets before measuring the next application flight.
-            server.write_all(b"ready").await.unwrap();
-            server.flush().await.unwrap();
             let mut data = [0; 32];
-            client.read_exact(&mut data[..5]).await.unwrap();
-            assert_eq!(&data[..5], b"ready");
-            let io = &mut client.core.as_mut().unwrap().io;
+            let io = &mut server.core.as_mut().unwrap().io;
             io.prefetch = true;
             let loans = io.receive_loans.clone();
             let before = loans.load(Ordering::Relaxed);
             for part in [b"one".as_slice(), b"two", b"three", b"four"] {
-                server.write_all(part).await.unwrap();
+                client.write_all(part).await.unwrap();
             }
-            server.shutdown().await.unwrap();
+            client.shutdown().await.unwrap();
 
-            let n = client.read(&mut data[..7]).await.unwrap();
+            let n = server.read(&mut data[..7]).await.unwrap();
             assert_eq!(&data[..n], b"onetwot");
             assert_eq!(loans.load(Ordering::Relaxed) - before, 1);
-            let n = client.read(&mut data).await.unwrap();
+            let n = server.read(&mut data).await.unwrap();
             assert_eq!(&data[..n], b"hreefour");
             assert_eq!(loans.load(Ordering::Relaxed) - before, 2);
-            assert_eq!(client.read(&mut data).await.unwrap(), 0);
+            assert_eq!(server.read(&mut data).await.unwrap(), 0);
             assert_eq!(loans.load(Ordering::Relaxed) - before, 2);
         }
     })
@@ -706,16 +697,13 @@ async fn read_driven_key_update_is_sent_once_before_resuming_the_batch() {
 #[tokio::test]
 async fn final_handshake_flight_preserves_the_first_application_records() {
     timeout(TIMEOUT, async {
-        let (config, server) = configs(&version::TLS13);
+        let (mut config, server) = configs(&version::TLS13);
+        Arc::make_mut(&mut config).alpn_protocols.clear();
         let (mut wire, remote) = duplex(65536);
         let peer = async {
             // A buffered peer can send Finished and both records in one write.
-            let mut client = rustls::ClientConnection::new(config, DOMAIN.try_into().unwrap()).unwrap();
-            let mut flight = Vec::new();
-            while client.wants_write() {
-                client.write_tls(&mut flight).unwrap();
-            }
-            wire.write_all(&flight).await.unwrap();
+            let mut client = ClientConnection::new(config, DOMAIN.try_into().unwrap()).unwrap();
+            wire.write_all(&flight(&mut client)).await.unwrap();
             while client.is_handshaking() {
                 let mut buf = [0; 4096];
                 let n = wire.read(&mut buf).await.unwrap();
@@ -726,13 +714,9 @@ async fn final_handshake_flight_preserves_the_first_application_records() {
                     client.process_new_packets().unwrap();
                 }
             }
-            flight.clear();
             client.writer().write_all(b"first").unwrap();
             client.writer().write_all(b"second").unwrap();
-            while client.wants_write() {
-                client.write_tls(&mut flight).unwrap();
-            }
-            wire.write_all(&flight).await.unwrap();
+            wire.write_all(&flight(&mut client)).await.unwrap();
         };
         let mut transport = Memory::new(remote, 65536, usize::MAX);
         transport.prefetch = true;
@@ -778,7 +762,7 @@ async fn cached_relay_wakes_the_current_halves_without_an_extra_owner_per_poll()
         let mut write_cx = Context::from_waker(&write_waker);
         let waiters = server.waiters.clone();
         let owners = Arc::strong_count(&waiters);
-        let park = |_: &mut Core<Memory, UnbufferedServerConnection>, _: &mut Context<'_>| {
+        let park = |_: &mut Core<Memory>, _: &mut Context<'_>| {
             assert_eq!(Arc::strong_count(&waiters), owners);
             Poll::<io::Result<Option<()>>>::Pending
         };
@@ -828,8 +812,8 @@ async fn cached_relay_wakes_the_current_halves_without_an_extra_owner_per_poll()
 async fn cancelled_receive_retains_partial_ciphertext_while_writing_and_updating_keys() {
     timeout(TIMEOUT, async {
         let (mut client, mut server) = pair(&version::TLS13, 8192, 7).await;
-        client.write_all(b"question").await.unwrap();
-        assert!(poll_once(client.flush()).is_pending());
+        let question = ciphertext(&mut client, b"question");
+        client.get_mut().0.write_all(&question[..7]).await.unwrap();
         let mut data = [0; 8];
         for _ in 0..3 {
             assert!(poll_once(server.read(&mut data)).is_pending());
@@ -839,11 +823,11 @@ async fn cancelled_receive_retains_partial_ciphertext_while_writing_and_updating
         server.flush().await.unwrap();
         client.read_exact(&mut data[..6]).await.unwrap();
         assert_eq!(&data[..6], b"answer");
-        client.flush().await.unwrap();
+        client.get_mut().0.write_all(&question[7..]).await.unwrap();
         server.read_exact(&mut data).await.unwrap();
         assert_eq!(&data, b"question");
 
-        let core = client.core.as_mut().unwrap();
+        let core = server.core.as_mut().unwrap();
         let Step::Write(write) = core.records.step(&mut core.io).unwrap() else {
             panic!("expected traffic keys");
         };
@@ -851,17 +835,17 @@ async fn cancelled_receive_retains_partial_ciphertext_while_writing_and_updating
         let before = core.io.completed;
         // Cancelling the caller cannot acknowledge the in-flight update or accept
         // its application data. A flush must resume the original control future.
-        assert!(poll_once(client.write(b"discard")).is_pending());
-        assert!(client.control.is_some());
-        client.flush().await.unwrap();
-        assert_eq!(client.core.as_ref().unwrap().io.completed, before + 1);
-        client.write_all(b"new keys").await.unwrap();
-        client.flush().await.unwrap();
-        server.read_exact(&mut data).await.unwrap();
-        assert_eq!(&data, b"new keys");
-        server.write_all(b"response").await.unwrap();
+        assert!(poll_once(server.write(b"discard")).is_pending());
+        assert!(server.control.is_some());
+        server.flush().await.unwrap();
+        assert_eq!(server.core.as_ref().unwrap().io.completed, before + 1);
+        server.write_all(b"new keys").await.unwrap();
         server.flush().await.unwrap();
         client.read_exact(&mut data).await.unwrap();
+        assert_eq!(&data, b"new keys");
+        client.write_all(b"response").await.unwrap();
+        client.flush().await.unwrap();
+        server.read_exact(&mut data).await.unwrap();
         assert_eq!(&data, b"response");
     })
     .await
@@ -906,11 +890,13 @@ async fn independent_halves_progress_under_simultaneous_backpressure() {
 #[tokio::test]
 async fn handshake_cancellation_and_truncation_are_not_clean_shutdown() {
     timeout(TIMEOUT, async {
-        let (config, _) = configs(&version::TLS13);
-        let (left, mut right) = duplex(64);
-        let io = Memory::new(left, 16, 5);
+        let (config, server) = configs(&version::TLS13);
+        let mut peer = ClientConnection::new(config, DOMAIN.try_into().unwrap()).unwrap();
+        let (left, mut right) = duplex(8192);
+        right.write_all(&flight(&mut peer)).await.unwrap();
+        let io = Memory::new(left, 8192, 5);
         let submitted = io.submitted.clone();
-        assert!(poll_once(connect(io, config, DOMAIN.try_into().unwrap())).is_pending());
+        assert!(poll_once(accept(io, server)).is_pending());
         assert_eq!(submitted.load(Ordering::Relaxed), 1);
         let mut prefix = Vec::new();
         right.read_to_end(&mut prefix).await.unwrap();
@@ -919,8 +905,8 @@ async fn handshake_cancellation_and_truncation_are_not_clean_shutdown() {
         let (mut client, mut server) = pair(&version::TLS13, 1024, 37).await;
         client.write_all(b"intact").await.unwrap();
         client.flush().await.unwrap();
-        client.write_all(&[1; 512]).await.unwrap();
-        assert!(poll_once(client.flush()).is_pending());
+        let truncated = ciphertext(&mut client, &[1; 512]);
+        client.get_mut().0.write_all(&truncated[..37]).await.unwrap();
         drop(client);
         let mut payload = Vec::new();
         let error = server.read_to_end(&mut payload).await.unwrap_err();

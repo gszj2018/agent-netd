@@ -1,5 +1,4 @@
 use std::{
-    borrow::BorrowMut,
     io,
     ops::Range,
     sync::{Arc, atomic::Ordering},
@@ -17,10 +16,9 @@ use super::{
 #[path = "../../../unit_tests/tcp/rio/tls/slots_tests.rs"]
 mod tests;
 
-// The downstream borrows its stream, while a pooled upstream owns it. Neither
-// view owns native requests. Prefetched slots can be released as soon as consumed.
-pub struct RioBuffers<S: BorrowMut<RioStream>> {
-    stream: S,
+// The TLS view borrows the downstream stream. Only the worker owns native requests.
+pub struct RioBuffers<'a> {
+    stream: &'a mut RioStream,
     input: Option<Arc<BufferSlot>>,
     index: usize,
     remaining: Range<usize>,
@@ -28,9 +26,9 @@ pub struct RioBuffers<S: BorrowMut<RioStream>> {
     started: bool,
 }
 
-impl<S: BorrowMut<RioStream> + Send + Unpin> RioBuffers<S> {
-    pub(in crate::tcp::rio) fn new(stream: S) -> io::Result<Self> {
-        stream.borrow().io.check_idle()?;
+impl<'a> RioBuffers<'a> {
+    pub(in crate::tcp::rio) fn new(stream: &'a mut RioStream) -> io::Result<Self> {
+        stream.io.check_idle()?;
         Ok(Self {
             stream,
             input: None,
@@ -65,29 +63,29 @@ impl<S: BorrowMut<RioStream> + Send + Unpin> RioBuffers<S> {
     }
 }
 
-impl<S: BorrowMut<RioStream>> Drop for RioBuffers<S> {
+impl Drop for RioBuffers<'_> {
     fn drop(&mut self) {
         // Also cancel a switch awaiting acknowledgement and a silent prefetch on
         // a borrowed downstream. Waiting for its peer before close would hang drain.
         if self.started {
-            let lease = &self.stream.borrow().lease;
+            let lease = &self.stream.lease;
             lease.closed.store(true, Ordering::Release);
             lease.control.wake();
         }
     }
 }
 
-impl<S: BorrowMut<RioStream> + Send + Unpin> TlsTransport for RioBuffers<S> {
+impl TlsTransport for RioBuffers<'_> {
     fn capacity(&self) -> usize {
-        self.stream.borrow().io.buffer_size as usize
+        self.stream.io.buffer_size as usize
     }
 
-    async fn start_traffic(&mut self, downstream: bool) -> io::Result<()> {
+    async fn start_traffic(&mut self) -> io::Result<()> {
         self.started = true;
-        let stream = self.stream.borrow();
-        self.traffic = stream
+        self.traffic = self
+            .stream
             .io
-            .start_traffic(downstream, self.input.is_some(), &stream.lease.control)
+            .start_traffic(self.input.is_some(), &self.stream.lease.control)
             .await?;
         Ok(())
     }
@@ -110,8 +108,7 @@ impl<S: BorrowMut<RioStream> + Send + Unpin> TlsTransport for RioBuffers<S> {
             return self.poll_prefetched(Some(cx.waker()), range);
         }
         self.input = None;
-        let stream = self.stream.borrow();
-        let Some(chunk) = ready!(stream.io.poll_chunk(cx, range.clone(), &stream.lease.control))? else {
+        let Some(chunk) = ready!(self.stream.io.poll_chunk(cx, range.clone(), &self.stream.lease.control))? else {
             return Poll::Ready(Ok(0));
         };
         let count = chunk.range.len();
@@ -141,7 +138,7 @@ impl<S: BorrowMut<RioStream> + Send + Unpin> TlsTransport for RioBuffers<S> {
         {
             drop(input);
             if traffic.release(self.index) {
-                self.stream.borrow().lease.control.wake();
+                self.stream.lease.control.wake();
             }
         }
     }
@@ -149,42 +146,40 @@ impl<S: BorrowMut<RioStream> + Send + Unpin> TlsTransport for RioBuffers<S> {
     fn outgoing<R>(&mut self, access: impl FnOnce(&mut [u8]) -> R) -> io::Result<R> {
         let slot = match &self.traffic {
             Some(traffic) => traffic.outgoing()?,
-            None => self.stream.borrow().io.outgoing()?,
+            None => self.stream.io.outgoing()?,
         };
         Ok(slot.access(access))
     }
 
     fn submit(&mut self, length: usize) -> io::Result<()> {
-        let stream = self.stream.borrow();
         if let Some(traffic) = &self.traffic {
             if !(1..=self.capacity()).contains(&length) {
                 return Err(io::ErrorKind::InvalidInput.into());
             }
             if traffic.submit(length as u32)? {
-                stream.lease.control.wake();
+                self.stream.lease.control.wake();
             }
             Ok(())
         } else {
-            stream.io.submit(length, &stream.lease.control)
+            self.stream.io.submit(length, &self.stream.lease.control)
         }
     }
 
     fn poll_writable(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         match &self.traffic {
             Some(traffic) => traffic.poll_write(cx, false),
-            None => self.stream.borrow().io.poll_flush(cx),
+            None => self.stream.io.poll_flush(cx),
         }
     }
 
     fn poll_sent(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         match &self.traffic {
             Some(traffic) => traffic.poll_write(cx, true),
-            None => self.stream.borrow().io.poll_flush(cx),
+            None => self.stream.io.poll_flush(cx),
         }
     }
 
     fn poll_shutdown(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        let stream = self.stream.borrow();
-        stream.io.poll_shutdown(cx, &stream.lease.control)
+        self.stream.io.poll_shutdown(cx, &self.stream.lease.control)
     }
 }

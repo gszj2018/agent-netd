@@ -3,4 +3,6 @@ pub(super) mod config;
 #[allow(dead_code)]
 pub(super) mod e2e;
 #[allow(dead_code)]
+pub(super) mod provider;
+#[allow(dead_code)]
 pub(super) mod socks5;

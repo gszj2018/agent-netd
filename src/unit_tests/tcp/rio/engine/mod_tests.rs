@@ -398,7 +398,7 @@ async fn protocol_fields_span_tiny_buffers_and_switch_to_ciphertext_slots() {
                 .await
                 .unwrap();
             assert_eq!(decoded, 1);
-            let mut slots = RioBuffers::new(stream).unwrap();
+            let mut slots = RioBuffers::new(&mut stream).unwrap();
             let mut offset = 0;
             let mut received = Vec::new();
             while received.len() < 3 {
@@ -428,7 +428,8 @@ async fn protocol_fields_span_tiny_buffers_and_switch_to_ciphertext_slots() {
             assert_eq!(response, b"ok");
             peer.shutdown().await.unwrap();
             assert_eq!(poll_fn(|cx| slots.poll_receive(cx, 0..1)).await.unwrap(), 0);
-            drop((slots, peer, listener));
+            drop(slots);
+            drop((stream, peer, listener));
             scope.wait().await;
             worker.shutdown().await.unwrap();
         }
@@ -440,9 +441,10 @@ async fn protocol_fields_span_tiny_buffers_and_switch_to_ciphertext_slots() {
 #[tokio::test]
 async fn tls_switch_keeps_the_last_input_and_cancels_a_silent_prefetch_on_view_drop() {
     timeout(Duration::from_secs(10), async {
-        for capacity in [4, 6] {
+        for watermark in [2, 3] {
             let mut settings = rio_settings(64);
-            settings.max_buffers = capacity;
+            settings.max_buffers = 4;
+            settings.low_watermark = watermark;
             let worker = Worker::start(1, settings).await.unwrap();
             let mut listener = worker.client().bind("127.0.0.1:0".parse().unwrap()).await.unwrap();
             let (peer, accepted) = tokio::join!(TcpStream::connect(listener.local_addr()), listener.accept());
@@ -452,8 +454,8 @@ async fn tls_switch_keeps_the_last_input_and_cancels_a_silent_prefetch_on_view_d
             let mut view = RioBuffers::new(&mut stream).unwrap();
             peer.write_all(b"!\x01\x02\x03\x04\x05").await.unwrap();
             assert_eq!(poll_fn(|cx| view.poll_receive(cx, 0..1)).await.unwrap(), 1);
-            view.start_traffic(true).await.unwrap();
-            assert_eq!(view.prefetching(), capacity == 6);
+            view.start_traffic().await.unwrap();
+            assert_eq!(view.prefetching(), watermark == 2);
             view.received(|bytes| assert_eq!(bytes[0], b'!')).unwrap();
             for expected in 1..=5 {
                 assert_eq!(poll_fn(|cx| view.poll_receive(cx, 0..1)).await.unwrap(), 1);
@@ -594,8 +596,8 @@ async fn ordinary_streams_share_queue_and_recover_scope_resources() {
             }
             pairs.push((stream, peer.unwrap().0));
         }
-        let (stream, mut peer) = pairs.pop().unwrap();
-        let mut slots = RioBuffers::new(stream).unwrap();
+        let (mut stream, mut peer) = pairs.pop().unwrap();
+        let mut slots = RioBuffers::new(&mut stream).unwrap();
         let mut cx = Context::from_waker(Waker::noop());
         assert!(slots.poll_receive(&mut cx, 0..3).is_pending());
         slots.outgoing(|bytes| bytes[..3].copy_from_slice(b"one")).unwrap();
@@ -612,7 +614,8 @@ async fn ordinary_streams_share_queue_and_recover_scope_resources() {
             offset += count;
         }
         slots.received(|bytes| assert_eq!(&bytes[..3], b"two")).unwrap();
-        drop((slots, peer));
+        drop(slots);
+        drop((stream, peer));
         for (stream, peer) in &mut pairs {
             assert!(
                 timeout(Duration::from_millis(20), stream.receive(16, |_| ()))

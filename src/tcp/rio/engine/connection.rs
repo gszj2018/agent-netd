@@ -190,7 +190,7 @@ impl Connection {
             if upgrade.result.is_closed() {
                 return Err(stopped_error());
             }
-            match pool.tls_pair(upgrade.downstream) {
+            match pool.tls_pair() {
                 Ok(Some([read, mut write])) => {
                     let writes = [upgrade.write, write.share()];
                     let traffic = Arc::new(Traffic::new(upgrade.held, writes));

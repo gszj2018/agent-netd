@@ -32,13 +32,10 @@ fn cancelled_tls_switch_revokes_the_ordinary_slot_and_drops_the_reply() {
     let control = control();
     let (stream, _buffer, slot) = state_with_buffer(64);
     let mut cx = Context::from_waker(Waker::noop());
-    assert!(
-        pin!(stream.start_traffic(true, true, &control))
-            .poll(&mut cx)
-            .is_pending()
-    );
+    assert!(pin!(stream.start_traffic(true, &control)).poll(&mut cx).is_pending());
     let upgrade = stream.take_requests().upgrade.unwrap();
     assert!(upgrade.result.is_closed());
+    assert!(upgrade.held);
     assert!(Arc::ptr_eq(&upgrade.write, &slot));
     assert!(matches!(
         stream.poll_chunk(&mut cx, 0..1, &control),

@@ -92,7 +92,6 @@ impl State {
 }
 
 pub(in crate::tcp::rio) struct Upgrade {
-    pub(in crate::tcp::rio) downstream: bool,
     pub(in crate::tcp::rio) held: bool,
     pub(in crate::tcp::rio) write: Arc<BufferSlot>,
     pub(in crate::tcp::rio) result: Reply<Option<Arc<Traffic>>>,
@@ -158,7 +157,6 @@ impl IoState {
 
     pub(in crate::tcp::rio) async fn start_traffic(
         &self,
-        downstream: bool,
         held: bool,
         control: &Control,
     ) -> io::Result<Option<Arc<Traffic>>> {
@@ -173,12 +171,7 @@ impl IoState {
             // Revoke ordinary access before unlocking, including while a cancelled
             // caller's activation is being processed by the worker.
             let write = state.write_buffer.take().unwrap();
-            state.upgrade = Some(Upgrade {
-                downstream,
-                held,
-                write,
-                result,
-            });
+            state.upgrade = Some(Upgrade { held, write, result });
         }
         control.wake();
         reply.await.unwrap_or_else(|_| Err(stopped_error()))

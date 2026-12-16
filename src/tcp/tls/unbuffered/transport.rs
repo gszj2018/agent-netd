@@ -12,7 +12,7 @@ pub(in crate::tcp) trait TlsTransport: Send + Unpin {
     fn capacity(&self) -> usize;
 
     // The handshake is drained before the driver requests application traffic slots.
-    fn start_traffic(&mut self, downstream: bool) -> impl Future<Output = io::Result<()>> + Send;
+    fn start_traffic(&mut self) -> impl Future<Output = io::Result<()>> + Send;
     fn prefetching(&self) -> bool;
     fn stop_receiving(&mut self);
 
