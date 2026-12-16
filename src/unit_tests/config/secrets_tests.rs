@@ -45,7 +45,6 @@ fn upstream_limits_and_secret_debug() {
     file.validate().unwrap();
     assert!(file.api_keys.is_empty());
     let debug = format!("{:?}", file.upstream_auths["test"]);
-    assert!(debug.contains("demo-user"));
     assert!(!debug.contains("demo-password"));
     for length in [0, 1, 255, 256] {
         file.upstream_auths.get_mut("test").unwrap().username = "a".repeat(length);

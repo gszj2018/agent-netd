@@ -1,6 +1,8 @@
 use std::{
+    fs,
     io::{self, IoSlice, Write},
     mem,
+    path::Path,
     pin::Pin,
     task::{Context, Poll},
 };
@@ -52,6 +54,15 @@ pub(crate) fn rio_settings(buffer_size: u32) -> crate::config::platform::RioSett
 
 pub(crate) fn sample_policy() -> Value {
     yaml_serde::from_str(include_str!("../../configs/policy.yaml")).unwrap()
+}
+
+pub(crate) fn write_config_file(path: &Path, text: &str) {
+    fs::write(path, text).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap();
+    }
 }
 
 pub(crate) struct WrittenFrame {

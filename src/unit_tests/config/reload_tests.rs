@@ -1,20 +1,14 @@
-use super::*;
-use crate::destination::{DomainName, Host};
+use std::time::Duration;
+
+use secrecy::ExposeSecret;
+
 use crate::{
     config::load_config,
-    unit_test_kit::support::{sample_config, sample_policy},
+    destination::{DomainName, Host},
+    unit_test_kit::support::{sample_config, sample_policy, write_config_file as write},
 };
-use secrecy::ExposeSecret;
-use std::{fs, path::Path, time::Duration};
 
-fn write(path: &Path, text: &str) {
-    fs::write(path, text).unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap();
-    }
-}
+use super::*;
 
 #[tokio::test]
 async fn reload_transaction_and_busy_admission() {

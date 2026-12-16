@@ -1,9 +1,11 @@
-use super::*;
+use std::sync::Arc;
+
 use crate::{
     config::{load_config, runtime::RuntimeConfig},
-    unit_test_kit::support::{sample_config, sample_policy},
+    unit_test_kit::support::{sample_config, sample_policy, write_config_file},
 };
-use std::{fs, sync::Arc};
+
+use super::*;
 
 fn fixture() -> Arc<RuntimeConfig> {
     let temp = tempfile::tempdir().unwrap();
@@ -23,13 +25,7 @@ fn fixture() -> Arc<RuntimeConfig> {
             "api_keys: {demo: {value: fictional-key}}\nupstream_auths: {}".into(),
         ),
     ] {
-        let path = root.join(name);
-        fs::write(&path, content).unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
-        }
+        write_config_file(&root.join(name), &content);
     }
     load_config(&root.join("config.yaml")).unwrap().into_config()
 }
