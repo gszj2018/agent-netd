@@ -69,7 +69,7 @@ impl Input {
         if !self.saved.is_empty() {
             return process(&mut self.saved[range]);
         }
-        debug_assert!(!self.waiting());
+        assert!(!self.waiting(), "cannot borrow a pending TLS receive slot");
         io.received(|bytes| process(&mut bytes[range]))?
     }
 
@@ -205,9 +205,10 @@ impl Input {
         if count == 0 {
             return Err(io::ErrorKind::UnexpectedEof.into());
         }
-        if count > io.capacity().min(INPUT_LIMIT) {
-            return Err(invalid());
-        }
+        assert!(
+            count <= io.capacity().min(INPUT_LIMIT),
+            "TLS receive exceeded the requested limit"
+        );
         self.tail = 0..count;
         self.join_block(io)
     }
@@ -271,7 +272,7 @@ impl Output {
     }
 
     pub(super) fn submit(&mut self, io: &mut impl TlsTransport) -> io::Result<()> {
-        debug_assert!(!self.needs_slot);
+        assert!(!self.needs_slot, "TLS submission requires a writable slot");
         if self.staged == 0 && self.offset < self.spill.len() {
             let length = (self.spill.len() - self.offset).min(io.capacity());
             io.outgoing(|bytes| bytes[..length].copy_from_slice(&self.spill[self.offset..self.offset + length]))?;

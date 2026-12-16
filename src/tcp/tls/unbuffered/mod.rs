@@ -149,7 +149,7 @@ fn control_encoder(
     move |bytes| match state.encode(bytes) {
         Ok(n) => Ok(Ok(n)),
         Err(EncodeError::InsufficientSize(error)) => Ok(Err(error.required_size)),
-        Err(EncodeError::AlreadyEncoded) => Err(invalid()),
+        Err(EncodeError::AlreadyEncoded) => panic!("TLS control data already encoded"),
     }
 }
 
@@ -343,9 +343,7 @@ impl<'a, T> TlsStream<'a, T> {
     where
         T: TlsTransport + 'a,
     {
-        if io.capacity() == 0 {
-            return Err(invalid());
-        }
+        assert_ne!(io.capacity(), 0, "TLS transport requires nonzero slot capacity");
         let core = Core {
             io,
             records: Records {
