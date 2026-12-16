@@ -281,9 +281,7 @@ impl IoState {
         let submit = matches!(state.read, ReadState::Idle);
         if submit {
             let end = range.end.min(self.buffer_size as usize);
-            if range.start >= end {
-                return Poll::Ready(Err(io::ErrorKind::InvalidInput.into()));
-            }
+            assert!(range.start < end, "RIO receive range starts outside the buffer");
             state.read = ReadState::Requested(range.start as u32..end as u32);
         }
         state.read_waker = Some(cx.waker().clone());
@@ -367,9 +365,10 @@ impl IoState {
     }
 
     fn submit(&self, length: usize, control: &Control) -> io::Result<()> {
-        if !(1..=self.buffer_size as usize).contains(&length) {
-            return Err(io::ErrorKind::InvalidInput.into());
-        }
+        assert!(
+            (1..=self.buffer_size as usize).contains(&length),
+            "invalid RIO protocol send length"
+        );
         let mut state = self.lock();
         state.check_output()?;
         state.write = WriteState::Requested(length as u32);

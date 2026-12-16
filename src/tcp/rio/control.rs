@@ -289,12 +289,10 @@ impl Client {
     }
 
     pub(super) async fn transfer(&self, client: RioStream, target: RioStream) -> io::Result<Transfer> {
-        if !Arc::ptr_eq(&client.lease.control, &self.control) || !Arc::ptr_eq(&target.lease.control, &self.control) {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "TCP streams belong to different services",
-            ));
-        }
+        assert!(
+            Arc::ptr_eq(&client.lease.control, &self.control) && Arc::ptr_eq(&target.lease.control, &self.control),
+            "RIO transfer streams must belong to this TCP service"
+        );
         let cancelled = Arc::new(AtomicBool::new(false));
         let pending = self
             .request(|result| Command::Transfer {

@@ -326,9 +326,10 @@ impl Engine {
         let started = (|| {
             let listener = self.listeners.get_mut(&id).ok_or_else(stopped_error)?;
             let listening = listener.socket.as_ref().ok_or_else(stopped_error)?;
-            if listener.pending.is_some() {
-                return Err(invalid_completion());
-            }
+            assert!(
+                listener.pending.is_none(),
+                "RIO listener already has a pending AcceptEx"
+            );
             let socket = resources::registered_socket(listener.domain)?;
             let request = NativeRequest::accept(self.control.port.clone(), listening, &socket)?;
             listener.pending = Some(request.token());
@@ -477,7 +478,8 @@ impl Engine {
         stopping: bool,
     ) {
         let ids = streams.each_ref().map(|stream| stream.lease.id);
-        if ids[0] == ids[1] || ids.iter().any(|id| !self.connections.contains_key(id)) {
+        assert_ne!(ids[0], ids[1], "RIO transfer requires distinct streams");
+        if ids.iter().any(|id| !self.connections.contains_key(id)) {
             let _ = result.send(Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "RIO transfer requires two live streams",

@@ -33,9 +33,7 @@ impl<'a> RioBuffers<'a> {
     }
 
     fn receive(&mut self, waker: Option<&Waker>, limit: usize) -> Poll<io::Result<usize>> {
-        if limit == 0 || limit > self.capacity() {
-            return Poll::Ready(Err(io::ErrorKind::InvalidInput.into()));
-        }
+        assert!((1..=self.capacity()).contains(&limit), "invalid RIO TLS receive limit");
         self.release_received();
         if self.input.is_none() {
             let Some(chunk) = ready!(self.traffic.poll_receive(waker))? else {
@@ -82,7 +80,7 @@ impl TlsTransport for RioBuffers<'_> {
     }
 
     fn received<R>(&mut self, access: impl FnOnce(&mut [u8]) -> R) -> io::Result<R> {
-        let chunk = self.input.as_ref().ok_or(io::ErrorKind::InvalidInput)?;
+        let chunk = self.input.as_ref().expect("RIO TLS input requires a held receive slot");
         Ok(chunk.buffer.access(access))
     }
 
@@ -100,9 +98,7 @@ impl TlsTransport for RioBuffers<'_> {
     }
 
     fn submit(&mut self, length: usize) -> io::Result<()> {
-        if !(1..=self.capacity()).contains(&length) {
-            return Err(io::ErrorKind::InvalidInput.into());
-        }
+        assert!((1..=self.capacity()).contains(&length), "invalid RIO TLS send length");
         if self.traffic.submit(length as u32)? {
             self.stream.lease.control.wake();
         }

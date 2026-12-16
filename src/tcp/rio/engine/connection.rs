@@ -34,9 +34,7 @@ enum Tls {
 
 impl Tls {
     fn reserve(&mut self, pool: &mut BufferPool) -> io::Result<()> {
-        if !matches!(self, Self::Plain) {
-            return Err(io::Error::new(io::ErrorKind::InvalidInput, "RIO TLS already prepared"));
-        }
+        assert!(matches!(self, Self::Plain), "RIO TLS already prepared");
         let pair = pool.connection().map_err(|error| {
             if resource_shortage(&error) {
                 io::ErrorKind::OutOfMemory.into()
@@ -62,8 +60,7 @@ impl Tls {
                     return Err(stopped_error());
                 }
                 let Self::Reserved(pair) = std::mem::replace(self, Self::Plain) else {
-                    let _ = result.send(Err(io::Error::new(io::ErrorKind::InvalidInput, "RIO TLS not prepared")));
-                    return Err(stopped_error());
+                    panic!("RIO TLS activation requires a reservation");
                 };
                 let [read, mut spare] = *pair;
                 let traffic = Arc::new(Traffic::new(prefix, [write, spare.share()]));
@@ -355,7 +352,8 @@ impl Connection {
     }
 
     pub(super) fn prepare_transfer(&mut self) -> io::Result<TransferPrefix> {
-        if self.pending() || !matches!(self.tls, Tls::Plain) {
+        assert!(matches!(self.tls, Tls::Plain), "RIO transfer requires a plain stream");
+        if self.pending() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "RIO stream has outstanding protocol requests",
@@ -366,9 +364,10 @@ impl Connection {
             Prefix::Empty => TransferPrefix::Empty,
             Prefix::Eof => TransferPrefix::Eof,
             Prefix::Bytes { buffer, remaining } => {
-                if remaining.is_empty() || remaining.end > read.capacity() as usize {
-                    return Err(invalid_completion());
-                }
+                assert!(
+                    !remaining.is_empty() && remaining.end <= read.capacity() as usize,
+                    "invalid RIO transfer prefix range"
+                );
                 drop(buffer);
                 TransferPrefix::Bytes(remaining)
             }

@@ -152,7 +152,10 @@ impl Traffic {
     pub(in crate::tcp::rio) fn outgoing(&self) -> io::Result<Arc<BufferSlot>> {
         let state = self.0.lock().unwrap();
         state.check()?;
-        let (_, slot) = state.free_writes.front().ok_or(io::ErrorKind::WouldBlock)?;
+        let (_, slot) = state
+            .free_writes
+            .front()
+            .expect("RIO TLS encoding requires a writable slot");
         Ok(slot.clone())
     }
 
@@ -161,7 +164,10 @@ impl Traffic {
         // Only one encoder exists. Completions append at the back, so the front is
         // still the allocation just encoded, unless a concurrent close invalidated it.
         state.check()?;
-        let (index, _) = state.free_writes.pop_front().ok_or(io::ErrorKind::WouldBlock)?;
+        let (index, _) = state
+            .free_writes
+            .pop_front()
+            .expect("RIO TLS submission requires a writable slot");
         state.queued.push_back((index, length));
         Ok(!state.write_claimed)
     }

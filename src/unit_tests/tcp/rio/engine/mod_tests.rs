@@ -444,10 +444,6 @@ async fn tls_preparation_reserves_the_last_pair_and_drains_before_and_after_acti
         let stream = accepted.unwrap().0;
         let scope = stream.scope();
         stream.io.prepare_tls(&stream.lease).await.unwrap();
-        assert_eq!(
-            stream.io.prepare_tls(&stream.lease).await.unwrap_err().kind(),
-            io::ErrorKind::InvalidInput
-        );
         let (_other, rejected) = tokio::join!(TcpStream::connect(address), listener.accept());
         assert!(pool::resource_shortage(&rejected.unwrap_err()));
         drop((stream, peer));

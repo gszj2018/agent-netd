@@ -684,12 +684,12 @@ impl RegisteredBuffer {
         context: usize,
         defer: bool,
     ) -> io::Result<()> {
-        if self.pending || length == 0 || offset.checked_add(length).is_none_or(|end| end > self.capacity()) {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "invalid RIO buffer range or state",
-            ));
-        }
+        assert!(!self.pending, "RIO buffer already has a pending request");
+        assert_ne!(length, 0, "RIO request length must be nonzero");
+        assert!(
+            offset.checked_add(length).is_some_and(|end| end <= self.capacity()),
+            "RIO request exceeds buffer capacity"
+        );
         let memory = self.memory.as_mut().unwrap();
         if memory.bytes.is_none() {
             // Reclaim ownership before submitting. No application-side access to the
