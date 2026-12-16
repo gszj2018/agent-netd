@@ -140,12 +140,16 @@ impl Lease {
             control,
         }
     }
+
+    pub(super) fn close(&self) {
+        self.closed.store(true, Ordering::Release);
+        self.control.wake();
+    }
 }
 
 impl Drop for Lease {
     fn drop(&mut self) {
-        self.closed.store(true, Ordering::Release);
-        self.control.wake();
+        self.close();
     }
 }
 

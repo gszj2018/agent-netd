@@ -17,14 +17,68 @@ use super::{
     super::{
         control::{Client, Lease, Ticket, stopped_error},
         resources::{CompletionQueue, RegisteredBuffer, invalid_completion, local_addr, peer_addr},
-        stream::{IoState, Prefix, RioStream},
+        stream::{IoState, Prefix, RioStream, TlsRequest},
         tls::traffic::{Received, Traffic},
     },
-    pool::BufferPool,
+    pool::{BufferPool, resource_shortage},
 };
 
 const RECEIVE: usize = 1;
 const SEND: usize = 2;
+
+enum Tls {
+    Plain,
+    Reserved(Box<[RegisteredBuffer; 2]>),
+    Active(Box<DoubleBuffers>),
+}
+
+impl Tls {
+    fn reserve(&mut self, pool: &mut BufferPool) -> io::Result<()> {
+        if !matches!(self, Self::Plain) {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "RIO TLS already prepared"));
+        }
+        let pair = pool.connection().map_err(|error| {
+            if resource_shortage(&error) {
+                io::ErrorKind::OutOfMemory.into()
+            } else {
+                error
+            }
+        })?;
+        *self = Self::Reserved(Box::new(pair));
+        Ok(())
+    }
+
+    fn handle(&mut self, request: TlsRequest, pool: &mut BufferPool) -> io::Result<()> {
+        match request {
+            TlsRequest::Prepare(result) => {
+                if result.is_closed() {
+                    return Err(stopped_error());
+                }
+                // A rejected reservation must still allow a plain SOCKS failure reply.
+                result.send(self.reserve(pool)).map_err(|_| stopped_error())
+            }
+            TlsRequest::Activate { prefix, write, result } => {
+                if result.is_closed() {
+                    return Err(stopped_error());
+                }
+                let Self::Reserved(pair) = std::mem::replace(self, Self::Plain) else {
+                    let _ = result.send(Err(io::Error::new(io::ErrorKind::InvalidInput, "RIO TLS not prepared")));
+                    return Err(stopped_error());
+                };
+                let [read, mut spare] = *pair;
+                let traffic = Arc::new(Traffic::new(prefix, [write, spare.share()]));
+                *self = Self::Active(Box::new(DoubleBuffers {
+                    traffic: traffic.clone(),
+                    read,
+                    write: spare,
+                    read_index: 0,
+                    write_index: 0,
+                }));
+                result.send(Ok(traffic)).map_err(|_| stopped_error())
+            }
+        }
+    }
+}
 
 // The active buffers stay in Connection, sharing the ordinary completion and
 // short-send path. Only switch a direction after its previous request retired.
@@ -85,7 +139,7 @@ pub(super) struct Connection {
     write: Option<RegisteredBuffer>,
     reading: Option<Range<u32>>,
     writing: Option<SendProgress>,
-    tls: Option<Box<DoubleBuffers>>,
+    tls: Tls,
     pub(super) id: usize,
     pub(super) queue: RIO_RQ,
     closed: Arc<AtomicBool>,
@@ -136,7 +190,7 @@ impl Connection {
             write: Some(write),
             reading: None,
             writing: None,
-            tls: None,
+            tls: Tls::Plain,
             id,
             queue,
             closed: stream.lease.closed.clone(),
@@ -152,7 +206,7 @@ impl Connection {
 
     pub(super) fn close(&mut self, error: io::Error) {
         if self.socket.take().is_some() {
-            if let Some(tls) = &self.tls {
+            if let Tls::Active(tls) = &self.tls {
                 tls.traffic.fail(&error);
             }
             self.shared.fail(error);
@@ -168,7 +222,7 @@ impl Connection {
     }
 
     fn pump_tls(&mut self) -> io::Result<()> {
-        if let Some(tls) = &mut self.tls {
+        if let Tls::Active(tls) = &mut self.tls {
             tls.pump(
                 self.queue,
                 self.read.as_mut().unwrap(),
@@ -185,33 +239,9 @@ impl Connection {
             return Ok(());
         }
         let requests = self.shared.take_requests();
-        if let Some(upgrade) = requests.upgrade {
-            assert!(!self.pending() && self.tls.is_none());
-            if upgrade.result.is_closed() {
-                return Err(stopped_error());
-            }
-            match pool.tls_pair() {
-                Ok(Some([read, mut write])) => {
-                    let writes = [upgrade.write, write.share()];
-                    let traffic = Arc::new(Traffic::new(upgrade.held, writes));
-                    self.tls = Some(Box::new(DoubleBuffers {
-                        traffic: traffic.clone(),
-                        read,
-                        write,
-                        read_index: 0,
-                        write_index: 0,
-                    }));
-                    upgrade.result.send(Ok(Some(traffic))).map_err(|_| stopped_error())?;
-                }
-                Ok(None) => {
-                    self.shared.keep_single_buffer(upgrade.write);
-                    return upgrade.result.send(Ok(None)).map_err(|_| stopped_error());
-                }
-                Err(error) => {
-                    let _ = upgrade.result.send(Err(error));
-                    return Err(stopped_error());
-                }
-            }
+        if let Some(request) = requests.tls {
+            assert!(!self.pending());
+            self.tls.handle(request, pool)?;
         }
         if let Some(range) = requests.read {
             assert!(self.reading.is_none());
@@ -243,8 +273,10 @@ impl Connection {
     pub(super) fn completed(&mut self, completion: RIORESULT) -> io::Result<()> {
         let count = completion.BytesTransferred;
         let status = completion.Status;
-        let read_index = self.tls.as_ref().map_or(0, |tls| tls.read_index);
-        let write_index = self.tls.as_ref().map_or(0, |tls| tls.write_index);
+        let (read_index, write_index) = match &self.tls {
+            Tls::Active(tls) => (tls.read_index, tls.write_index),
+            _ => (0, 0),
+        };
         let result = match completion.RequestContext {
             value if value == (RECEIVE + 2 * read_index) as u64 => {
                 let range = self.reading.take().ok_or_else(invalid_completion)?;
@@ -259,11 +291,11 @@ impl Connection {
                 if status != 0 {
                     Err(io::Error::from_raw_os_error(status))
                 } else {
-                    if let Some(tls) = &self.tls {
+                    if let Tls::Active(tls) = &self.tls {
                         tls.traffic.received((count != 0).then(|| Received {
                             index: read_index,
                             buffer: buffer.share(),
-                            length: count as usize,
+                            range: 0..count as usize,
                         }));
                     } else {
                         let start = range.start as usize;
@@ -289,7 +321,7 @@ impl Connection {
                     Err(io::ErrorKind::WriteZero.into())
                 } else if count == progress.length {
                     let slot = buffer.share();
-                    if let Some(tls) = &self.tls {
+                    if let Tls::Active(tls) = &self.tls {
                         tls.traffic.sent(write_index, slot);
                     } else {
                         self.shared.sent();
@@ -323,7 +355,7 @@ impl Connection {
     }
 
     pub(super) fn prepare_transfer(&mut self) -> io::Result<TransferPrefix> {
-        if self.pending() || self.tls.is_some() {
+        if self.pending() || !matches!(self.tls, Tls::Plain) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "RIO stream has outstanding protocol requests",
@@ -360,7 +392,11 @@ impl Connection {
         assert!(self.finished());
         let ticket = self.ticket.take();
         let buffers = [self.read.take(), self.write.take()];
-        let extra = self.tls.take().map(|tls| [tls.read, tls.write]);
+        let extra = match std::mem::replace(&mut self.tls, Tls::Plain) {
+            Tls::Plain => None,
+            Tls::Reserved(pair) => Some(*pair),
+            Tls::Active(tls) => Some([tls.read, tls.write]),
+        };
         drop(self);
         cq.release();
         pool.release(buffers.into_iter().flatten().chain(extra.into_iter().flatten()));

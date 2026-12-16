@@ -11,7 +11,7 @@ use crate::{
     outbound::{self, ConnectError, SelectedRoute},
     provider_auth::session::ProviderSession,
     relay::{self, RelayMode, TransferStats},
-    tcp::{self, Stream},
+    tcp::{self, Stream, tls::Backend},
 };
 
 use self::{
@@ -169,6 +169,15 @@ impl<S: tcp::Session> Session<S> {
                 Ok(server) => server,
                 Err(_) => return self.reject(&mut client, Reply::GeneralFailure, Outcome::TlsError).await,
             };
+            if let Err(error) = S::Tls::prepare(&mut client).await {
+                let outcome = if error.kind() == std::io::ErrorKind::OutOfMemory {
+                    Outcome::ResourceLimit
+                } else {
+                    self.diagnose_io("tls_prepare", &error);
+                    Outcome::IoError
+                };
+                return self.reject(&mut client, Reply::GeneralFailure, outcome).await;
+            }
             if let Err(error) = send_reply(&mut client, Reply::Succeeded, None).await {
                 self.diagnose_io("reply", &error);
                 return Outcome::IoError;

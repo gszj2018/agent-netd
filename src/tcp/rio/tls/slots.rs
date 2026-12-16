@@ -1,15 +1,14 @@
 use std::{
     io,
-    ops::Range,
-    sync::{Arc, atomic::Ordering},
+    sync::Arc,
     task::{Context, Poll, Waker, ready},
 };
 
 use crate::tcp::tls::unbuffered::TlsTransport;
 
 use super::{
-    super::{resources::BufferSlot, stream::RioStream},
-    traffic::Traffic,
+    super::stream::RioStream,
+    traffic::{Received, Traffic},
 };
 
 #[cfg(test)]
@@ -19,59 +18,46 @@ mod tests;
 // The TLS view borrows the downstream stream. Only the worker owns native requests.
 pub struct RioBuffers<'a> {
     stream: &'a mut RioStream,
-    input: Option<Arc<BufferSlot>>,
-    index: usize,
-    remaining: Range<usize>,
-    traffic: Option<Arc<Traffic>>,
-    started: bool,
+    traffic: Arc<Traffic>,
+    input: Option<Received>,
 }
 
 impl<'a> RioBuffers<'a> {
-    pub(in crate::tcp::rio) fn new(stream: &'a mut RioStream) -> io::Result<Self> {
-        stream.io.check_idle()?;
+    pub(in crate::tcp::rio) async fn new(stream: &'a mut RioStream) -> io::Result<Self> {
+        let traffic = stream.io.activate_tls(&stream.lease).await?;
         Ok(Self {
             stream,
+            traffic,
             input: None,
-            index: 0,
-            remaining: 0..0,
-            traffic: None,
-            started: false,
         })
     }
 
-    fn poll_prefetched(&mut self, waker: Option<&Waker>, range: Range<usize>) -> Poll<io::Result<usize>> {
-        debug_assert_eq!(range.start, 0);
-        if self.remaining.is_empty() {
-            self.release_received();
-            let Some(chunk) = ready!(self.traffic.as_ref().unwrap().poll_receive(waker))? else {
+    fn receive(&mut self, waker: Option<&Waker>, limit: usize) -> Poll<io::Result<usize>> {
+        if limit == 0 || limit > self.capacity() {
+            return Poll::Ready(Err(io::ErrorKind::InvalidInput.into()));
+        }
+        self.release_received();
+        if self.input.is_none() {
+            let Some(chunk) = ready!(self.traffic.poll_receive(waker))? else {
                 return Poll::Ready(Ok(0));
             };
-            self.index = chunk.index;
-            self.remaining = 0..chunk.length;
-            self.input = Some(chunk.buffer);
+            self.input = Some(chunk);
         }
-        let start = self.remaining.start;
-        let count = self.remaining.len().min(range.len());
+        let chunk = self.input.as_mut().unwrap();
+        let start = chunk.range.start;
+        let count = chunk.range.len().min(limit);
         if start != 0 {
-            self.input
-                .as_ref()
-                .unwrap()
-                .access(|bytes| bytes.copy_within(start..start + count, 0));
+            chunk.buffer.access(|bytes| bytes.copy_within(start..start + count, 0));
         }
-        self.remaining.start += count;
+        chunk.range.start += count;
         Poll::Ready(Ok(count))
     }
 }
 
 impl Drop for RioBuffers<'_> {
     fn drop(&mut self) {
-        // Also cancel a switch awaiting acknowledgement and a silent prefetch on
-        // a borrowed downstream. Waiting for its peer before close would hang drain.
-        if self.started {
-            let lease = &self.stream.lease;
-            lease.closed.store(true, Ordering::Release);
-            lease.control.wake();
-        }
+        // Do not wait for a silent prefetch when the TLS consumer has gone away.
+        self.stream.lease.close();
     }
 }
 
@@ -80,103 +66,55 @@ impl TlsTransport for RioBuffers<'_> {
         self.stream.io.buffer_size as usize
     }
 
-    async fn start_traffic(&mut self) -> io::Result<()> {
-        self.started = true;
-        self.traffic = self
-            .stream
-            .io
-            .start_traffic(self.input.is_some(), &self.stream.lease.control)
-            .await?;
-        Ok(())
-    }
-
-    fn prefetching(&self) -> bool {
-        self.traffic.is_some()
-    }
-
     fn stop_receiving(&mut self) {
-        if let Some(traffic) = &self.traffic {
-            traffic.stop_receiving();
-        }
+        self.traffic.stop_receiving();
     }
 
-    fn poll_receive(&mut self, cx: &mut Context<'_>, range: Range<usize>) -> Poll<io::Result<usize>> {
-        if range.is_empty() || range.end > self.capacity() {
-            return Poll::Ready(Err(io::ErrorKind::InvalidInput.into()));
-        }
-        if self.prefetching() {
-            return self.poll_prefetched(Some(cx.waker()), range);
-        }
-        self.input = None;
-        let Some(chunk) = ready!(self.stream.io.poll_chunk(cx, range.clone(), &self.stream.lease.control))? else {
-            return Poll::Ready(Ok(0));
-        };
-        let count = chunk.range.len();
-        if chunk.range.start != range.start {
-            // A cancelled protocol read can leave a completed suffix at entry.
-            chunk.buffer.access(|bytes| bytes.copy_within(chunk.range, range.start));
-        }
-        self.input = Some(chunk.buffer);
-        Poll::Ready(Ok(count))
+    fn poll_receive(&mut self, cx: &mut Context<'_>, limit: usize) -> Poll<io::Result<usize>> {
+        self.receive(Some(cx.waker()), limit)
     }
 
-    fn try_receive(&mut self, range: Range<usize>) -> io::Result<Option<usize>> {
-        match self.poll_prefetched(None, range)? {
+    fn try_receive(&mut self, limit: usize) -> io::Result<Option<usize>> {
+        match self.receive(None, limit)? {
             Poll::Ready(count) => Ok(Some(count)),
             Poll::Pending => Ok(None),
         }
     }
 
     fn received<R>(&mut self, access: impl FnOnce(&mut [u8]) -> R) -> io::Result<R> {
-        Ok(self.input.as_ref().ok_or(io::ErrorKind::InvalidInput)?.access(access))
+        let chunk = self.input.as_ref().ok_or(io::ErrorKind::InvalidInput)?;
+        Ok(chunk.buffer.access(access))
     }
 
     fn release_received(&mut self) {
-        if let Some(traffic) = &self.traffic
-            && self.remaining.is_empty()
-            && let Some(input) = self.input.take()
-        {
-            drop(input);
-            if traffic.release(self.index) {
+        if let Some(chunk) = self.input.take_if(|chunk| chunk.range.is_empty()) {
+            drop(chunk.buffer);
+            if self.traffic.release(chunk.index) {
                 self.stream.lease.control.wake();
             }
         }
     }
 
     fn outgoing<R>(&mut self, access: impl FnOnce(&mut [u8]) -> R) -> io::Result<R> {
-        let slot = match &self.traffic {
-            Some(traffic) => traffic.outgoing()?,
-            None => self.stream.io.outgoing()?,
-        };
-        Ok(slot.access(access))
+        Ok(self.traffic.outgoing()?.access(access))
     }
 
     fn submit(&mut self, length: usize) -> io::Result<()> {
-        if let Some(traffic) = &self.traffic {
-            if !(1..=self.capacity()).contains(&length) {
-                return Err(io::ErrorKind::InvalidInput.into());
-            }
-            if traffic.submit(length as u32)? {
-                self.stream.lease.control.wake();
-            }
-            Ok(())
-        } else {
-            self.stream.io.submit(length, &self.stream.lease.control)
+        if !(1..=self.capacity()).contains(&length) {
+            return Err(io::ErrorKind::InvalidInput.into());
         }
+        if self.traffic.submit(length as u32)? {
+            self.stream.lease.control.wake();
+        }
+        Ok(())
     }
 
     fn poll_writable(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        match &self.traffic {
-            Some(traffic) => traffic.poll_write(cx, false),
-            None => self.stream.io.poll_flush(cx),
-        }
+        self.traffic.poll_write(cx, false)
     }
 
     fn poll_sent(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        match &self.traffic {
-            Some(traffic) => traffic.poll_write(cx, true),
-            None => self.stream.io.poll_flush(cx),
-        }
+        self.traffic.poll_write(cx, true)
     }
 
     fn poll_shutdown(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {

@@ -36,12 +36,12 @@ pub(super) struct Input {
     offered: usize,
     saved: Vec<u8>,
     tail: Range<usize>,
-    pending: Option<Range<usize>>,
+    pending: bool,
 }
 
 impl Input {
     pub(super) fn waiting(&self) -> bool {
-        self.pending.is_some()
+        self.pending
     }
 
     pub(super) fn has_data(&self) -> bool {
@@ -105,13 +105,9 @@ impl Input {
         Ok(())
     }
 
-    pub(super) fn release_consumed(&self, io: &mut impl TlsTransport) {
+    fn release_consumed(&self, io: &mut impl TlsTransport) {
         // An unoffered suffix is still live. Only a saved prefix is independent of the slot.
-        if self.tail.is_empty()
-            && (self.valid.is_empty() || !self.saved.is_empty())
-            && !self.waiting()
-            && io.prefetching()
-        {
+        if self.tail.is_empty() && (self.valid.is_empty() || !self.saved.is_empty()) && !self.waiting() {
             io.release_received();
         }
     }
@@ -156,103 +152,64 @@ impl Input {
         Ok(())
     }
 
-    fn prepare(&mut self, io: &mut impl TlsTransport, duplex: bool) -> io::Result<Range<usize>> {
-        let capacity = io.capacity().min(INPUT_LIMIT);
+    fn prepare(&mut self, io: &mut impl TlsTransport) -> io::Result<()> {
         let used = self.valid.len();
-        if capacity == 0 || used >= INPUT_LIMIT {
+        if used >= INPUT_LIMIT {
             return Err(invalid());
         }
-        // During the handshake only the reader drives rustls while awaiting input.
-        // Once duplex, a writer may need the exact, possibly modified, deframer
-        // prefix while the whole receive allocation is inaccessible to the CPU.
-        if self.saved.is_empty() && used != 0 && (duplex || used == capacity) {
+        // Every receive can switch slots. Preserve the exact prefix rustls left behind,
+        // including modifications made while joining a fragmented handshake message.
+        if self.saved.is_empty() && used != 0 {
             reserve(&mut self.saved, used, INPUT_LIMIT)?;
             io.received(|bytes| self.saved.extend_from_slice(&bytes[self.valid.clone()]))?;
-            self.valid = 0..used;
+        } else if self.valid.start != 0 {
+            self.saved.copy_within(self.valid.clone(), 0);
+            self.saved.truncate(used);
         }
-        if !self.saved.is_empty() {
-            if self.valid.start != 0 {
-                self.saved.copy_within(self.valid.clone(), 0);
-                self.saved.truncate(used);
-                self.valid = 0..used;
-            }
-            if io.prefetching() {
-                return Ok(0..capacity);
-            }
-            // Reserve space for the saved prefix whenever it fits. Restore only
-            // that prefix on completion, not a copy of the entire new receive.
-            if used < capacity {
-                return Ok(used..capacity);
-            }
-            return Ok(0..capacity.min(INPUT_LIMIT - used));
-        }
-        if self.valid.end == capacity && self.valid.start != 0 {
-            io.received(|bytes| bytes.copy_within(self.valid.clone(), 0))?;
-            self.valid = 0..used;
-        }
-        Ok(self.valid.end..capacity)
+        self.valid = 0..used;
+        Ok(())
     }
 
     // After delivering plaintext we can only extend this batch with input already on hand.
     pub(super) fn try_more(&mut self, io: &mut impl TlsTransport, took_extra: &mut bool) -> io::Result<bool> {
-        if self.waiting() || !io.prefetching() || (*took_extra && self.tail.is_empty()) {
+        if self.waiting() || (*took_extra && self.tail.is_empty()) {
             return Ok(false);
         }
-        let range = self.prepare(io, true)?;
+        self.prepare(io)?;
         if !self.tail.is_empty() {
             self.join_block(io)?;
             return Ok(true);
         }
-        let Some(count) = io.try_receive(range.clone())? else {
+        let Some(count) = io.try_receive(io.capacity().min(INPUT_LIMIT))? else {
             return Ok(false);
         };
         *took_extra = true;
-        self.accept(io, range, count)?;
+        self.accept(io, count)?;
         Ok(true)
     }
 
-    pub(super) fn poll_more(
-        &mut self,
-        io: &mut impl TlsTransport,
-        cx: &mut Context<'_>,
-        duplex: bool,
-    ) -> Poll<io::Result<()>> {
-        if self.pending.is_none() {
-            let range = self.prepare(io, duplex)?;
+    pub(super) fn poll_more(&mut self, io: &mut impl TlsTransport, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        if !self.pending {
+            self.prepare(io)?;
             if !self.tail.is_empty() {
                 return Poll::Ready(self.join_block(io));
             }
-            self.pending = Some(range);
+            self.pending = true;
         }
-        let range = self.pending.as_ref().unwrap().clone();
-        let count = ready!(io.poll_receive(cx, range.clone()))?;
-        self.pending = None;
-        Poll::Ready(self.accept(io, range, count))
+        let count = ready!(io.poll_receive(cx, io.capacity().min(INPUT_LIMIT)))?;
+        self.pending = false;
+        Poll::Ready(self.accept(io, count))
     }
 
-    fn accept(&mut self, io: &mut impl TlsTransport, range: Range<usize>, count: usize) -> io::Result<()> {
+    fn accept(&mut self, io: &mut impl TlsTransport, count: usize) -> io::Result<()> {
         if count == 0 {
             return Err(io::ErrorKind::UnexpectedEof.into());
         }
-        if count > range.len() {
+        if count > io.capacity().min(INPUT_LIMIT) {
             return Err(invalid());
         }
-        if !self.saved.is_empty() {
-            if io.prefetching() {
-                self.tail = 0..count;
-                return self.join_block(io);
-            }
-            if range.start == 0 {
-                reserve(&mut self.saved, count, INPUT_LIMIT)?;
-                io.received(|bytes| self.saved.extend_from_slice(&bytes[..count]))?;
-            } else {
-                io.received(|bytes| bytes[self.valid.clone()].copy_from_slice(&self.saved[self.valid.clone()]))?;
-                self.saved.clear();
-            }
-        }
-        self.valid.end += count;
-        self.offer_all();
-        Ok(())
+        self.tail = 0..count;
+        self.join_block(io)
     }
 }
 

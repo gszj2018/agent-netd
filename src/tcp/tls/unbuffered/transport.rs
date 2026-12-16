@@ -2,7 +2,6 @@
 
 use std::{
     io,
-    ops::Range,
     task::{Context, Poll},
 };
 
@@ -11,16 +10,13 @@ pub(in crate::tcp) trait TlsTransport: Send + Unpin {
     // flushed. Any completed protocol read prefix is delivered by the first receive.
     fn capacity(&self) -> usize;
 
-    // The handshake is drained before the driver requests application traffic slots.
-    fn start_traffic(&mut self) -> impl Future<Output = io::Result<()>> + Send;
-    fn prefetching(&self) -> bool;
     fn stop_receiving(&mut self);
 
-    // Pending owns the entire receive slot, even for a nonzero offset. Re-polling
-    // the same range replaces the waker, never the request. Zero means TCP EOF.
-    fn poll_receive(&mut self, cx: &mut Context<'_>, range: Range<usize>) -> Poll<io::Result<usize>>;
+    // Each receive exposes a fresh prefix at offset zero. Polling again replaces only the waker.
+    // Zero means TCP EOF. The previous slot must no longer be needed when requesting more input.
+    fn poll_receive(&mut self, cx: &mut Context<'_>, limit: usize) -> Poll<io::Result<usize>>;
     // Prefetched input only. None is a miss, not EOF; never start a read or register a waiter.
-    fn try_receive(&mut self, range: Range<usize>) -> io::Result<Option<usize>>;
+    fn try_receive(&mut self, limit: usize) -> io::Result<Option<usize>>;
     fn received<R>(&mut self, access: impl FnOnce(&mut [u8]) -> R) -> io::Result<R>;
     // No part of the exposed input is needed again. Keep any unexposed transport suffix.
     fn release_received(&mut self);

@@ -25,8 +25,12 @@ impl Backend for RioTls {
     type Stream = RioStream;
     type Downstream<'a> = TlsStream<'a, RioBuffers<'a>>;
 
+    async fn prepare(stream: &mut Self::Stream) -> io::Result<()> {
+        stream.io.prepare_tls(&stream.lease).await
+    }
+
     async fn accept(stream: &mut Self::Stream, config: Arc<ServerConfig>) -> io::Result<(Self::Downstream<'_>, bool)> {
-        let tls = unbuffered::accept(RioBuffers::new(stream)?, config).await?;
+        let tls = unbuffered::accept(RioBuffers::new(stream).await?, config).await?;
         let h2 = tls.h2;
         tracing::debug!(h2, "TLS established over RIO");
         Ok((tls, h2))

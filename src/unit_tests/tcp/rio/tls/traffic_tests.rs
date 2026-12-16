@@ -20,11 +20,24 @@ fn buffer() -> RegisteredBuffer {
     RegisteredBuffer::new(Api::load().unwrap(), 32).unwrap()
 }
 
+fn with_borrowed_prefix(writes: [Arc<BufferSlot>; 2]) -> Traffic {
+    let prefix = Prefix::Bytes {
+        buffer: buffer().share(),
+        remaining: 2..5,
+    };
+    let traffic = Traffic::new(prefix, writes);
+    let Poll::Ready(Ok(Some(chunk))) = traffic.poll_receive(None) else {
+        panic!("expected ordinary input before the first prefetch");
+    };
+    assert_eq!((chunk.index, chunk.range), (0, 2..5));
+    traffic
+}
+
 #[test]
 fn a_second_write_can_queue_but_not_overtake_a_short_send_or_satisfy_flush() {
     let mut buffers = [buffer(), buffer()];
     let slots = buffers.each_mut().map(RegisteredBuffer::share);
-    let traffic = Traffic::new(false, slots.clone());
+    let traffic = Traffic::new(Prefix::Empty, slots.clone());
     let signal = Arc::new(Signal::default());
     let waker = Waker::from(signal.clone());
     let mut cx = Context::from_waker(&waker);
@@ -65,16 +78,16 @@ fn only_an_outstanding_claim_in_the_same_direction_can_replace_a_wake() {
     let mut writes = [buffer(), buffer()];
     let mut reads = [buffer(), buffer()];
     let slots = writes.each_mut().map(RegisteredBuffer::share);
-    let traffic = Traffic::new(true, slots.clone());
+    let traffic = with_borrowed_prefix(slots.clone());
     assert_eq!(traffic.take(true, true), (Some(1), None));
     assert!(traffic.submit(3).unwrap());
     assert_eq!(traffic.take(false, true), (None, Some((0, 3))));
 
-    // Return the handshake slot after completion, while only the send is claimed.
+    // Return the protocol slot after completion, while only the send is claimed.
     traffic.received(Some(Received {
         index: 1,
         buffer: reads[1].share(),
-        length: 1,
+        range: 0..1,
     }));
     assert_eq!(traffic.take(true, false), (None, None));
     assert!(traffic.release(0));
@@ -103,7 +116,7 @@ fn only_an_outstanding_claim_in_the_same_direction_can_replace_a_wake() {
 #[test]
 fn failure_after_take_retires_suppressed_work_and_wakes_both_halves() {
     let mut writes = [buffer(), buffer()];
-    let traffic = Traffic::new(true, writes.each_mut().map(RegisteredBuffer::share));
+    let traffic = with_borrowed_prefix(writes.each_mut().map(RegisteredBuffer::share));
     assert!(traffic.submit(3).unwrap());
     assert_eq!(traffic.take(true, true), (Some(1), Some((0, 3))));
     assert!(!traffic.release(0));
@@ -129,7 +142,7 @@ fn failure_after_take_retires_suppressed_work_and_wakes_both_halves() {
 fn prefetch_is_bounded_by_consumption_and_completed_input_precedes_failure() {
     let mut writes = [buffer(), buffer()];
     let mut reads = [buffer(), buffer()];
-    let traffic = Traffic::new(true, writes.each_mut().map(RegisteredBuffer::share));
+    let traffic = with_borrowed_prefix(writes.each_mut().map(RegisteredBuffer::share));
     assert_eq!(traffic.take(true, false).0, Some(1));
     assert!(traffic.take(true, false).0.is_none());
     assert!(!traffic.release(0));
@@ -139,7 +152,7 @@ fn prefetch_is_bounded_by_consumption_and_completed_input_precedes_failure() {
         traffic.received(Some(Received {
             index,
             buffer: reads[index].share(),
-            length: 1,
+            range: 0..1,
         }));
         if index == 1 {
             assert_eq!(traffic.take(true, false).0, Some(0));

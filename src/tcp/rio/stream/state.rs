@@ -15,7 +15,7 @@ use crate::tcp::protocol;
 
 use super::super::{
     clone_error,
-    control::{Control, Reply, stopped_error},
+    control::{Control, Lease, Reply, stopped_error},
     resources::BufferSlot,
     tls::traffic::Traffic,
 };
@@ -35,9 +35,9 @@ enum ReadState {
     Eof,
 }
 
-pub(in crate::tcp::rio) struct Chunk {
-    pub(in crate::tcp::rio) buffer: Arc<BufferSlot>,
-    pub(in crate::tcp::rio) range: Range<usize>,
+struct Chunk {
+    buffer: Arc<BufferSlot>,
+    range: Range<usize>,
 }
 
 enum WriteState {
@@ -62,7 +62,7 @@ struct State {
     read_waker: Option<Waker>,
     write_waker: Option<Waker>,
     failure: Option<io::Error>,
-    upgrade: Option<Upgrade>,
+    tls: Option<TlsRequest>,
 }
 
 impl State {
@@ -81,7 +81,7 @@ impl State {
 
     fn check_idle(&self) -> io::Result<()> {
         self.check_output()?;
-        if matches!(self.read, ReadState::Requested(_) | ReadState::InFlight) {
+        if self.tls.is_some() || matches!(self.read, ReadState::Requested(_) | ReadState::InFlight) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "RIO stream has unfinished protocol I/O",
@@ -89,16 +89,32 @@ impl State {
         }
         Ok(())
     }
+
+    // Called only after check_idle. Revoke ordinary access before publishing the handoff.
+    fn detach(&mut self) -> (Prefix, Arc<BufferSlot>) {
+        self.read_waker = None;
+        self.write_waker = None;
+        let prefix = match mem::replace(&mut self.read, ReadState::Idle) {
+            ReadState::Idle => Prefix::Empty,
+            ReadState::Ready { buffer, remaining } => Prefix::Bytes { buffer, remaining },
+            ReadState::Eof => Prefix::Eof,
+            _ => unreachable!(),
+        };
+        (prefix, self.write_buffer.take().unwrap())
+    }
 }
 
-pub(in crate::tcp::rio) struct Upgrade {
-    pub(in crate::tcp::rio) held: bool,
-    pub(in crate::tcp::rio) write: Arc<BufferSlot>,
-    pub(in crate::tcp::rio) result: Reply<Option<Arc<Traffic>>>,
+pub(in crate::tcp::rio) enum TlsRequest {
+    Prepare(Reply<()>),
+    Activate {
+        prefix: Prefix,
+        write: Arc<BufferSlot>,
+        result: Reply<Arc<Traffic>>,
+    },
 }
 
 pub(in crate::tcp::rio) struct Requests {
-    pub(in crate::tcp::rio) upgrade: Option<Upgrade>,
+    pub(in crate::tcp::rio) tls: Option<TlsRequest>,
     pub(in crate::tcp::rio) read: Option<Range<u32>>,
     pub(in crate::tcp::rio) write: Option<u32>,
     pub(in crate::tcp::rio) shutdown: bool,
@@ -129,7 +145,7 @@ impl IoState {
                 read_waker: None,
                 write_waker: None,
                 failure: None,
-                upgrade: None,
+                tls: None,
             }),
             buffer_size,
         }
@@ -151,36 +167,43 @@ impl IoState {
         limit - remaining
     }
 
-    pub(in crate::tcp::rio) fn check_idle(&self) -> io::Result<()> {
-        self.lock().check_idle()
-    }
-
-    pub(in crate::tcp::rio) async fn start_traffic(
+    async fn request_tls<T>(
         &self,
-        held: bool,
-        control: &Control,
-    ) -> io::Result<Option<Arc<Traffic>>> {
+        lease: &Lease,
+        request: impl FnOnce(&mut State, Reply<T>) -> TlsRequest,
+    ) -> io::Result<T> {
+        // The worker may have reserved the pair or started a silent receive even if the reply is never polled.
+        struct Cancel<'a>(Option<&'a Lease>);
+        impl Drop for Cancel<'_> {
+            fn drop(&mut self) {
+                if let Some(lease) = self.0 {
+                    lease.close();
+                }
+            }
+        }
         let (result, reply) = oneshot::channel();
         {
             let mut state = self.lock();
             state.check_idle()?;
-            // Keep the ordinary path if it still owns a protocol suffix or EOF.
-            if !matches!(state.read, ReadState::Idle) {
-                return Ok(None);
-            }
-            // Revoke ordinary access before unlocking, including while a cancelled
-            // caller's activation is being processed by the worker.
-            let write = state.write_buffer.take().unwrap();
-            state.upgrade = Some(Upgrade { held, write, result });
+            state.tls = Some(request(&mut state, result));
         }
-        control.wake();
-        reply.await.unwrap_or_else(|_| Err(stopped_error()))
+        let mut cancel = Cancel(Some(lease));
+        lease.control.wake();
+        let outcome = reply.await.map_err(|_| stopped_error())?;
+        cancel.0 = None;
+        outcome
     }
 
-    pub(in crate::tcp::rio) fn keep_single_buffer(&self, write: Arc<BufferSlot>) {
-        let mut state = self.lock();
-        assert!(state.write_buffer.is_none());
-        state.write_buffer = Some(write);
+    pub(in crate::tcp::rio) async fn prepare_tls(&self, lease: &Lease) -> io::Result<()> {
+        self.request_tls(lease, |_, result| TlsRequest::Prepare(result)).await
+    }
+
+    pub(in crate::tcp::rio) async fn activate_tls(&self, lease: &Lease) -> io::Result<Arc<Traffic>> {
+        self.request_tls(lease, |state, result| {
+            let (prefix, write) = state.detach();
+            TlsRequest::Activate { prefix, write, result }
+        })
+        .await
     }
 
     pub(super) async fn receive<T>(
@@ -223,7 +246,7 @@ impl IoState {
 
     // Only the exclusive stream consumer can request another receive. It must
     // finish accessing this chunk synchronously before polling again.
-    pub(in crate::tcp::rio) fn poll_chunk(
+    fn poll_chunk(
         &self,
         cx: &mut Context<'_>,
         range: Range<usize>,
@@ -343,13 +366,7 @@ impl IoState {
         self.submit(length, control)
     }
 
-    pub(in crate::tcp::rio) fn outgoing(&self) -> io::Result<Arc<BufferSlot>> {
-        let state = self.lock();
-        state.check_output()?;
-        Ok(state.write_buffer.as_ref().unwrap().clone())
-    }
-
-    pub(in crate::tcp::rio) fn submit(&self, length: usize, control: &Control) -> io::Result<()> {
+    fn submit(&self, length: usize, control: &Control) -> io::Result<()> {
         if !(1..=self.buffer_size as usize).contains(&length) {
             return Err(io::ErrorKind::InvalidInput.into());
         }
@@ -370,7 +387,7 @@ impl IoState {
         Ok(())
     }
 
-    pub(in crate::tcp::rio) fn poll_flush(&self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+    pub(super) fn poll_flush(&self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let mut state = self.lock();
         if let Some(error) = &state.failure {
             return Poll::Ready(Err(clone_error(error)));
@@ -427,7 +444,7 @@ impl IoState {
             read,
             write,
             shutdown,
-            upgrade: state.upgrade.take(),
+            tls: state.tls.take(),
         }
     }
 
@@ -477,13 +494,20 @@ impl IoState {
         state.write = WriteState::Idle;
         state.write_buffer = None;
         let wakers = [state.read_waker.take(), state.write_waker.take()];
-        let upgrade = state
-            .upgrade
+        let tls = state
+            .tls
             .take()
-            .map(|request| (request.result, clone_error(state.failure.as_ref().unwrap())));
+            .map(|request| (request, clone_error(state.failure.as_ref().unwrap())));
         drop(state);
-        if let Some((result, error)) = upgrade {
-            let _ = result.send(Err(error));
+        if let Some((request, error)) = tls {
+            match request {
+                TlsRequest::Prepare(result) => {
+                    let _ = result.send(Err(error));
+                }
+                TlsRequest::Activate { result, .. } => {
+                    let _ = result.send(Err(error));
+                }
+            }
         }
         for waker in wakers.into_iter().flatten() {
             waker.wake();
@@ -493,16 +517,6 @@ impl IoState {
     pub(in crate::tcp::rio) fn take_prefix(&self) -> io::Result<Prefix> {
         let mut state = self.lock();
         state.check_idle()?;
-        // No protocol I/O is left in flight. Release the ordinary send slot and
-        // preserve even a partially consumed read result.
-        state.write_buffer = None;
-        state.read_waker = None;
-        state.write_waker = None;
-        Ok(match mem::replace(&mut state.read, ReadState::Idle) {
-            ReadState::Idle => Prefix::Empty,
-            ReadState::Ready { buffer, remaining } => Prefix::Bytes { buffer, remaining },
-            ReadState::Eof => Prefix::Eof,
-            _ => unreachable!(),
-        })
+        Ok(state.detach().0)
     }
 }

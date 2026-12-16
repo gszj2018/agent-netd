@@ -27,12 +27,17 @@ use super::RioTls;
 #[tokio::test]
 async fn rio_tls_uses_both_registered_directions_and_drains_after_cancellation() {
     timeout(Duration::from_secs(30), async {
-        for (capacity, watermark) in [(113, 0), (32768, 4), (32768, 0), (131072, 0)] {
+        for (capacity, version) in [
+            (113, &version::TLS13),
+            (32768, &version::TLS12),
+            (32768, &version::TLS13),
+            (131072, &version::TLS13),
+        ] {
             let mut config = io_config(true, capacity);
             let rio = config.rio.as_mut().unwrap();
             rio.depth = 4;
             rio.max_buffers = 4;
-            rio.low_watermark = watermark;
+            rio.low_watermark = 4;
             let service = RioService::start(&config, 2).await.unwrap();
             let mut listener = service.bind("127.0.0.1:0".parse().unwrap()).await.unwrap();
             let address = Listener::local_addr(&listener).unwrap();
@@ -47,7 +52,8 @@ async fn rio_tls_uses_both_registered_directions_and_drains_after_cancellation()
                     .receive_exact(5, |bytes| assert_eq!(bytes, b"ready"))
                     .await
                     .unwrap();
-                let (client_config, server_config) = configs(&version::TLS13);
+                RioTls::prepare(&mut server).await.unwrap();
+                let (client_config, server_config) = configs(version);
                 let connector = TlsConnector::from(client_config);
                 let (client, server_tls) = tokio::join!(
                     connector.connect(DOMAIN.try_into().unwrap(), client),

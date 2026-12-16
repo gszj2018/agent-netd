@@ -120,6 +120,68 @@ async fn reject_invalid_tls(server: &Server, root: &Path, port: u16, downstream:
     tokio::join!(client, target);
 }
 
+#[cfg(windows)]
+#[tokio::test]
+async fn rio_reserves_both_pairs_before_connect_success_and_recovers_after_pressure() {
+    timeout(Duration::from_secs(30), async {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let ca = root_ca("Test Admission Root");
+        write_file(&root, "downstream.crt", &ca.pem());
+        write_file(&root, "downstream.key", &ca.key().serialize_pem());
+        let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = upstream.local_addr().unwrap().port();
+        let server = Server::start(&root, |main, policy| {
+            main["optimize"]["io"]["enabled"] = true.into();
+            main["optimize"]["io"]["rio"]["max_buffers"] = 6.into();
+            main["optimize"]["io"]["rio"]["low_watermark"] = 6.into();
+            main["provider_auth"]["ca"]["cert_file"] = path_value(&root.join("downstream.crt"));
+            main["provider_auth"]["ca"]["key_file"] = path_value(&root.join("downstream.key"));
+            policy["acl"]["default"] = "allow".into();
+            policy["provider_auth"]["targets"]["localhost"] =
+                yaml_serde::from_str("auth: {kind: bearer}\nmapping: {}").unwrap();
+        })
+        .await;
+        let exercise = async {
+            // Withhold ClientHello. Four blocks are already committed to this tunnel, leaving only an ordinary pair.
+            let first = tunnel(server.connect().await, "localhost", port).await;
+            let address = first.local_addr().unwrap();
+            let mut rejected = server.connect().await;
+            support::provider::expect_connect(&mut rejected, "localhost", port, 1).await;
+            let end = server
+                .wait_for_end(rejected.local_addr().unwrap(), "resource_limit")
+                .await;
+            let events: Vec<_> = server
+                .records()
+                .into_iter()
+                .filter(|event| event["session_id"] == end["session_id"])
+                .map(|event| event["event"].clone())
+                .collect();
+            assert_eq!(events, ["decision", "end"]);
+
+            // The original tunnel still works. End it with a partial HTTP head, then wait for the RIO drain.
+            let mut tls = connector(&root, false)
+                .connect("localhost".try_into().unwrap(), first)
+                .await
+                .unwrap();
+            tls.write_all(b"GET / HTTP/1.1\r\n").await.unwrap();
+            tls.shutdown().await.unwrap();
+            server.wait_for_end(address, "http_error").await;
+            let mut next = connect(&server, "localhost", port, &root, false).await;
+            let address = next.get_ref().0.local_addr().unwrap();
+            next.shutdown().await.unwrap();
+            server.wait_for_end(address, "completed").await;
+        };
+        tokio::select! {
+            biased;
+            result = upstream.accept() => panic!("unexpected Provider connection: {result:?}"),
+            () = exercise => {}
+        }
+    })
+    .await
+    .unwrap();
+}
+
 #[tokio::test]
 async fn provider_https_service() {
     timeout(Duration::from_secs(150), async {
@@ -237,9 +299,9 @@ async fn provider_https_service() {
                     drop(rpc_reservation);
                     main["optimize"]["io"]["enabled"] = optimize.into();
                     if limited {
-                        // Two active downstreams consume the entire pool without either upgrading.
-                        main["optimize"]["io"]["rio"]["max_buffers"] = 4.into();
-                        main["optimize"]["io"]["rio"]["low_watermark"] = 4.into();
+                        // Two active TLS downstreams consume all eight blocks, even below the watermark.
+                        main["optimize"]["io"]["rio"]["max_buffers"] = 8.into();
+                        main["optimize"]["io"]["rio"]["low_watermark"] = 8.into();
                     }
                     main["provider_auth"]["ca"]["cert_file"] = path_value(&root.join("downstream.crt"));
                     main["provider_auth"]["ca"]["key_file"] = path_value(&root.join("downstream.key"));

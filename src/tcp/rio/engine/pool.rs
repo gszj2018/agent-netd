@@ -87,19 +87,6 @@ impl BufferPool {
         Ok([self.idle.pop().unwrap(), self.idle.pop().unwrap()])
     }
 
-    pub(super) fn tls_pair(&mut self) -> io::Result<Option<[RegisteredBuffer; 2]>> {
-        self.reclaim_retired();
-        if self.available() < self.settings.low_watermark.max(2) {
-            return Ok(None);
-        }
-        // Unlike transparent slots, TLS loans expose the allocation to callbacks.
-        match self.connection() {
-            Ok(pair) => Ok(Some(pair)),
-            Err(error) if resource_shortage(&error) => Ok(None),
-            Err(error) => Err(error),
-        }
-    }
-
     // Both sockets keep their original pair. Decide once, before taking any extra slots,
     // and never resize an active pipeline or change the socket's declared RQ capacity.
     pub(super) fn extensions(&mut self) -> io::Result<[Vec<RegisteredBuffer>; 2]> {
@@ -142,7 +129,7 @@ impl BufferPool {
     }
 }
 
-fn resource_shortage(error: &io::Error) -> bool {
+pub(super) fn resource_shortage(error: &io::Error) -> bool {
     error.kind() == io::ErrorKind::OutOfMemory
         || error.raw_os_error().is_some_and(|code| {
             matches!(code, WSAENOBUFS | WSA_NOT_ENOUGH_MEMORY)

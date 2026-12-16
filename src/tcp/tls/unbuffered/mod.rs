@@ -265,7 +265,7 @@ impl<T: TlsTransport> Core<T> {
     fn poll_input(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         // Consume completed receives before reporting a later transport failure.
         // When blocked, drive short sends without waiting for them to finish.
-        if let Poll::Ready(result) = self.records.input.poll_more(&mut self.io, cx, true) {
+        if let Poll::Ready(result) = self.records.input.poll_more(&mut self.io, cx) {
             return Poll::Ready(result);
         }
         if let Poll::Ready(Err(error)) = self.output.poll_flush(&mut self.io, cx) {
@@ -298,7 +298,7 @@ impl<T: TlsTransport> Core<T> {
                     if !self.records.connection.is_handshaking() {
                         return Ok(self);
                     }
-                    poll_fn(|cx| self.records.input.poll_more(&mut self.io, cx, false)).await?;
+                    poll_fn(|cx| self.records.input.poll_more(&mut self.io, cx)).await?;
                 }
             }
         }
@@ -346,7 +346,7 @@ impl<'a, T> TlsStream<'a, T> {
         if io.capacity() == 0 {
             return Err(invalid());
         }
-        let mut core = Core {
+        let core = Core {
             io,
             records: Records {
                 connection,
@@ -360,10 +360,6 @@ impl<'a, T> TlsStream<'a, T> {
         }
         .control()
         .await?;
-        if !core.peer_closed {
-            core.io.start_traffic().await?;
-            core.records.input.release_consumed(&mut core.io);
-        }
         let waiters = Arc::<Waiters>::default();
         Ok(Self {
             h2: core.records.connection.alpn_protocol() == Some(b"h2"),

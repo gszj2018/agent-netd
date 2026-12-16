@@ -35,14 +35,18 @@ pub(crate) fn write_file(root: &Path, name: &str, content: &str) {
     }
 }
 
-pub(crate) async fn tunnel(mut stream: TcpStream, domain: &str, port: u16) -> TcpStream {
+pub(crate) async fn expect_connect(stream: &mut TcpStream, domain: &str, port: u16, expected: u8) {
     let mut request = vec![5, 1, 0, 5, 1, 0, 3, domain.len() as u8];
     request.extend(domain.as_bytes());
     request.extend(port.to_be_bytes());
     stream.write_all(&request).await.unwrap();
     let mut reply = [0; 12];
     stream.read_exact(&mut reply).await.unwrap();
-    assert_eq!(reply, [5, 0, 5, 0, 0, 1, 0, 0, 0, 0, 0, 0]);
+    assert_eq!(reply, [5, 0, 5, expected, 0, 1, 0, 0, 0, 0, 0, 0]);
+}
+
+pub(crate) async fn tunnel(mut stream: TcpStream, domain: &str, port: u16) -> TcpStream {
+    expect_connect(&mut stream, domain, port, 0).await;
     stream
 }
 

@@ -1,13 +1,14 @@
-//! TLS slot ownership after the handshake. Only the worker touches native requests.
+//! TLS slot ownership from the first handshake record. Only the worker touches native requests.
 
 use std::{
     collections::VecDeque,
     io,
+    ops::Range,
     sync::{Arc, Mutex},
     task::{Context, Poll, Waker},
 };
 
-use super::super::{clone_error, resources::BufferSlot};
+use super::super::{clone_error, resources::BufferSlot, stream::Prefix};
 
 #[cfg(test)]
 #[path = "../../../unit_tests/tcp/rio/tls/traffic_tests.rs"]
@@ -16,7 +17,7 @@ mod tests;
 pub(in crate::tcp::rio) struct Received {
     pub(in crate::tcp::rio) index: usize,
     pub(in crate::tcp::rio) buffer: Arc<BufferSlot>,
-    pub(in crate::tcp::rio) length: usize,
+    pub(in crate::tcp::rio) range: Range<usize>,
 }
 
 struct State {
@@ -44,18 +45,25 @@ impl State {
 pub(in crate::tcp::rio) struct Traffic(Mutex<State>);
 
 impl Traffic {
-    pub(in crate::tcp::rio) fn new(held: bool, writes: [Arc<BufferSlot>; 2]) -> Self {
+    pub(in crate::tcp::rio) fn new(prefix: Prefix, writes: [Arc<BufferSlot>; 2]) -> Self {
         let mut free_reads = VecDeque::from([1, 0]);
-        // The original receive slot may still contain the handshake's trailing records.
-        if held {
+        let mut received = VecDeque::with_capacity(2);
+        let stopped = matches!(prefix, Prefix::Eof);
+        if let Prefix::Bytes { buffer, remaining } = prefix {
+            // The ordinary receive owns slot zero until its unread suffix is consumed.
             free_reads.pop_back();
+            received.push_back(Received {
+                index: 0,
+                buffer,
+                range: remaining,
+            });
         }
         let [first, second] = writes;
         Self(Mutex::new(State {
             free_reads,
-            received: VecDeque::with_capacity(2),
+            received,
             read_claimed: false,
-            stopped: false,
+            stopped,
             free_writes: VecDeque::from([(0, first), (1, second)]),
             queued: VecDeque::with_capacity(2),
             write_claimed: false,

@@ -37,29 +37,22 @@ fn a_retired_loan_keeps_its_data_and_capacity_until_the_last_reader_releases_it(
 }
 
 #[test]
-fn tls_expansion_can_take_the_last_pair_and_clears_reused_slots() {
-    let mut limited = pool(4, 0);
-    let downstream = limited.connection().unwrap();
-    let extra = limited.tls_pair().unwrap().unwrap();
-    assert!(limited.tls_pair().unwrap().is_none());
-    limited.release(extra);
-    limited.release(downstream);
-    assert_eq!(limited.available(), 4);
-
-    let mut shared = pool(6, 4);
-    let _ordinary = shared.connection().unwrap();
+fn a_second_connection_pair_can_use_the_last_two_slots_and_clears_them_before_reuse() {
+    let mut shared = pool(4, 4);
+    let downstream = shared.connection().unwrap();
     let mut dirty = shared.connection().unwrap();
     for block in &mut dirty {
         block.bytes_mut().fill(0x5a);
     }
     shared.release(dirty);
-    let mut extra = shared.tls_pair().unwrap().unwrap();
+    let mut extra = shared.connection().unwrap();
     for block in &mut extra {
         assert!(block.bytes_mut().iter().all(|byte| *byte == 0));
     }
-    assert!(shared.tls_pair().unwrap().is_none());
+    assert!(resource_shortage(&shared.connection().err().unwrap()));
     shared.release(extra);
-    assert!(shared.tls_pair().unwrap().is_some());
+    shared.release(downstream);
+    assert_eq!(shared.available(), 4);
 }
 
 #[test]

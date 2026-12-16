@@ -28,20 +28,46 @@ fn state_with_buffer(capacity: u32) -> (IoState, RegisteredBuffer, Arc<BufferSlo
 }
 
 #[test]
+fn cancelled_preparation_closes_the_lease_even_after_the_worker_replied() {
+    let control = Arc::new(control());
+    let lease = Lease::new(1, control.clone());
+    let (stream, _buffer, _) = state_with_buffer(64);
+    {
+        let mut prepare = pin!(stream.prepare_tls(&lease));
+        assert!(
+            prepare
+                .as_mut()
+                .poll(&mut Context::from_waker(Waker::noop()))
+                .is_pending()
+        );
+        let Some(TlsRequest::Prepare(result)) = stream.take_requests().tls else {
+            panic!("missing TLS preparation");
+        };
+        control.wake_pending.store(false, Ordering::Release);
+        result.send(Ok(())).unwrap();
+        // Cancel before the ready future observes success.
+    }
+    assert!(lease.closed.load(Ordering::Acquire));
+    assert!(control.wake_pending.load(Ordering::Acquire));
+}
+
+#[test]
 fn cancelled_tls_switch_revokes_the_ordinary_slot_and_drops_the_reply() {
-    let control = control();
+    let control = Arc::new(control());
+    let lease = Lease::new(1, control.clone());
     let (stream, _buffer, slot) = state_with_buffer(64);
     let mut cx = Context::from_waker(Waker::noop());
-    assert!(pin!(stream.start_traffic(true, &control)).poll(&mut cx).is_pending());
-    let upgrade = stream.take_requests().upgrade.unwrap();
-    assert!(upgrade.result.is_closed());
-    assert!(upgrade.held);
-    assert!(Arc::ptr_eq(&upgrade.write, &slot));
+    assert!(pin!(stream.activate_tls(&lease)).poll(&mut cx).is_pending());
+    let Some(TlsRequest::Activate { write, result, .. }) = stream.take_requests().tls else {
+        panic!("missing TLS activation");
+    };
+    assert!(result.is_closed());
+    assert!(lease.closed.load(Ordering::Acquire));
+    assert!(Arc::ptr_eq(&write, &slot));
     assert!(matches!(
         stream.poll_chunk(&mut cx, 0..1, &control),
         Poll::Ready(Err(_))
     ));
-    assert!(stream.outgoing().is_err());
     assert!(matches!(
         stream.poll_write_vectored(&mut cx, &[IoSlice::new(b"!")], &control),
         Poll::Ready(Err(_))
@@ -290,7 +316,6 @@ fn asynchronous_send_failure_reaches_flush_and_later_writes() {
     assert!(
         matches!(stream.poll_flush(&mut cx), Poll::Ready(Err(error)) if error.kind() == io::ErrorKind::ConnectionReset)
     );
-    assert!(matches!(stream.outgoing(), Err(error) if error.kind() == io::ErrorKind::ConnectionReset));
     assert!(matches!(
         stream.poll_write_vectored(&mut cx, &[IoSlice::new(b"ne"), IoSlice::new(b"xt")], &control),
         Poll::Ready(Err(error)) if error.kind() == io::ErrorKind::ConnectionReset

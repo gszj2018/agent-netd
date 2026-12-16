@@ -26,7 +26,7 @@ struct Memory {
     wire: DuplexStream,
     rx: Vec<u8>,
     tx: Vec<u8>,
-    reading: Option<Range<usize>>,
+    reading: Option<usize>,
     sending: Option<Range<usize>>,
     chunk: usize,
     submitted: Arc<AtomicUsize>,
@@ -34,9 +34,6 @@ struct Memory {
     completed: usize,
     writable_polls: usize,
     loans: usize,
-    appended: bool,
-    prefetch: bool,
-    started: bool,
     held: bool,
     releases: usize,
     // Scripted completions, including a possible refill after the first slot is released.
@@ -57,9 +54,6 @@ impl Memory {
             completed: 0,
             writable_polls: 0,
             loans: 0,
-            appended: false,
-            prefetch: false,
-            started: false,
             held: false,
             releases: 0,
             completed_reads: VecDeque::new(),
@@ -77,39 +71,30 @@ impl TlsTransport for Memory {
         self.rx.len()
     }
 
-    async fn start_traffic(&mut self) -> io::Result<()> {
-        self.started = true;
-        Ok(())
-    }
-
-    fn prefetching(&self) -> bool {
-        self.started && self.prefetch
-    }
-
     fn stop_receiving(&mut self) {}
 
-    fn poll_receive(&mut self, cx: &mut Context<'_>, range: Range<usize>) -> Poll<io::Result<usize>> {
-        assert!(!range.is_empty());
-        if !self.completed_reads.is_empty() {
-            return Poll::Ready(Ok(self.try_receive(range)?.unwrap()));
+    fn poll_receive(&mut self, cx: &mut Context<'_>, limit: usize) -> Poll<io::Result<usize>> {
+        assert_ne!(limit, 0);
+        if self.reading.is_none()
+            && let Some(count) = self.try_receive(limit)?
+        {
+            return Poll::Ready(Ok(count));
         }
-        assert_eq!(self.reading.get_or_insert_with(|| range.clone()), &range);
-        self.appended |= range.start != 0;
-        let mut buf = ReadBuf::new(&mut self.rx[range]);
+        assert_eq!(*self.reading.get_or_insert(limit), limit);
+        let mut buf = ReadBuf::new(&mut self.rx[..limit]);
         ready!(Pin::new(&mut self.wire).poll_read(cx, &mut buf))?;
         self.reading = None;
         self.held = !buf.filled().is_empty();
         Poll::Ready(Ok(buf.filled().len()))
     }
 
-    fn try_receive(&mut self, range: Range<usize>) -> io::Result<Option<usize>> {
-        assert!(self.prefetching() && self.reading.is_none());
-        assert_eq!(range.start, 0);
+    fn try_receive(&mut self, limit: usize) -> io::Result<Option<usize>> {
+        assert!(self.reading.is_none());
         self.release_received();
         let Some(block) = self.completed_reads.pop_front() else {
             return Ok(None);
         };
-        assert!(block.len() <= range.len());
+        assert!(block.len() <= limit);
         self.rx[..block.len()].copy_from_slice(&block);
         self.held = !block.is_empty();
         Ok(Some(block.len()))
@@ -122,7 +107,7 @@ impl TlsTransport for Memory {
     }
 
     fn release_received(&mut self) {
-        assert!(self.prefetching() && self.reading.is_none());
+        assert!(self.reading.is_none());
         if std::mem::take(&mut self.held) {
             self.releases += 1;
             self.rx.fill(0xcc);
@@ -389,7 +374,7 @@ async fn a_full_read_releases_consumed_ciphertext_but_keeps_unoffered_records() 
     timeout(TIMEOUT, async {
         for version in [&version::TLS12, &version::TLS13] {
             let (mut client, mut server) = pair(version, 32768, usize::MAX).await;
-            server.core.as_mut().unwrap().io.prefetch = true;
+            let before = server.core.as_ref().unwrap().io.releases;
             client.write_all(b"first").await.unwrap();
             client.write_all(b"second").await.unwrap();
             client.flush().await.unwrap();
@@ -399,17 +384,17 @@ async fn a_full_read_releases_consumed_ciphertext_but_keeps_unoffered_records() 
             assert_eq!(&data, b"first");
             let core = server.core.as_ref().unwrap();
             assert!(core.records.input.has_data() && core.io.held);
-            assert_eq!(core.io.releases, 0);
+            assert_eq!(core.io.releases, before);
 
             // The rest of the second record is plaintext, independent of the poisoned slot.
             server.read_exact(&mut data[..1]).await.unwrap();
             assert_eq!(data[0], b's');
             let io = &server.core.as_ref().unwrap().io;
             assert!(!io.held);
-            assert_eq!(io.releases, 1);
+            assert_eq!(io.releases, before + 1);
             server.read_exact(&mut data).await.unwrap();
             assert_eq!(&data, b"econd");
-            assert_eq!(server.core.as_ref().unwrap().io.releases, 1);
+            assert_eq!(server.core.as_ref().unwrap().io.releases, before + 1);
         }
     })
     .await
@@ -427,7 +412,6 @@ async fn batch_extends_once_across_ready_blocks_and_preserves_a_split_record_on_
                 first.extend_from_slice(&second[..split]);
                 let third = ciphertext(&mut client, b"three");
                 let io = &mut server.core.as_mut().unwrap().io;
-                io.prefetch = true;
                 io.completed_reads.extend([first, second[split..].to_vec(), third]);
                 let mut data = [0; 64];
                 let n = server.read(&mut data).await.unwrap();
@@ -465,7 +449,6 @@ async fn cross_block_batches_share_record_and_byte_budgets() {
     timeout(TIMEOUT, async {
         let (mut client, mut server) = pair_with_wire(&version::TLS13, 131072, usize::MAX, 131072).await;
         let io = &mut server.core.as_mut().unwrap().io;
-        io.prefetch = true;
         let loans = io.receive_loans.clone();
         let mut blocks = [Vec::new(), Vec::new()];
         for byte in 0..10 {
@@ -510,7 +493,6 @@ async fn prefetched_key_update_preserves_progress_and_allows_a_reverse_write() {
 
         // Only the control flight is in the second completion. The peer sends no more data yet.
         let io = &mut server.core.as_mut().unwrap().io;
-        io.prefetch = true;
         io.completed_reads.extend([first, update]);
         let mut data = [0; 64];
         let n = server.read(&mut data).await.unwrap();
@@ -539,7 +521,6 @@ async fn prefetched_errors_and_close_follow_already_delivered_plaintext() {
             let (mut client, mut server) = pair(&version::TLS13, 32768, usize::MAX).await;
             let first = ciphertext(&mut client, b"intact");
             let io = &mut server.core.as_mut().unwrap().io;
-            io.prefetch = true;
             let mut next = Vec::new();
             match expected {
                 Some(io::ErrorKind::UnexpectedEof) => {}
@@ -569,7 +550,6 @@ async fn a_split_record_rejoins_a_full_prefetch_without_losing_the_following_rec
     timeout(TIMEOUT, async {
         for version in [&version::TLS12, &version::TLS13] {
             let (mut client, mut server) = pair_with_wire(version, 131072, usize::MAX, 131072).await;
-            server.core.as_mut().unwrap().io.prefetch = true;
             let payload: Vec<_> = (0..65536).map(|n| (n % 251) as u8).collect();
             let mut received = vec![0; payload.len()];
             let bytes = ciphertext(&mut client, &payload);
@@ -642,9 +622,7 @@ async fn a_receive_loan_ends_at_a_partial_record_and_close_follows_its_plaintext
         for version in [&version::TLS12, &version::TLS13] {
             let (mut client, mut server) = pair(version, 32768, usize::MAX).await;
             let mut data = [0; 32];
-            let io = &mut server.core.as_mut().unwrap().io;
-            io.prefetch = true;
-            let loans = io.receive_loans.clone();
+            let loans = server.core.as_ref().unwrap().io.receive_loans.clone();
             let before = loans.load(Ordering::Relaxed);
             for part in [b"one".as_slice(), b"two", b"three", b"four"] {
                 client.write_all(part).await.unwrap();
@@ -700,10 +678,21 @@ async fn final_handshake_flight_preserves_the_first_application_records() {
         let (mut config, server) = configs(&version::TLS13);
         Arc::make_mut(&mut config).alpn_protocols.clear();
         let (mut wire, remote) = duplex(65536);
+        let mut client = ClientConnection::new(config, DOMAIN.try_into().unwrap()).unwrap();
+        let mut transport = Memory::new(remote, 65536, usize::MAX);
+        // Split the initial handshake message across two records and two different receive slots.
+        let hello = flight(&mut client);
+        let len = u16::from_be_bytes([hello[3], hello[4]]) as usize;
+        assert!(len > 8);
+        for part in [&hello[5..13], &hello[13..5 + len]] {
+            let mut record = hello[..3].to_vec();
+            record.extend_from_slice(&(part.len() as u16).to_be_bytes());
+            record.extend_from_slice(part);
+            transport.completed_reads.push_back(record);
+        }
         let peer = async {
             // A buffered peer can send Finished and both records in one write.
-            let mut client = ClientConnection::new(config, DOMAIN.try_into().unwrap()).unwrap();
-            wire.write_all(&flight(&mut client)).await.unwrap();
+            wire.write_all(&hello[5 + len..]).await.unwrap();
             while client.is_handshaking() {
                 let mut buf = [0; 4096];
                 let n = wire.read(&mut buf).await.unwrap();
@@ -718,8 +707,6 @@ async fn final_handshake_flight_preserves_the_first_application_records() {
             client.writer().write_all(b"second").unwrap();
             wire.write_all(&flight(&mut client)).await.unwrap();
         };
-        let mut transport = Memory::new(remote, 65536, usize::MAX);
-        transport.prefetch = true;
         let (_, server) = tokio::join!(peer, accept(transport, server));
         let mut server = server.unwrap();
         assert!(!server.h2);
@@ -918,17 +905,17 @@ async fn handshake_cancellation_and_truncation_are_not_clean_shutdown() {
 }
 
 #[tokio::test]
-async fn receive_window_appends_compacts_and_preserves_the_modified_prefix() {
+async fn receive_window_joins_fresh_slots_and_preserves_the_modified_prefix() {
     timeout(TIMEOUT, async {
         let (mut peer, wire) = duplex(65536);
         let mut io = Memory::new(wire, 8, 8);
         let mut input = Input::default();
         for (data, discard) in [(b"12345".as_slice(), 2), (b"678", 1), (b"9", 0)] {
             peer.write_all(data).await.unwrap();
-            poll_fn(|cx| input.poll_more(&mut io, cx, false)).await.unwrap();
+            poll_fn(|cx| input.poll_more(&mut io, cx)).await.unwrap();
             input.discard(discard, false).unwrap();
         }
-        assert!(io.appended);
+        assert_eq!(io.releases, 3);
         input
             .access(&mut io, |bytes| {
                 assert_eq!(bytes, b"456789");
@@ -936,7 +923,7 @@ async fn receive_window_appends_compacts_and_preserves_the_modified_prefix() {
                 Ok(())
             })
             .unwrap();
-        assert!(poll_once(poll_fn(|cx| input.poll_more(&mut io, cx, true))).is_pending());
+        assert!(poll_once(poll_fn(|cx| input.poll_more(&mut io, cx))).is_pending());
         input
             .access(&mut io, |bytes| {
                 assert_eq!(bytes, b"X56789");
@@ -944,7 +931,7 @@ async fn receive_window_appends_compacts_and_preserves_the_modified_prefix() {
             })
             .unwrap();
         peer.write_all(b"!").await.unwrap();
-        poll_fn(|cx| input.poll_more(&mut io, cx, true)).await.unwrap();
+        poll_fn(|cx| input.poll_more(&mut io, cx)).await.unwrap();
         input
             .access(&mut io, |bytes| {
                 assert_eq!(bytes, b"X56789!");
@@ -965,9 +952,9 @@ async fn exhausted_windows_fail_without_republishing_or_spinning() {
         let mut input = Input::default();
         peer.write_all(&vec![7; 65535]).await.unwrap();
         for _ in 0..2 {
-            poll_fn(|cx| input.poll_more(&mut io, cx, false)).await.unwrap();
+            poll_fn(|cx| input.poll_more(&mut io, cx)).await.unwrap();
         }
-        let error = poll_fn(|cx| input.poll_more(&mut io, cx, false)).await.unwrap_err();
+        let error = poll_fn(|cx| input.poll_more(&mut io, cx)).await.unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::InvalidData);
         assert!(io.reading.is_none());
 

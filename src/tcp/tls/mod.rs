@@ -14,6 +14,13 @@ pub trait Backend {
     type Stream: Stream;
     type Downstream<'a>: AsyncRead + AsyncWrite + Send + Unpin + 'a;
 
+    /// Reserve downstream resources before CONNECT succeeds. Leave protocol writes available for the reply.
+    /// Report resource exhaustion as `OutOfMemory`; do not start the TLS handshake here.
+    fn prepare(_stream: &mut Self::Stream) -> impl Future<Output = io::Result<()>> + Send {
+        std::future::ready(Ok(()))
+    }
+
+    /// Called once after successful preparation and a flushed CONNECT reply.
     fn accept(
         stream: &mut Self::Stream,
         config: Arc<ServerConfig>,
