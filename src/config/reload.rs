@@ -143,7 +143,7 @@ impl Coordinator {
                         Some(trigger)
                     }
                     Phase::Closed => return,
-                    Phase::Running => unreachable!("reload worker already running"),
+                    Phase::Running => panic!("reload worker already running"),
                 }
             };
             let Some(trigger) = trigger else {

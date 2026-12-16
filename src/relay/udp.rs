@@ -158,9 +158,7 @@ impl Shared<'_> {
     }
 
     async fn respond(&self, target: &Destination, payload: &[u8], route: Route) {
-        let Some(&client) = self.client.get() else {
-            return;
-        };
+        let &client = self.client.get().expect("UDP response requires a bound client");
         let Some(packet) = framing::encode(target, payload, framing::max_payload(client)) else {
             self.record(
                 None,
@@ -411,10 +409,11 @@ async fn run_upstream(
                 .await;
             continue;
         }
-        let Some(server) = config.upstream.socks.as_ref() else {
-            first.record(shared, Route::Upstream, Outcome::ConnectFailed, 0).await;
-            continue;
-        };
+        let server = config
+            .upstream
+            .socks
+            .as_ref()
+            .expect("upstream UDP datagram requires a configured endpoint");
         let mut path = match outbound_udp::associate(server, config.upstream.auth.as_deref(), connector).await {
             Ok(path) => path,
             Err(error) => {

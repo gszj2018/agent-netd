@@ -90,9 +90,10 @@ pub(super) fn prepare_request<B>(
     let credential = HeaderName::from_bytes(provider.auth().header_name().as_bytes()).map_err(|_| bad)?;
     let headers = request.headers_mut();
     sanitize_headers(headers, Some(&credential))?;
-    let credential_value = mapped_credential(headers, provider, &credential)?;
-    if let Some(value) = credential_value {
-        headers.insert(credential, value);
+    if let Some(value) = mapped_credential(headers, provider, &credential)? {
+        *headers
+            .get_mut(&credential)
+            .expect("validated credential header must exist") = value;
     }
     headers.remove(header::HOST);
     let authority = target_authority(target);
