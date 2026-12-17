@@ -50,7 +50,7 @@ pub(crate) async fn tunnel(mut stream: TcpStream, domain: &str, port: u16) -> Tc
     stream
 }
 
-pub(crate) fn connector(root: &Path, h2: bool) -> TlsConnector {
+pub(crate) fn connector(root: &Path, protocols: &[&[u8]]) -> TlsConnector {
     let mut roots = RootCertStore::empty();
     roots
         .add(CertificateDer::from_pem_file(root.join("downstream.crt")).unwrap())
@@ -60,7 +60,7 @@ pub(crate) fn connector(root: &Path, h2: bool) -> TlsConnector {
         .unwrap()
         .with_root_certificates(roots)
         .with_no_client_auth();
-    config.alpn_protocols = vec![if h2 { b"h2".to_vec() } else { b"http/1.1".to_vec() }];
+    config.alpn_protocols = protocols.iter().map(|protocol| protocol.to_vec()).collect();
     TlsConnector::from(Arc::new(config))
 }
 
@@ -72,16 +72,16 @@ pub(crate) async fn connect_tls(
     h2: bool,
 ) -> TlsStream<TcpStream> {
     let stream = tunnel(stream, domain, port).await;
-    let tls = connector(root, h2)
+    let expected = if h2 { b"h2".as_slice() } else { b"http/1.1" };
+    let tls = connector(root, &[expected])
         .connect(ServerName::try_from(domain).unwrap(), stream)
         .await
         .unwrap();
-    let expected = if h2 { b"h2".as_slice() } else { b"http/1.1" };
     assert_eq!(tls.get_ref().1.alpn_protocol(), Some(expected));
     tls
 }
 
-pub(crate) fn tls_endpoint(domain: &str, issuer: &CertifiedIssuer<'_, KeyPair>, h2: bool) -> TlsAcceptor {
+pub(crate) fn tls_endpoint(domain: &str, issuer: &CertifiedIssuer<'_, KeyPair>, protocols: &[&[u8]]) -> TlsAcceptor {
     let key = KeyPair::generate().unwrap();
     let mut params = CertificateParams::new(vec![domain.to_owned()]).unwrap();
     params.distinguished_name.push(DnType::CommonName, domain);
@@ -98,6 +98,6 @@ pub(crate) fn tls_endpoint(domain: &str, issuer: &CertifiedIssuer<'_, KeyPair>, 
             PrivatePkcs8KeyDer::from(key.serialize_der()).into(),
         )
         .unwrap();
-    tls.alpn_protocols = vec![if h2 { b"h2".to_vec() } else { b"http/1.1".to_vec() }];
+    tls.alpn_protocols = protocols.iter().map(|protocol| protocol.to_vec()).collect();
     TlsAcceptor::from(Arc::new(tls))
 }

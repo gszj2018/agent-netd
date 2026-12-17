@@ -46,6 +46,7 @@ pub struct UpstreamConfig {
 
 #[derive(Debug)]
 pub struct ProviderTlsConfig {
+    pub h2: bool,
     pub ca: Option<CaConfig>,
     pub upstream_ca_file: Option<PathBuf>,
     pub authority: Option<Authority>,

@@ -19,8 +19,8 @@ fn compile_config(main: &Value, policy: &Value, secrets: &str) -> Result<Arc<Run
     let policy: PolicyFile = parse(&yaml_serde::to_string(policy).unwrap(), FileRole::Policy)?;
     let credentials = parse_credentials(secrets)?;
     credentials.validate()?;
-    let static_config = build_static_config(raw, None, None)?;
-    build_runtime_config(static_config, policy, credentials, 1)
+    let static_config = build_static_config(raw)?;
+    build_runtime_config(Arc::new(static_config), policy, credentials, 1)
 }
 
 #[test]
@@ -45,6 +45,7 @@ fn empty_config_sections_use_acl_default() {
             assert!(config.upstream.auth.is_none());
             assert!(!config.upstream.exclude.matches(&host));
             assert!(!config.provider_auth.has_targets());
+            assert!(!config.static_config.provider_tls.h2);
             assert!(config.static_config.provider_tls.ca.is_none());
             assert!(config.static_config.provider_tls.upstream_ca_file.is_none());
             assert_eq!(config.static_config.listen, "127.0.0.1:1080".parse().unwrap());

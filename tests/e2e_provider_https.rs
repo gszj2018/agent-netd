@@ -21,7 +21,7 @@ use rcgen::{CertifiedIssuer, KeyPair};
 use rustls::pki_types::ServerName;
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
-    net::TcpListener,
+    net::{TcpListener, TcpStream},
     sync::mpsc,
     task::JoinSet,
     time::timeout,
@@ -29,7 +29,7 @@ use tokio::{
 use tokio_rustls::client::TlsStream;
 
 use support::{
-    config::path_value,
+    config::{path_value, yaml_text},
     e2e::run_cli,
     provider::{connect_tls, connector, root_ca, tls_endpoint, tunnel, write_file},
     socks5::Server,
@@ -94,12 +94,17 @@ async fn reject_invalid_tls(server: &Server, root: &Path, port: u16, downstream:
     let stream = tunnel(server.connect().await, "localhost", port).await;
     let address = stream.local_addr().unwrap();
     let wrong_name = ServerName::try_from("wrong.example").unwrap();
-    assert!(connector(root, false).connect(wrong_name, stream).await.is_err());
+    assert!(
+        connector(root, &[b"http/1.1"])
+            .connect(wrong_name, stream)
+            .await
+            .is_err()
+    );
     server.wait_for_end(address, "tls_error").await;
 
     // The downstream signing authority is not an upstream trust anchor. Use a
     // separate local endpoint so this cannot reuse a previously verified socket.
-    let untrusted = tls_endpoint("localhost", downstream, false);
+    let untrusted = tls_endpoint("localhost", downstream, &[b"http/1.1"]);
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
     let mut tls = connect(server, "localhost", port, root, false).await;
@@ -160,7 +165,7 @@ async fn rio_reserves_both_pairs_before_connect_success_and_recovers_after_press
             assert_eq!(events, ["decision", "end"]);
 
             // The original tunnel still works. End it with a partial HTTP head, then wait for the RIO drain.
-            let mut tls = connector(&root, false)
+            let mut tls = connector(&root, &[b"http/1.1"])
                 .connect("localhost".try_into().unwrap(), first)
                 .await
                 .unwrap();
@@ -182,6 +187,191 @@ async fn rio_reserves_both_pairs_before_connect_success_and_recovers_after_press
     .unwrap();
 }
 
+fn secrets(key: &str) -> String {
+    format!(
+        "api_keys: {{demo: {{value: {key}}}}}\nupstream_auths: {{mock: {{username: fixtureuser, password: fixturepass}}}}\n"
+    )
+}
+
+fn configure_provider_files(main: &mut yaml_serde::Value, root: &Path) {
+    main["provider_auth"]["ca"]["cert_file"] = path_value(&root.join("downstream.crt"));
+    main["provider_auth"]["ca"]["key_file"] = path_value(&root.join("downstream.key"));
+    main["provider_auth"]["upstream_ca_file"] = path_value(&root.join("upstream.crt"));
+    main["secrets"]["file"] = path_value(&root.join("secrets.yaml"));
+}
+
+async fn accept_authenticated_socks(tcp: &mut TcpStream, domain: &str, port: u16) {
+    let mut greeting = [0; 3];
+    tcp.read_exact(&mut greeting).await.unwrap();
+    assert_eq!(greeting, [5, 1, 2]);
+    tcp.write_all(&[5, 2]).await.unwrap();
+    let expected = b"\x01\x0bfixtureuser\x0bfixturepass";
+    let mut auth = [0; 25];
+    tcp.read_exact(&mut auth).await.unwrap();
+    assert_eq!(&auth, expected);
+    tcp.write_all(&[1, 0]).await.unwrap();
+    let mut request = vec![0; 7 + domain.len()];
+    tcp.read_exact(&mut request).await.unwrap();
+    assert_eq!(&request[..5], &[5, 1, 0, 3, domain.len() as u8]);
+    assert_eq!(&request[5..5 + domain.len()], domain.as_bytes());
+    assert_eq!(&request[5 + domain.len()..], &port.to_be_bytes());
+    tcp.write_all(&[5, 0, 0, 1, 127, 0, 0, 1, 0, 0]).await.unwrap();
+}
+
+async fn check_h2_opt_in(via_socks: bool) {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let downstream = root_ca("Test Downstream Root CA");
+    let upstream = root_ca("Test Upstream Root CA");
+    write_file(&root, "downstream.crt", &downstream.pem());
+    write_file(&root, "downstream.key", &downstream.key().serialize_pem());
+    write_file(&root, "upstream.crt", &upstream.pem());
+    write_file(&root, "secrets.yaml", &secrets("old-key"));
+    let domain = if via_socks { "api.example.com" } else { "localhost" };
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let reservation = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let rpc = reservation.local_addr().unwrap().to_string();
+    let server = Server::start_with_args(
+        &root,
+        |main, policy| {
+            drop(reservation);
+            configure_provider_files(main, &root);
+            policy["acl"]["default"] = "allow".into();
+            policy["provider_auth"]["targets"][domain] =
+                yaml_serde::from_str("auth: {kind: bearer}\nmapping: {placeholder: demo}").unwrap();
+            // Exercise omission on the direct route and explicit opt-out on the authenticated route.
+            if via_socks {
+                main["provider_auth"]["h2"] = false.into();
+                policy["upstream"]["socks"] = format!("127.0.0.1:{port}").into();
+                policy["upstream"]["auth"] = "mock".into();
+            }
+        },
+        &["--rpc-tcp", &rpc],
+    )
+    .await;
+
+    let name = ServerName::try_from(domain).unwrap();
+    let reject_h2 = async {
+        let tcp = tunnel(server.connect().await, domain, port).await;
+        let address = tcp.local_addr().unwrap();
+        assert!(connector(&root, &[b"h2"]).connect(name.clone(), tcp).await.is_err());
+        server.wait_for_end(address, "tls_error").await;
+    };
+    tokio::select! {
+        biased;
+        result = listener.accept() => panic!("unexpected upstream for rejected handshake: {result:?}"),
+        () = reject_h2 => {}
+    }
+
+    let protocols: &[&[u8]] = &[b"h2", b"http/1.1"];
+    let acceptor = tls_endpoint(domain, &upstream, protocols);
+    let open = async |server: &Server| {
+        let tcp = tunnel(server.connect().await, domain, port).await;
+        connector(&root, protocols).connect(name.clone(), tcp).await.unwrap()
+    };
+    let exchange = async |tls: TlsStream<TcpStream>, h2: bool, key: &'static str| {
+        let expected = if h2 { b"h2".as_slice() } else { b"http/1.1" };
+        assert_eq!(tls.get_ref().1.alpn_protocol(), Some(expected));
+        let target = async {
+            let (mut tcp, _) = listener.accept().await.unwrap();
+            if via_socks {
+                accept_authenticated_socks(&mut tcp, domain, port).await;
+            }
+            let tls = acceptor.accept(tcp).await.unwrap();
+            let alpn = tls.get_ref().1.alpn_protocol();
+            if h2 {
+                assert_eq!(alpn, Some(expected));
+            } else {
+                assert!(alpn.is_none_or(|protocol| protocol == b"http/1.1"));
+            }
+            let service = service_fn(|request: Request<Incoming>| async move {
+                let version = if h2 {
+                    hyper::Version::HTTP_2
+                } else {
+                    hyper::Version::HTTP_11
+                };
+                assert_eq!(request.version(), version);
+                assert_eq!(request.headers()[header::AUTHORIZATION], format!("Bearer {key}"));
+                Ok::<_, Infallible>(Response::new(full("verified")))
+            });
+            if h2 {
+                http2::Builder::new(TokioExecutor::new())
+                    .serve_connection(TokioIo::new(tls), service)
+                    .await
+            } else {
+                http1::Builder::new().serve_connection(TokioIo::new(tls), service).await
+            }
+        };
+        let client = async {
+            let mut tasks = JoinSet::new();
+            let authority = format!("{domain}:{port}");
+            let builder = Request::builder().header(header::AUTHORIZATION, "Bearer placeholder");
+            let response = if h2 {
+                let (mut sender, connection) =
+                    hyper::client::conn::http2::handshake(TokioExecutor::new(), TokioIo::new(tls))
+                        .await
+                        .unwrap();
+                tasks.spawn(connection);
+                sender
+                    .send_request(builder.uri(format!("https://{authority}/")).body(full("")).unwrap())
+                    .await
+                    .unwrap()
+            } else {
+                let (mut sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(tls)).await.unwrap();
+                tasks.spawn(connection);
+                sender
+                    .send_request(builder.header(header::HOST, authority).body(full("")).unwrap())
+                    .await
+                    .unwrap()
+            };
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(
+                response.into_body().collect().await.unwrap().to_bytes(),
+                b"verified".as_slice()
+            );
+        };
+        // The upstream may close after sending its response but before the client finishes reading it.
+        tokio::pin!(client);
+        tokio::select! {
+            () = &mut client => {}
+            _ = target => client.await,
+        }
+    };
+
+    let original = open(&server).await;
+    let mut main: yaml_serde::Value =
+        yaml_serde::from_str(&fs::read_to_string(root.join("config.yaml")).unwrap()).unwrap();
+    main["provider_auth"]["h2"] = true.into();
+    write_file(&root, "config.yaml", &yaml_text(&main));
+    write_file(&root, "secrets.yaml", &secrets("new-key"));
+    let output = run_cli(&root, &["reload", "--rpc-tcp", &rpc]);
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    assert!(String::from_utf8_lossy(&output.stdout).contains("generation 2"));
+    exchange(original, false, "old-key").await;
+    exchange(open(&server).await, false, "new-key").await;
+    drop(server);
+
+    // Restart with the edited configuration, reserving a fresh listen address for the child.
+    let saved_policy = fs::read_to_string(root.join("policy.yaml")).unwrap();
+    let server = Server::start(&root, |new_main, policy| {
+        main["server"]["listen"] = new_main["server"]["listen"].clone();
+        *new_main = main;
+        *policy = yaml_serde::from_str(&saved_policy).unwrap();
+    })
+    .await;
+    exchange(open(&server).await, true, "new-key").await;
+}
+
+#[tokio::test]
+async fn provider_h2_requires_opt_in_and_restart() {
+    for via_socks in [false, true] {
+        timeout(Duration::from_secs(45), check_h2_opt_in(via_socks))
+            .await
+            .unwrap();
+    }
+}
+
 #[tokio::test]
 async fn provider_https_service() {
     timeout(Duration::from_secs(150), async {
@@ -199,12 +389,10 @@ async fn provider_https_service() {
             write_file(&root, "downstream.crt", &downstream.pem());
             write_file(&root, "downstream.key", &downstream.key().serialize_pem());
             write_file(&root, "upstream.crt", &upstream.pem());
-            let secrets = |key: &str| format!(
-                "api_keys: {{demo: {{value: {key}}}}}\nupstream_auths: {{mock: {{username: fixtureuser, password: fixturepass}}}}\n"
-            );
             write_file(&root, "secrets.yaml", &secrets("fictional-api-key"));
             let domain = if via_socks { "api.example.com" } else { "localhost" };
-            let acceptor = tls_endpoint(domain, &upstream, upstream_h2);
+            let expected = if upstream_h2 { b"h2".as_slice() } else { b"http/1.1" };
+            let acceptor = tls_endpoint(domain, &upstream, &[expected]);
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let port = listener.local_addr().unwrap().port();
             let socks_port = if via_socks { Some(port) } else { None };
@@ -224,25 +412,10 @@ async fn provider_https_service() {
                     let stream_receiver = stream_receiver.clone();
                     connections.spawn(async move {
                         if via_socks {
-                            let mut greeting = [0; 3];
-                            tcp.read_exact(&mut greeting).await.unwrap();
-                            assert_eq!(greeting, [5, 1, 2]);
-                            tcp.write_all(&[5, 2]).await.unwrap();
-                            let expected = b"\x01\x0bfixtureuser\x0bfixturepass";
-                            let mut auth = [0; 25];
-                            tcp.read_exact(&mut auth).await.unwrap();
-                            assert_eq!(&auth, expected);
-                            tcp.write_all(&[1, 0]).await.unwrap();
-                            let mut request = vec![0; 7 + domain.len()];
-                            tcp.read_exact(&mut request).await.unwrap();
-                            assert_eq!(&request[..5], &[5, 1, 0, 3, domain.len() as u8]);
-                            assert_eq!(&request[5..5 + domain.len()], domain.as_bytes());
-                            assert_eq!(&request[5 + domain.len()..], &port.to_be_bytes());
-                            tcp.write_all(&[5, 0, 0, 1, 127, 0, 0, 1, 0, 0]).await.unwrap();
+                            accept_authenticated_socks(&mut tcp, domain, port).await;
                         }
                         let tls = acceptor.accept(tcp).await.unwrap();
                         assert_eq!(tls.get_ref().1.server_name(), Some(domain));
-                        let expected = if upstream_h2 { b"h2".as_slice() } else { b"http/1.1" };
                         assert_eq!(tls.get_ref().1.alpn_protocol(), Some(expected));
                         let service = service_fn(move |request: Request<Incoming>| {
                             let seen = seen.clone();
@@ -298,15 +471,13 @@ async fn provider_https_service() {
                 |main, policy| {
                     drop(rpc_reservation);
                     main["optimize"]["io"]["enabled"] = optimize.into();
+                    main["provider_auth"]["h2"] = true.into();
                     if limited {
                         // Two active TLS downstreams consume all eight blocks, even below the watermark.
                         main["optimize"]["io"]["rio"]["max_buffers"] = 8.into();
                         main["optimize"]["io"]["rio"]["low_watermark"] = 8.into();
                     }
-                    main["provider_auth"]["ca"]["cert_file"] = path_value(&root.join("downstream.crt"));
-                    main["provider_auth"]["ca"]["key_file"] = path_value(&root.join("downstream.key"));
-                    main["provider_auth"]["upstream_ca_file"] = path_value(&root.join("upstream.crt"));
-                    main["secrets"]["file"] = path_value(&root.join("secrets.yaml"));
+                    configure_provider_files(main, &root);
                     main["logging"]["error"]["level"] = "trace".into();
                     policy["acl"]["default"] = "allow".into();
                     if let Some(port) = socks_port {
@@ -454,8 +625,11 @@ async fn provider_https_service() {
                     );
                 }
                 sender.ready().await.unwrap();
-                let mut mismatch = request("/wrong-authority", Some("Bearer placeholder")).map(|_| Full::new(Bytes::new()));
-                mismatch.headers_mut().insert(header::HOST, "wrong.example".parse().unwrap());
+                let mut mismatch =
+                    request("/wrong-authority", Some("Bearer placeholder")).map(|_| Full::new(Bytes::new()));
+                mismatch
+                    .headers_mut()
+                    .insert(header::HOST, "wrong.example".parse().unwrap());
                 let response = sender.send_request(mismatch).await.unwrap();
                 assert_eq!(response.status(), StatusCode::BAD_REQUEST);
                 response.into_body().collect().await.unwrap();
@@ -506,7 +680,11 @@ async fn provider_https_service() {
                         );
                         assert_eq!(records.iter().filter(|r| r["event"] == "http_end").count(), requests);
                         for (index, record) in records.iter().enumerate().filter(|(_, r)| r["event"] == "end") {
-                            assert!(!records[index + 1..].iter().any(|r| r["session_id"] == record["session_id"]));
+                            assert!(
+                                !records[index + 1..]
+                                    .iter()
+                                    .any(|r| r["session_id"] == record["session_id"])
+                            );
                         }
                         break;
                     }

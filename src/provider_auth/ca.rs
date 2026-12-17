@@ -69,6 +69,7 @@ pub(crate) fn certificates(pem: &[u8]) -> Result<Vec<CertificateDer<'static>>> {
 /// The fixed signing identity and its bounded in-memory leaf cache.
 pub struct Authority {
     issuer: Issuer<'static, KeyPair>,
+    h2: bool,
     not_before: OffsetDateTime,
     not_after: OffsetDateTime,
     cache: Cache<DomainName, Arc<CachedCertificate>>,
@@ -84,7 +85,7 @@ impl fmt::Debug for Authority {
 }
 
 impl Authority {
-    pub(crate) fn load(cert_pem: &[u8], key_pem: &[u8]) -> Result<Self> {
+    pub(crate) fn load(cert_pem: &[u8], key_pem: &[u8], h2: bool) -> Result<Self> {
         let mut certs = certificates(cert_pem)?;
         if certs.len() != 1 {
             return Err(Error::Tls("expected exactly one root CA certificate"));
@@ -140,6 +141,7 @@ impl Authority {
             Issuer::from_ca_cert_der(&cert, key_pair).map_err(|_| Error::Tls("cannot load CA signing identity"))?;
         Ok(Self {
             issuer,
+            h2,
             not_before: parsed.validity().not_before.to_datetime(),
             not_after: parsed.validity().not_after.to_datetime(),
             cache: Cache::builder()
@@ -199,7 +201,11 @@ impl Authority {
                 domain: domain.clone(),
                 key: Arc::new(certified_key),
             }));
-        config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+        config.alpn_protocols = if self.h2 {
+            vec![b"h2".to_vec(), b"http/1.1".to_vec()]
+        } else {
+            vec![b"http/1.1".to_vec()]
+        };
         Ok(Arc::new(CachedCertificate {
             config: Arc::new(config),
             not_before: params.not_before,

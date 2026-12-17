@@ -69,19 +69,22 @@ pub(super) fn client(
     route: SelectedRoute,
     executor: SessionExecutor,
 ) -> HttpsClient {
-    let tls = config
-        .static_config
-        .provider_tls
+    let provider_tls = &config.static_config.provider_tls;
+    let tls = provider_tls
         .upstream_client
         .as_deref()
         .expect("prepared Provider TLS configuration");
     // Share TLS resumption state, but construct a separate HTTP connection pool.
-    let connector = HttpsConnectorBuilder::new()
+    let builder = HttpsConnectorBuilder::new()
         .with_tls_config(tls.clone())
         .https_only()
-        .enable_http1()
-        .enable_http2()
-        .wrap_connector(TargetConnector { target, route });
+        .enable_http1();
+    let target = TargetConnector { target, route };
+    let connector = if provider_tls.h2 {
+        builder.enable_http2().wrap_connector(target)
+    } else {
+        builder.wrap_connector(target)
+    };
     let limits = &config.static_config.limits;
     Client::builder(executor)
         .pool_timer(TokioTimer::new())

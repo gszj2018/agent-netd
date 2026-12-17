@@ -22,6 +22,7 @@ async fn reload_transaction_and_busy_admission() {
     let mut main = sample_config();
     main["policy"]["file"] = policy_path.to_str().unwrap().into();
     main["secrets"]["file"] = secrets_path.to_str().unwrap().into();
+    main["provider_auth"]["h2"] = true.into();
     main["provider_auth"]["ca"]["cert_file"] = cert_path.to_str().unwrap().into();
     main["provider_auth"]["ca"]["key_file"] = key_path.to_str().unwrap().into();
     write(&main_path, &yaml_serde::to_string(&main).unwrap());
@@ -57,6 +58,7 @@ async fn reload_transaction_and_busy_admission() {
             assert!(second.acl.decide(&Host::Domain(domain.clone())).allowed);
             assert!(second.udp_enabled);
             assert!(Arc::ptr_eq(&original.static_config, &second.static_config));
+            assert!(second.static_config.provider_tls.h2);
             let key = |snapshot: &RuntimeConfig| {
                 snapshot
                     .provider_auth

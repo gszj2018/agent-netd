@@ -9,6 +9,8 @@ policy:
 
 # TLS configuration for credential injection:
 # provider_auth:
+#   # Allow HTTP/2 on both downstream and upstream connections (HTTP/1.1 only by default).
+#   h2: true
 #   ca:
 #     cert_file: "/etc/agent-netd/ca.crt"
 #     key_file: "/etc/agent-netd/ca.key"

@@ -85,34 +85,31 @@ pub fn load_config(path: &Path) -> Result<ConfigCandidate> {
     let raw: ConfigFile = parse(&files::read_text(&mut main, MAX_CONFIG_BYTES)?, FileRole::MainConfig)?;
     raw.check_paths()?;
     let (policy, credentials) = read_policy_files(&raw.policy.file, raw.secrets.as_ref().map(|r| r.file.as_path()))?;
-    let authority = if let Some(paths) = &raw.provider_auth.ca {
+    let mut static_config = build_static_config(raw)?;
+    let tls = &mut static_config.provider_tls;
+    if let Some(paths) = &tls.ca {
         let cert = files::open_optional(FileRole::CaCertificate, &paths.cert_file, Protection::Trusted)?;
         let key = files::open_optional(FileRole::CaPrivateKey, &paths.key_file, Protection::Private)?;
         match (cert, key) {
-            (None, None) => None,
+            (None, None) => {}
             (Some(mut cert), Some(mut key)) => {
                 let cert = files::read_text(&mut cert, MAX_CONFIG_BYTES)?;
                 let key = files::read_sensitive_text(&mut key, MAX_CONFIG_BYTES)?;
-                Some(ca::Authority::load(cert.as_bytes(), key.as_bytes())?)
+                tls.authority = Some(ca::Authority::load(cert.as_bytes(), key.as_bytes(), tls.h2)?);
             }
             _ => return Err(Error::Config("incomplete CA certificate/key pair")),
         }
-    } else {
-        None
-    };
-    let upstream_client = if authority.is_some() || raw.provider_auth.upstream_ca_file.is_some() {
-        let roots = if let Some(path) = &raw.provider_auth.upstream_ca_file {
+    }
+    if tls.authority.is_some() || tls.upstream_ca_file.is_some() {
+        let roots = if let Some(path) = &tls.upstream_ca_file {
             let mut file = files::open_required(FileRole::UpstreamCa, path, Protection::Trusted)?;
             ca::certificates(files::read_text(&mut file, MAX_CONFIG_BYTES)?.as_bytes())?
         } else {
             Vec::new()
         };
-        Some(provider_auth::upstream_config(roots)?)
-    } else {
-        None
-    };
-    let static_config = build_static_config(raw, authority, upstream_client)?;
-    let config = build_runtime_config(static_config, policy, credentials, 1)?;
+        tls.upstream_client = Some(provider_auth::upstream_config(roots)?);
+    }
+    let config = build_runtime_config(Arc::new(static_config), policy, credentials, 1)?;
     Ok(ConfigCandidate { config })
 }
 
@@ -184,30 +181,27 @@ fn resolve_provider_target(
     Ok(ProviderTarget { auth, mapping })
 }
 
-fn build_static_config(
-    raw: ConfigFile,
-    authority: Option<ca::Authority>,
-    upstream_client: Option<Arc<rustls::ClientConfig>>,
-) -> Result<Arc<StaticConfig>> {
+fn build_static_config(raw: ConfigFile) -> Result<StaticConfig> {
     if raw.server.listen.port() == 0 {
         return Err(Error::Config("server.listen port must be nonzero"));
     }
     raw.limits.check()?;
     raw.optimize.check(raw.limits.max_connections)?;
-    Ok(Arc::new(StaticConfig {
+    Ok(StaticConfig {
         listen: raw.server.listen,
         policy_file: raw.policy.file,
         secrets_file: raw.secrets.map(|reference| reference.file),
         provider_tls: ProviderTlsConfig {
+            h2: raw.provider_auth.h2.unwrap_or(false),
             ca: raw.provider_auth.ca,
             upstream_ca_file: raw.provider_auth.upstream_ca_file,
-            authority,
-            upstream_client,
+            authority: None,
+            upstream_client: None,
         },
         logging: raw.logging,
         limits: raw.limits,
         optimize: raw.optimize,
-    }))
+    })
 }
 
 fn build_runtime_config(

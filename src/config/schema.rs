@@ -122,6 +122,7 @@ pub(super) struct Upstream {
 #[derive(Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct ProviderTls {
+    pub(super) h2: Option<bool>,
     pub(super) ca: Option<CaConfig>,
     pub(super) upstream_ca_file: Option<PathBuf>,
 }

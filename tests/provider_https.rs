@@ -108,7 +108,7 @@ async fn check_cancellation<S: Service>(stage: Stage) {
                 force.send_replace(true);
             }
             Stage::EventStream => {
-                let mut tls = tls_endpoint("localhost", &upstream, false)
+                let mut tls = tls_endpoint("localhost", &upstream, &[b"http/1.1"])
                     .accept(&mut remote)
                     .await
                     .unwrap();
