@@ -20,7 +20,7 @@ use self::{
     macros::{retry, tokio_protocol},
     tls::TokioTls,
 };
-use super::{Connector, Listener, ProtocolWrite, Service, Session, Stream, protocol};
+use super::{Connector, Listener, ProtocolWrite, Service, Session, Stream, TransferError, protocol};
 
 mod macros;
 #[cfg(target_os = "linux")]
@@ -133,6 +133,10 @@ impl Stream for TcpStream {
     fn peer_addr(&self) -> io::Result<SocketAddr> {
         TcpStream::peer_addr(self)
     }
+
+    fn abort(self) {
+        drop(self);
+    }
 }
 
 #[derive(Clone)]
@@ -169,12 +173,13 @@ impl Session for TokioSession {
         mut client: Self::Stream,
         mut target: Self::Stream,
         stats: &mut TransferStats,
-    ) -> io::Result<()> {
+    ) -> Result<(), TransferError> {
         match self.relay {
             Relay::Buffered(size) => relay::transfer(&mut client, &mut target, stats, size).await,
             #[cfg(target_os = "linux")]
             Relay::Splice(size) => splice::transfer(&client, &target, stats, size).await,
         }
+        .map_err(TransferError::General)
     }
 
     async fn finish(&mut self, _stats: &mut TransferStats) -> io::Result<()> {

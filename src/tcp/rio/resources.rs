@@ -172,14 +172,21 @@ impl CompletionPort {
         Ok(())
     }
 
-    pub(super) fn wait(&self) -> io::Result<Event> {
+    pub(super) fn wait(&self, timeout_ms: u32) -> io::Result<Event> {
         let mut bytes = 0;
         let mut key = 0;
         let mut overlapped = ptr::null_mut();
         // SAFETY: The owned port and all output parameters remain valid for this call.
         // A bounded blocking wait lets the worker observe even a failed control wakeup.
-        let status =
-            unsafe { GetQueuedCompletionStatus(self.0.as_raw_handle(), &mut bytes, &mut key, &mut overlapped, 1000) };
+        let status = unsafe {
+            GetQueuedCompletionStatus(
+                self.0.as_raw_handle(),
+                &mut bytes,
+                &mut key,
+                &mut overlapped,
+                timeout_ms,
+            )
+        };
         let result = if status == 0 {
             let error = io::Error::last_os_error();
             if overlapped.is_null() {

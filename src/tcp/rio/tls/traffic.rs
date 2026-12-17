@@ -34,6 +34,12 @@ struct State {
 }
 
 impl State {
+    fn stop_receiving(&mut self) {
+        self.stopped = true;
+        self.received.clear();
+        self.reader = None;
+    }
+
     fn check(&self) -> io::Result<()> {
         match &self.failure {
             Some(error) => Err(clone_error(error)),
@@ -133,10 +139,15 @@ impl Traffic {
     }
 
     pub(in crate::tcp::rio) fn stop_receiving(&self) {
+        self.0.lock().unwrap().stop_receiving();
+    }
+
+    pub(in crate::tcp::rio) fn begin_drain(&self) {
         let mut state = self.0.lock().unwrap();
-        state.stopped = true;
-        state.received.clear();
-        state.reader = None;
+        state.stop_receiving();
+        // Leave queued ciphertext in order for the worker. No encoder will reuse a completed slot.
+        state.free_writes.clear();
+        state.writer = None;
     }
 
     pub(in crate::tcp::rio) fn poll_write(&self, cx: &mut Context<'_>, drain: bool) -> Poll<io::Result<()>> {

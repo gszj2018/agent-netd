@@ -22,7 +22,7 @@ fn connected_pair(port: &Arc<CompletionPort>) -> io::Result<(Socket, TcpStream)>
     let request = NativeRequest::connect(port.clone(), &socket, listener.local_addr()?)?;
     let deadline = Instant::now() + TIMEOUT;
     loop {
-        match port.wait()? {
+        match port.wait(1000)? {
             Event::Native { token, result } => {
                 assert_eq!(token, request.token());
                 request.complete(Some(&socket), result)?;
@@ -74,7 +74,7 @@ fn close_and_drain(receives: usize, sends: usize, immediate_prefix: usize) -> io
             start.elapsed() < TIMEOUT,
             "RIO close timed out ({case}): drained {completed}/{total}, first notification {first_notification:?}"
         );
-        match port.wait()? {
+        match port.wait(1000)? {
             Event::Completion(token) => cq.notified(token)?,
             Event::Timeout => continue,
             _ => panic!("expected RIO completion notification"),

@@ -106,9 +106,14 @@ async fn rio_tls_uses_both_registered_directions_and_drains_after_cancellation()
                     assert_eq!(client_read.read(&mut byte).await.unwrap(), 0);
                 }
                 drop(server_tls);
+                let state = std::sync::Arc::downgrade(&server.io);
                 drop(server);
                 downstream.finish(&mut TransferStats::default()).await.unwrap();
                 drop(client);
+                // Session completion may precede the return of all four registrations.
+                while state.strong_count() != 0 {
+                    tokio::task::yield_now().await;
+                }
             }
             drop(listener);
             service.shutdown().await.unwrap();

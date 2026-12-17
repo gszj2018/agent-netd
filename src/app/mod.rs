@@ -18,7 +18,7 @@ use crate::{
         transport::{Listener as RpcListener, PreparedEndpoint},
     },
     socks5,
-    tcp::{self, Listener, Service},
+    tcp::{self, Listener, Service, Stream},
 };
 
 use self::accept::{ACCEPT_BACKOFF, AcceptErrorAction, classify_accept_error, wait_for_accept_retry};
@@ -176,10 +176,12 @@ async fn run<S: Service>(
                 match incoming {
                     Ok((client, peer)) => {
                         if sessions.len() >= max_connections {
+                            client.abort();
                             tracing::warn!("SOCKS5 connection limit reached");
                             continue;
                         }
                         let Some(next_id) = session_id.checked_add(1) else {
+                            client.abort();
                             break Err(Error::Service {
                                 operation: "allocate session ID",
                                 source: io::Error::other("session ID space exhausted"),
@@ -214,7 +216,6 @@ async fn run<S: Service>(
         tracing::info!("RPC listener stopped");
     }
     force_stop.send_replace(true);
-    drain(&mut sessions).await;
     let tcp_result = tcp_service.shutdown().await.map_err(|source| {
         tracing::error!(kind = ?source.kind(), os_error = source.raw_os_error(), "TCP worker shutdown failed");
         Error::Service {
@@ -222,6 +223,7 @@ async fn run<S: Service>(
             source,
         }
     });
+    drain(&mut sessions).await;
     while let Some(result) = rpc_sessions.join_next().await {
         if let Err(error) = result {
             tracing::error!(panicked = error.is_panic(), "RPC connection task failed");

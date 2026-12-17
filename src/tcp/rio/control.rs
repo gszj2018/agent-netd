@@ -5,7 +5,7 @@ use std::{
     net::SocketAddr,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU8, Ordering},
     },
 };
 
@@ -14,7 +14,7 @@ use tokio::{
     sync::{Notify, OwnedSemaphorePermit, Semaphore, mpsc, oneshot},
 };
 
-use crate::relay::TransferStats;
+use crate::{relay::TransferStats, tcp::TransferError};
 
 use super::{
     resources::CompletionPort,
@@ -45,8 +45,9 @@ impl Control {
     }
 
     pub(super) fn stop(&self) {
-        self.stopping.store(true, Ordering::Release);
-        self.wake();
+        if !self.stopping.swap(true, Ordering::AcqRel) {
+            self.wake();
+        }
     }
 }
 
@@ -57,7 +58,7 @@ struct ScopeState {
     drained: Notify,
 }
 
-/// A session tracks its native resources until completion processing, not just until a future is dropped.
+/// A session owns each operation until retirement or an explicit handoff to worker-managed draining.
 #[derive(Clone)]
 pub(super) struct Scope(Arc<ScopeState>);
 
@@ -106,7 +107,7 @@ impl Scope {
                 return;
             }
             // There is only one session cleanup waiter. notify_one retains a permit
-            // even if the last native resource disappears before this await.
+            // even if the last ticket is released before this await.
             self.0.drained.notified().await;
         }
     }
@@ -126,9 +127,30 @@ impl Drop for Ticket {
     }
 }
 
+// Increasing priority: an ordinary drop cannot downgrade an explicit abort.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[repr(u8)]
+pub(super) enum CloseRequest {
+    Open = 0,
+    Drain = 1,
+    Abort = 2,
+}
+
+pub(super) struct CloseSignal(AtomicU8);
+
+impl CloseSignal {
+    pub(super) fn get(&self) -> CloseRequest {
+        match self.0.load(Ordering::Acquire) {
+            0 => CloseRequest::Open,
+            1 => CloseRequest::Drain,
+            _ => CloseRequest::Abort,
+        }
+    }
+}
+
 pub(super) struct Lease {
     pub(super) id: usize,
-    pub(super) closed: Arc<AtomicBool>,
+    pub(super) close: Arc<CloseSignal>,
     pub(super) control: Arc<Control>,
 }
 
@@ -136,20 +158,24 @@ impl Lease {
     pub(super) fn new(id: usize, control: Arc<Control>) -> Self {
         Self {
             id,
-            closed: Arc::new(AtomicBool::new(false)),
+            close: Arc::new(CloseSignal(AtomicU8::new(CloseRequest::Open as u8))),
             control,
         }
     }
 
-    pub(super) fn close(&self) {
-        self.closed.store(true, Ordering::Release);
-        self.control.wake();
+    pub(super) fn request_close(&self, request: CloseRequest) {
+        if self.close.0.fetch_max(request as u8, Ordering::AcqRel) < request as u8 {
+            self.control.wake();
+        }
     }
 }
 
 impl Drop for Lease {
     fn drop(&mut self) {
-        self.close();
+        // Listeners and setup replies never delivered to a caller have no graceful handoff.
+        if self.close.get() == CloseRequest::Open {
+            self.request_close(CloseRequest::Abort);
+        }
     }
 }
 
@@ -286,13 +312,15 @@ impl Client {
         .await?
         .wait()
         .await
+        .map(RioStream::delivered)
     }
 
-    pub(super) async fn transfer(&self, client: RioStream, target: RioStream) -> io::Result<Transfer> {
+    pub(super) async fn transfer(&self, client: RioStream, target: RioStream) -> Result<Transfer, TransferError> {
         assert!(
             Arc::ptr_eq(&client.lease.control, &self.control) && Arc::ptr_eq(&target.lease.control, &self.control),
             "RIO transfer streams must belong to this TCP service"
         );
+        tokio::try_join!(client.io.prepare_handoff(), target.io.prepare_handoff())?;
         let cancelled = Arc::new(AtomicBool::new(false));
         let pending = self
             .request(|result| Command::Transfer {

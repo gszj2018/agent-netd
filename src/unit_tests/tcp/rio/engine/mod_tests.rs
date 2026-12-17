@@ -16,7 +16,7 @@ use tokio::{
 
 use crate::{
     relay::is_connection_closed,
-    tcp::{ProtocolRead, ProtocolWrite, tls::unbuffered::TlsTransport},
+    tcp::{ProtocolRead, ProtocolWrite, Stream, TransferError, tls::unbuffered::TlsTransport},
     unit_test_kit::support::{expect_protocol_bytes, rio_settings},
 };
 
@@ -33,6 +33,14 @@ async fn listener_and_worker(slots: u32) -> (RioListener, Worker) {
     (listener, worker)
 }
 
+// Once the stream is dropped, only the worker owns its I/O state. Unlike Scope::wait,
+// this also orders the next worker command after the old connection's retirement.
+async fn wait_for_retirement(state: std::sync::Weak<super::super::stream::IoState>) {
+    while state.strong_count() != 0 {
+        tokio::task::yield_now().await;
+    }
+}
+
 async fn socket_pairs(listener: &mut RioListener, service: &Client) -> (TcpStream, RioStream, RioStream, TcpStream) {
     let (client, accepted) = tokio::join!(TcpStream::connect(listener.local_addr()), listener.accept());
     let downstream = accepted.unwrap().0;
@@ -40,6 +48,33 @@ async fn socket_pairs(listener: &mut RioListener, service: &Client) -> (TcpStrea
     let target = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let (outbound, peer) = tokio::join!(service.connect(&scope, target.local_addr().unwrap()), target.accept());
     (client.unwrap(), downstream, outbound.unwrap(), peer.unwrap().0)
+}
+
+#[tokio::test]
+async fn worker_can_join_before_live_streams_and_setup_waiters_resume() {
+    timeout(Duration::from_secs(5), async {
+        let (mut listener, mut worker) = listener_and_worker(1).await;
+        let service = worker.client();
+        let (peer, accepted) = tokio::join!(TcpStream::connect(listener.local_addr()), listener.accept());
+        let _peer = peer.unwrap();
+        let mut stream = accepted.unwrap().0;
+        let scope = stream.scope();
+        let _permit = service.connecting.acquire().await.unwrap();
+        let mut connecting = pin!(service.connect(&scope, listener.local_addr()));
+        let mut read = pin!(stream.receive_byte());
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(connecting.as_mut().poll(&mut cx).is_pending());
+        assert!(read.as_mut().poll(&mut cx).is_pending());
+        worker.begin_shutdown();
+        worker.begin_shutdown();
+        worker.stopped().await;
+        worker.shutdown().await.unwrap();
+        assert!(connecting.await.is_err());
+        assert!(read.await.is_err());
+        scope.wait().await;
+    })
+    .await
+    .unwrap();
 }
 
 #[tokio::test]
@@ -66,25 +101,20 @@ async fn rio_transfers_after_protocol_io_and_preserves_half_close() {
             .receive_exact(9, |bytes| assert_eq!(bytes, b"handshake"))
             .await
             .unwrap();
-        downstream
-            .send_segments(&mut [IoSlice::new(b"re"), IoSlice::new(b"ady")])
-            .await
-            .unwrap();
-        downstream.flush_writes().await.unwrap();
-        let mut ready = [0; 5];
-        client.read_exact(&mut ready).await.unwrap();
-        assert_eq!(&ready, b"ready");
-        outbound.send_segments(&mut [IoSlice::new(b"upstream")]).await.unwrap();
-        outbound.flush_writes().await.unwrap();
-        let mut upstream = [0; 8];
-        target.read_exact(&mut upstream).await.unwrap();
-        assert_eq!(&upstream, b"upstream");
         target.write_all(b"okinitial").await.unwrap();
         expect_protocol_bytes(&mut outbound, b"ok").await;
         let request: Vec<u8> = (0..512 * 1024).map(|i| (i % 251) as u8).collect();
         let response: Vec<u8> = (0..256 * 1024).map(|i| (i % 239) as u8).collect();
+        downstream
+            .send_segments(&mut [IoSlice::new(b"re"), IoSlice::new(b"ady")])
+            .await
+            .unwrap();
+        outbound.send_segments(&mut [IoSlice::new(b"upstream")]).await.unwrap();
         let mut transfer = service.transfer(downstream, outbound).await.unwrap();
         let exchange_client = async {
+            let mut ready = [0; 5];
+            client.read_exact(&mut ready).await.unwrap();
+            assert_eq!(&ready, b"ready");
             client.write_all(&request).await.unwrap();
             client.shutdown().await.unwrap();
             let mut data = Vec::new();
@@ -92,6 +122,9 @@ async fn rio_transfers_after_protocol_io_and_preserves_half_close() {
             assert_eq!(data, [b"initial".as_slice(), &response].concat());
         };
         let exchange_target = async {
+            let mut upstream = [0; 8];
+            target.read_exact(&mut upstream).await.unwrap();
+            assert_eq!(&upstream, b"upstream");
             let mut data = Vec::new();
             target.read_to_end(&mut data).await.unwrap();
             assert_eq!(data, [b"early".as_slice(), &request].concat());
@@ -243,13 +276,36 @@ async fn failed_handoff_drains_the_second_streams_protocol_receive() {
             () = std::future::ready(()) => {}
         }
         outbound.send_segments(&mut [IoSlice::new(b"x")]).await.unwrap();
-        outbound.flush_writes().await.unwrap();
         assert_eq!(target.read_u8().await.unwrap(), b'x');
         let mut transfer = service.transfer(downstream, outbound).await.unwrap();
         let outcome = transfer.wait().await;
         assert_eq!(outcome.result.unwrap_err().kind(), io::ErrorKind::InvalidInput);
         scope.wait().await;
         drop((client, target, listener));
+        worker.shutdown().await.unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn a_released_tls_view_cannot_transfer_its_draining_socket() {
+    timeout(Duration::from_secs(5), async {
+        let (mut listener, worker) = listener_and_worker(1).await;
+        let service = worker.client();
+        let (mut client, mut downstream, outbound, _target) = socket_pairs(&mut listener, &service).await;
+        let state = Arc::downgrade(&downstream.io);
+        downstream.io.prepare_tls(&downstream.lease).await.unwrap();
+        drop(RioBuffers::new(&mut downstream).await.unwrap());
+        assert_eq!(client.read(&mut [0]).await.unwrap(), 0);
+        let mut transfer = service.transfer(downstream, outbound).await.unwrap();
+        assert_eq!(
+            transfer.wait().await.result.unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
+        assert_ne!(state.strong_count(), 0);
+        client.shutdown().await.unwrap();
+        wait_for_retirement(state).await;
         worker.shutdown().await.unwrap();
     })
     .await
@@ -375,7 +431,6 @@ async fn protocol_fields_span_tiny_buffers_and_switch_to_ciphertext_slots() {
                 ])
                 .await
                 .unwrap();
-            stream.flush_writes().await.unwrap();
             assert_eq!(encoded, 1);
             let mut message = [0; 10];
             peer.read_exact(&mut message).await.unwrap();
@@ -446,8 +501,10 @@ async fn tls_preparation_reserves_the_last_pair_and_drains_before_and_after_acti
         stream.io.prepare_tls(&stream.lease).await.unwrap();
         let (_other, rejected) = tokio::join!(TcpStream::connect(address), listener.accept());
         assert!(pool::resource_shortage(&rejected.unwrap_err()));
+        let state = Arc::downgrade(&stream.io);
         drop((stream, peer));
         scope.wait().await;
+        wait_for_retirement(state).await;
 
         for eof in [false, true] {
             let (peer, accepted) = tokio::join!(TcpStream::connect(address), listener.accept());
@@ -464,13 +521,13 @@ async fn tls_preparation_reserves_the_last_pair_and_drains_before_and_after_acti
                 peer.write_all(b"!\x01\x02\x03\x04\x05").await.unwrap();
                 assert_eq!(stream.receive_byte().await.unwrap(), b'!');
             }
+            stream.send_segments(&mut [IoSlice::new(b"method")]).await.unwrap();
             stream.io.prepare_tls(&stream.lease).await.unwrap();
             stream.send_segments(&mut [IoSlice::new(b"ok")]).await.unwrap();
-            stream.flush_writes().await.unwrap();
-            let mut reply = [0; 2];
-            peer.read_exact(&mut reply).await.unwrap();
-            assert_eq!(&reply, b"ok");
             let mut view = RioBuffers::new(&mut stream).await.unwrap();
+            let mut reply = [0; 8];
+            peer.read_exact(&mut reply).await.unwrap();
+            assert_eq!(&reply, b"methodok");
             if eof {
                 assert_eq!(poll_fn(|cx| view.poll_receive(cx, 1)).await.unwrap(), 0);
             } else {
@@ -484,7 +541,9 @@ async fn tls_preparation_reserves_the_last_pair_and_drains_before_and_after_acti
             }
             drop(view);
             scope.wait().await;
-            drop(stream);
+            let state = Arc::downgrade(&stream.io);
+            drop((stream, peer));
+            wait_for_retirement(state).await;
         }
         drop(listener);
         worker.shutdown().await.unwrap();
@@ -528,7 +587,7 @@ fn request_queue_failure_returns_both_ordinary_buffers() {
     let request = NativeRequest::connect(port.clone(), &socket, listener.local_addr().unwrap()).unwrap();
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
-        match port.wait().unwrap() {
+        match port.wait(1000).unwrap() {
             Event::Native { token, result } => {
                 assert_eq!(token, request.token());
                 request.complete(Some(&socket), result).unwrap();
@@ -549,6 +608,86 @@ fn request_queue_failure_returns_both_ordinary_buffers() {
 }
 
 #[tokio::test]
+async fn drop_completes_segmented_writes_without_waiting_for_a_silent_read() {
+    timeout(Duration::from_secs(10), async {
+        let mut settings = rio_settings(4);
+        settings.max_buffers = 4;
+        let worker = Worker::start(1, settings).await.unwrap();
+        let mut listener = worker.client().bind("127.0.0.1:0".parse().unwrap()).await.unwrap();
+        for _ in 0..3 {
+            let (peer, accepted) = tokio::join!(TcpStream::connect(listener.local_addr()), listener.accept());
+            let mut peer = peer.unwrap();
+            let mut stream = accepted.unwrap().0;
+            let scope = stream.scope();
+            assert!(
+                pin!(stream.receive_byte())
+                    .poll(&mut Context::from_waker(Waker::noop()))
+                    .is_pending()
+            );
+            stream
+                .send_segments(&mut [IoSlice::new(b"last"), IoSlice::new(b" reply")])
+                .await
+                .unwrap();
+            let state = Arc::downgrade(&stream.io);
+            drop(stream);
+            scope.close();
+            scope.wait().await;
+            let mut bytes = Vec::new();
+            peer.read_to_end(&mut bytes).await.unwrap();
+            assert_eq!(bytes, b"last reply");
+            assert_ne!(state.strong_count(), 0);
+            peer.write_all(b"discarded after FIN").await.unwrap();
+            peer.shutdown().await.unwrap();
+            wait_for_retirement(state).await;
+        }
+        drop(listener);
+        worker.shutdown().await.unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn draining_connections_keep_their_buffers_until_eof_or_service_stop() {
+    timeout(Duration::from_secs(5), async {
+        let mut settings = rio_settings(64);
+        settings.max_buffers = 4;
+        let worker = Worker::start(1, settings).await.unwrap();
+        let mut listener = worker.client().bind("127.0.0.1:0".parse().unwrap()).await.unwrap();
+        let address = listener.local_addr();
+        let mut held = Vec::new();
+        for _ in 0..2 {
+            let (peer, accepted) = tokio::join!(TcpStream::connect(address), listener.accept());
+            let mut peer = peer.unwrap();
+            let stream = accepted.unwrap().0;
+            let state = Arc::downgrade(&stream.io);
+            let scope = stream.scope();
+            drop(stream);
+            scope.close();
+            scope.wait().await;
+            assert_eq!(peer.read(&mut [0]).await.unwrap(), 0);
+            held.push((peer, state));
+        }
+        let (_peer, rejected) = tokio::join!(TcpStream::connect(address), listener.accept());
+        assert!(pool::resource_shortage(&rejected.unwrap_err()));
+        let (mut peer, state) = held.pop().unwrap();
+        peer.shutdown().await.unwrap();
+        wait_for_retirement(state).await;
+        let (peer, accepted) = tokio::join!(TcpStream::connect(address), listener.accept());
+        let _peer = peer.unwrap();
+        let refused = accepted.unwrap().0;
+        let state = Arc::downgrade(&refused.io);
+        refused.abort();
+        wait_for_retirement(state).await;
+        // The remaining silent peer must not delay service shutdown until the read deadline.
+        worker.shutdown().await.unwrap();
+        assert_eq!(held[0].1.strong_count(), 0);
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
 async fn ordinary_io_reuses_fixed_buffers_across_different_operation_sizes() {
     timeout(Duration::from_secs(10), async {
         let worker = Worker::start(1, rio_settings(BUFFER_SIZE)).await.unwrap();
@@ -561,7 +700,6 @@ async fn ordinary_io_reuses_fixed_buffers_across_different_operation_sizes() {
         let payload: Vec<u8> = (0..2 * BUFFER_SIZE as usize + 3).map(|i| (i % 251) as u8).collect();
         let exchange_stream = async {
             stream.send_segments(&mut [IoSlice::new(b"first")]).await.unwrap();
-            stream.flush_writes().await.unwrap();
             let (first, rest) = payload.split_at(3);
             stream
                 .send_segments(&mut [IoSlice::new(first), IoSlice::new(rest)])
@@ -609,7 +747,10 @@ async fn ordinary_streams_share_queue_and_recover_scope_resources() {
                         .await
                         .is_err()
                 );
-                assert!(stream.io.prepare_tls(&stream.lease).await.is_err());
+                assert!(matches!(
+                    stream.io.prepare_tls(&stream.lease).await,
+                    Err(TransferError::General(e)) if e.kind() == io::ErrorKind::InvalidInput
+                ));
             }
             pairs.push((stream, peer.unwrap().0));
         }
@@ -651,7 +792,6 @@ async fn ordinary_streams_share_queue_and_recover_scope_resources() {
             let payload = vec![42; 2 * BUFFER_SIZE as usize + 3];
             let send = async {
                 stream.send_segments(&mut [IoSlice::new(&payload)]).await.unwrap();
-                stream.flush_writes().await.unwrap();
                 poll_fn(|cx| stream.io.poll_shutdown(cx, &stream.lease.control))
                     .await
                     .unwrap();

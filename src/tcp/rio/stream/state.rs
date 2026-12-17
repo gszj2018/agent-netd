@@ -11,11 +11,11 @@ use std::{
 
 use tokio::sync::oneshot;
 
-use crate::tcp::protocol;
+use crate::tcp::{TransferError, protocol};
 
 use super::super::{
-    clone_error,
-    control::{Control, Lease, Reply, stopped_error},
+    HandoffFailure, clone_error,
+    control::{CloseRequest, Control, Lease, Reply, stopped_error},
     resources::BufferSlot,
     tls::traffic::Traffic,
 };
@@ -171,16 +171,17 @@ impl IoState {
         &self,
         lease: &Lease,
         request: impl FnOnce(&mut State, Reply<T>) -> TlsRequest,
-    ) -> io::Result<T> {
+    ) -> Result<T, TransferError> {
         // The worker may have reserved the pair or started a silent receive even if the reply is never polled.
         struct Cancel<'a>(Option<&'a Lease>);
         impl Drop for Cancel<'_> {
             fn drop(&mut self) {
                 if let Some(lease) = self.0 {
-                    lease.close();
+                    lease.request_close(CloseRequest::Abort);
                 }
             }
         }
+        self.prepare_handoff().await?;
         let (result, reply) = oneshot::channel();
         {
             let mut state = self.lock();
@@ -191,14 +192,14 @@ impl IoState {
         lease.control.wake();
         let outcome = reply.await.map_err(|_| stopped_error())?;
         cancel.0 = None;
-        outcome
+        outcome.map_err(TransferError::General)
     }
 
-    pub(in crate::tcp::rio) async fn prepare_tls(&self, lease: &Lease) -> io::Result<()> {
+    pub(in crate::tcp::rio) async fn prepare_tls(&self, lease: &Lease) -> Result<(), TransferError> {
         self.request_tls(lease, |_, result| TlsRequest::Prepare(result)).await
     }
 
-    pub(in crate::tcp::rio) async fn activate_tls(&self, lease: &Lease) -> io::Result<Arc<Traffic>> {
+    pub(in crate::tcp::rio) async fn activate_tls(&self, lease: &Lease) -> Result<Arc<Traffic>, TransferError> {
         self.request_tls(lease, |state, result| {
             let (prefix, write) = state.detach();
             TlsRequest::Activate { prefix, write, result }
@@ -386,7 +387,15 @@ impl IoState {
         Ok(())
     }
 
-    pub(super) fn poll_flush(&self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+    pub(in crate::tcp::rio) async fn prepare_handoff(&self) -> Result<(), HandoffFailure> {
+        self.drain_writes().await.map_err(HandoffFailure)
+    }
+
+    pub(in crate::tcp::rio) async fn drain_writes(&self) -> io::Result<()> {
+        poll_fn(|cx| self.poll_flush(cx)).await
+    }
+
+    fn poll_flush(&self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let mut state = self.lock();
         if let Some(error) = &state.failure {
             return Poll::Ready(Err(clone_error(error)));
@@ -418,6 +427,23 @@ impl IoState {
             control.wake();
         }
         Poll::Pending
+    }
+
+    // The last consumer has gone away. A submitted operation is already owned by Connection;
+    // only a published but unclaimed write still needs to be handed to the worker.
+    pub(in crate::tcp::rio) fn begin_drain(&self) -> io::Result<Option<u32>> {
+        let mut state = self.lock();
+        if state.tls.is_some() {
+            return Err(stopped_error());
+        }
+        state.read = ReadState::Idle;
+        state.write_buffer = None;
+        state.read_waker = None;
+        state.write_waker = None;
+        Ok(match mem::replace(&mut state.write, WriteState::Idle) {
+            WriteState::Requested(length) => Some(length),
+            WriteState::Idle | WriteState::InFlight => None,
+        })
     }
 
     pub(in crate::tcp::rio) fn take_requests(&self) -> Requests {

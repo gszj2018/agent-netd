@@ -57,10 +57,6 @@ macro_rules! tokio_protocol {
                     }
                     Ok(())
                 }
-
-                async fn flush_writes(&mut self) -> io::Result<()> {
-                    retry!(self.flush().await)
-                }
             }
         };
     };

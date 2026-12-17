@@ -26,7 +26,7 @@ use crate::{
     destination::{Destination, Host},
     outbound::{Route, SelectedRoute},
     relay::TransferStats,
-    tcp::tls::Backend,
+    tcp::{TransferError, tls::Backend},
 };
 
 use super::{
@@ -95,7 +95,16 @@ impl ProviderSession {
     pub(crate) async fn run<B: Backend>(&mut self, client: &mut B::Stream, server: Arc<ServerConfig>) -> Outcome {
         let (tls, h2) = match B::accept(client, server).await {
             Ok(tls) => tls,
-            Err(_) => {
+            Err(TransferError::Handoff(error)) => {
+                tracing::debug!(
+                    session_id = self.state.context.session_id,
+                    stage = "reply",
+                    kind = ?error.kind(),
+                    "SOCKS5 session I/O failed"
+                );
+                return Outcome::IoError;
+            }
+            Err(TransferError::General(_)) => {
                 tracing::debug!(
                     session_id = self.state.context.session_id,
                     "Provider TLS handshake failed"

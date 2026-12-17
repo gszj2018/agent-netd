@@ -179,6 +179,69 @@ fn load_policy(policy: yaml_serde::Value, optimize_io: bool) -> Arc<agent_netd::
 }
 
 #[tokio::test]
+async fn terminal_replies_are_complete_before_control_eof() {
+    async fn check<S: Service>(optimize: bool) {
+        let mut policy = sample_policy();
+        policy["acl"]["default"] = "deny".into();
+        policy["acl"]["rules"] = yaml_serde::Value::Sequence(Vec::new());
+        policy["udp"]["enabled"] = true.into();
+        let config = load_policy(policy, optimize);
+        let service = S::start(&config.static_config.optimize.io, 1).await.unwrap();
+        let mut listener = service.bind("127.0.0.1:0".parse().unwrap()).await.unwrap();
+        let (audit, writer) = AuditLog::start(io::sink());
+        let (_force, stop) = watch::channel(false);
+        let [high, low] = listener.local_addr().unwrap().port().to_be_bytes();
+        let cases = [
+            (vec![5, 1, 2], vec![5, 255]),
+            (vec![5, 1, 0, 5, 1, 0, 9], vec![5, 0, 5, 8, 0, 1, 0, 0, 0, 0, 0, 0]),
+            (
+                vec![5, 1, 0, 5, 1, 0, 1, 127, 0, 0, 1, high, low],
+                vec![5, 0, 5, 2, 0, 1, 0, 0, 0, 0, 0, 0],
+            ),
+            (
+                vec![5, 1, 0, 5, 3, 0, 1, 0, 0, 0, 0, 0, 0],
+                vec![5, 0, 5, 1, 0, 1, 0, 0, 0, 0, 0, 0],
+            ),
+        ];
+        for (index, (packet, expected)) in cases.into_iter().enumerate() {
+            let mut client = TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
+            let (stream, peer) = listener.accept().await.unwrap();
+            let context = SessionContext {
+                session_id: index as u64 + 1,
+                generation: config.generation,
+                client: peer,
+            };
+            // Pipeline the request and leave the client write side open until the server closes.
+            client.write_all(&packet).await.unwrap();
+            serve(
+                stream,
+                context,
+                config.clone(),
+                audit.clone(),
+                stop.clone(),
+                Arc::new(Semaphore::new(0)),
+                service.session(),
+            )
+            .await;
+            let mut received = Vec::new();
+            client.read_to_end(&mut received).await.unwrap();
+            assert_eq!(received, expected, "request: {packet:?}");
+        }
+        drop(listener);
+        service.shutdown().await.unwrap();
+        drop(audit);
+        writer.await.unwrap().unwrap();
+    }
+    timeout(Duration::from_secs(10), async {
+        check::<tcp::TokioService>(false).await;
+        #[cfg(windows)]
+        check::<tcp::RioService>(true).await;
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
 async fn mapped_connect_uses_ipv4_policy_and_upstream_address_type() {
     timeout(Duration::from_secs(5), async {
         let target = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -545,10 +608,10 @@ async fn rio_session_shutdown_drains_before_final_audit() {
         peer.read_to_end(&mut data).await.unwrap();
         assert_eq!(data, b"active");
         // The forward direction is fully drained; the reverse receive remains pending.
-        force.send_replace(true);
-        task.await.unwrap();
         drop(listener);
+        force.send_replace(true);
         service.shutdown().await.unwrap();
+        task.await.unwrap();
         drop(audit);
         writer.await.unwrap().unwrap();
         records.seek(SeekFrom::Start(0)).unwrap();

@@ -6,7 +6,7 @@ use std::{
 };
 
 use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt, BufWriter, duplex},
+    io::{AsyncReadExt, AsyncWriteExt, duplex},
     time::timeout,
 };
 
@@ -52,8 +52,7 @@ async fn parses_typed_requests_without_consuming_application_bytes() {
     ];
     for (address, expected) in cases {
         timeout(Duration::from_secs(2), async {
-            let (mut client, server) = duplex(1024);
-            let mut server = BufWriter::new(server);
+            let (mut client, mut server) = duplex(1024);
             let mut packet = vec![5, 2, 2, 0, 5, 1, 0];
             packet.extend(address);
             packet.extend([0x01, 0xbb]);
@@ -93,13 +92,11 @@ async fn handshake_reads_exact_address_fields_and_gathers_the_reply() {
         };
         send_reply(&mut stream, Reply::Succeeded, Some(&bound)).await.unwrap();
         let expected = [b"\x05\x00".as_slice(), b"\x05\x00\x00\x03\x0brelay.local\x1f\x90"];
-        assert_eq!(stream.frames.len(), expected.len());
-        for (frame, expected) in stream.frames.iter().zip(expected) {
-            assert_eq!(frame.bytes, expected);
-            assert_eq!(frame.writes.len(), expected.len().div_ceil(limit));
-        }
+        assert_eq!(stream.output, expected.concat());
+        assert_eq!(stream.writes.len(), 1 + expected[1].len().div_ceil(limit));
+        assert_eq!(&stream.written_before_read[..3], &[0, 0, 2]);
         if limit == 1024 {
-            assert_eq!(stream.frames[1].writes, [4]);
+            assert_eq!(stream.writes, [1, 4]);
         }
     }
 }
@@ -124,8 +121,7 @@ async fn negotiation_rejects_invalid_and_incomplete_messages() {
         (vec![5, 1, 0, 5, 1, 0, 4, 0, 0], vec![5, 0]),
     ] {
         timeout(Duration::from_secs(2), async {
-            let (mut client, server) = duplex(1024);
-            let mut server = BufWriter::new(server);
+            let (mut client, mut server) = duplex(1024);
             client.write_all(&packet).await.unwrap();
             client.shutdown().await.unwrap();
             assert!(handshake(&mut server).await.is_err());
@@ -141,8 +137,7 @@ async fn negotiation_rejects_invalid_and_incomplete_messages() {
 
 #[tokio::test]
 async fn ipv6_success_reply_contains_bound_address() {
-    let (mut client, server) = duplex(32);
-    let mut server = BufWriter::new(server);
+    let (mut client, mut server) = duplex(32);
     let bound = Endpoint::from("[2001:db8::42]:8080".parse::<SocketAddr>().unwrap());
     timeout(Duration::from_secs(2), async {
         send_reply(&mut server, Reply::Succeeded, Some(&bound)).await.unwrap();

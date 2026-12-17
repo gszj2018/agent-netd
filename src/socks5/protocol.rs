@@ -51,7 +51,6 @@ pub(super) async fn handshake(stream: &mut (impl ProtocolRead + ProtocolWrite)) 
             Ok(2)
         })
         .await?;
-    stream.flush_writes().await?;
     if !accepted {
         return Err(HandshakeError::NoAcceptableMethod);
     }
@@ -94,6 +93,5 @@ pub(super) async fn send_reply(
         port: 0,
     };
     let bound = bound.unwrap_or(&unspecified);
-    write_addressed_message(stream, [5, reply as u8, 0], &bound.host, bound.port).await?;
-    stream.flush_writes().await
+    write_addressed_message(stream, [5, reply as u8, 0], &bound.host, bound.port).await
 }

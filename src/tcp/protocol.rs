@@ -42,6 +42,8 @@ pub trait ProtocolRead: Send {
     }
 }
 
+/// Accepted bytes progress without another call. Success does not imply completion or delivery.
+/// Cancellation does not roll back an accepted prefix.
 pub trait ProtocolWrite: Send {
     /// Encode exactly `length` bytes once, returning the initialized byte count.
     /// A failed or incomplete encoding must not publish any part of the field.
@@ -51,11 +53,8 @@ pub trait ProtocolWrite: Send {
         encode: impl FnOnce(&mut [u8]) -> io::Result<usize> + Send,
     ) -> impl Future<Output = io::Result<()>> + Send;
 
-    /// Advance the borrowed descriptors until all bytes have been accepted. Does not flush.
+    /// Advance the borrowed descriptors until all bytes have been accepted.
     fn send_segments(&mut self, segments: &mut [IoSlice<'_>]) -> impl Future<Output = io::Result<()>> + Send;
-
-    /// Wait for accepted writes to complete without closing the write side.
-    fn flush_writes(&mut self) -> impl Future<Output = io::Result<()>> + Send;
 }
 
 pub(super) fn encode_field(bytes: &mut [u8], encode: impl FnOnce(&mut [u8]) -> io::Result<usize>) -> io::Result<()> {

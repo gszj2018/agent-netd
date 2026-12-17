@@ -7,7 +7,7 @@ use tokio::net::ToSocketAddrs;
 use crate::{
     config::{platform, runtime::IoOptimizeConfig},
     relay::{self, TransferStats},
-    tcp::{Connector, Listener, Service, Session, Stream},
+    tcp::{Connector, Listener, Service, Session, Stream, TransferError},
 };
 
 use self::{
@@ -22,6 +22,16 @@ mod engine;
 mod resources;
 mod stream;
 mod tls;
+
+#[derive(Debug, thiserror::Error)]
+#[error(transparent)]
+struct HandoffFailure(io::Error);
+
+impl From<HandoffFailure> for TransferError {
+    fn from(error: HandoffFailure) -> Self {
+        Self::Handoff(error.0)
+    }
+}
 
 fn clone_error(error: &io::Error) -> io::Error {
     match error.raw_os_error() {
@@ -85,6 +95,10 @@ impl Stream for RioStream {
     fn peer_addr(&self) -> io::Result<SocketAddr> {
         Ok(RioStream::peer_addr(self))
     }
+
+    fn abort(self) {
+        self.lease.request_close(control::CloseRequest::Abort);
+    }
 }
 
 #[derive(Clone)]
@@ -129,14 +143,14 @@ impl Session for RioSession {
         client: Self::Stream,
         target: Self::Stream,
         stats: &mut TransferStats,
-    ) -> io::Result<()> {
+    ) -> Result<(), TransferError> {
         let transfer = self
             .active
             .insert(self.connector.client.transfer(client, target).await?);
         let outcome = transfer.wait().await;
         self.active = None;
         *stats = outcome.stats;
-        outcome.result
+        outcome.result.map_err(TransferError::General)
     }
 
     async fn finish(&mut self, stats: &mut TransferStats) -> io::Result<()> {

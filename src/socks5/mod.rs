@@ -11,7 +11,7 @@ use crate::{
     outbound::{self, ConnectError, SelectedRoute},
     provider_auth::session::ProviderSession,
     relay::{self, RelayMode, TransferStats},
-    tcp::{self, Stream, tls::Backend},
+    tcp::{self, Stream, TransferError, tls::Backend},
 };
 
 use self::{
@@ -93,14 +93,8 @@ impl<S: tcp::Session> Session<S> {
         let request = match handshake(&mut client).await {
             Ok(request) => request,
             Err(HandshakeError::NoAcceptableMethod) => return Outcome::NoAcceptableMethod,
-            Err(HandshakeError::InvalidMessage) => {
-                self.diagnose(Outcome::InvalidRequest);
-                return Outcome::InvalidRequest;
-            }
-            Err(HandshakeError::Io(error)) => {
-                self.diagnose_io("handshake", &error);
-                return Outcome::IoError;
-            }
+            Err(HandshakeError::InvalidMessage) => return self.with_diagnose(Outcome::InvalidRequest),
+            Err(HandshakeError::Io(error)) => return self.with_diagnose_io("handshake", &error, Outcome::IoError),
         };
         self.command = Some(request.command);
         self.target = Some(Target::new(&request.host, request.port));
@@ -169,18 +163,22 @@ impl<S: tcp::Session> Session<S> {
                 Ok(server) => server,
                 Err(_) => return self.reject(&mut client, Reply::GeneralFailure, Outcome::TlsError).await,
             };
-            if let Err(error) = S::Tls::prepare(&mut client).await {
-                let outcome = if error.kind() == std::io::ErrorKind::OutOfMemory {
-                    Outcome::ResourceLimit
-                } else {
-                    self.diagnose_io("tls_prepare", &error);
-                    Outcome::IoError
-                };
-                return self.reject(&mut client, Reply::GeneralFailure, outcome).await;
+            match S::Tls::prepare(&mut client).await {
+                Ok(()) => {}
+                Err(TransferError::Handoff(error)) => {
+                    return self.with_diagnose_io("handshake", &error, Outcome::IoError);
+                }
+                Err(TransferError::General(error)) => {
+                    let outcome = if error.kind() == std::io::ErrorKind::OutOfMemory {
+                        Outcome::ResourceLimit
+                    } else {
+                        self.with_diagnose_io("tls_prepare", &error, Outcome::IoError)
+                    };
+                    return self.reject(&mut client, Reply::GeneralFailure, outcome).await;
+                }
             }
             if let Err(error) = send_reply(&mut client, Reply::Succeeded, None).await {
-                self.diagnose_io("reply", &error);
-                return Outcome::IoError;
+                return self.with_diagnose_io("reply", &error, Outcome::IoError);
             }
             let provider = self.provider.insert(ProviderSession::new(
                 self.config.clone(),
@@ -205,16 +203,13 @@ impl<S: tcp::Session> Session<S> {
             }
         };
         if let Err(error) = send_reply(&mut client, Reply::Succeeded, connected.bound.as_ref()).await {
-            self.diagnose_io("reply", &error);
-            return Outcome::IoError;
+            return self.with_diagnose_io("reply", &error, Outcome::IoError);
         }
         match self.tcp.transfer(client, connected.stream, &mut self.stats).await {
             Ok(()) => Outcome::Completed,
-            Err(error) if relay::is_connection_closed(&error) => Outcome::ConnectionClosed,
-            Err(error) => {
-                self.diagnose_io("relay", &error);
-                Outcome::IoError
-            }
+            Err(TransferError::Handoff(error)) => self.with_diagnose_io("handoff", &error, Outcome::IoError),
+            Err(TransferError::General(error)) if relay::is_connection_closed(&error) => Outcome::ConnectionClosed,
+            Err(TransferError::General(error)) => self.with_diagnose_io("relay", &error, Outcome::IoError),
         }
     }
 
@@ -257,8 +252,7 @@ impl<S: tcp::Session> Session<S> {
                 .await;
         }
         if let Err(error) = send_reply(client, Reply::Succeeded, Some(&bound.into())).await {
-            self.diagnose_io("udp_reply", &error);
-            return Outcome::IoError;
+            return self.with_diagnose_io("udp_reply", &error, Outcome::IoError);
         }
         association
             .run(
@@ -273,17 +267,23 @@ impl<S: tcp::Session> Session<S> {
     }
 
     async fn reject(&self, client: &mut S::Stream, reply: Reply, outcome: Outcome) -> Outcome {
-        if let Err(error) = send_reply(client, reply, None).await {
-            self.diagnose_io("reply", &error);
+        match send_reply(client, reply, None).await {
+            Ok(()) => outcome,
+            Err(error) => self.with_diagnose_io("reply", &error, outcome),
         }
-        outcome
     }
 
-    fn diagnose(&self, outcome: Outcome) {
+    fn with_diagnose(&self, outcome: Outcome) -> Outcome {
         tracing::debug!(session_id = self.context.session_id, generation = self.context.generation, result = ?outcome, "SOCKS5 session event");
+        outcome
     }
 
     fn diagnose_io(&self, stage: &'static str, error: &std::io::Error) {
         tracing::debug!(session_id = self.context.session_id, generation = self.context.generation, stage, kind = ?error.kind(), "SOCKS5 session I/O failed");
+    }
+
+    fn with_diagnose_io(&self, stage: &'static str, error: &std::io::Error, outcome: Outcome) -> Outcome {
+        self.diagnose_io(stage, error);
+        outcome
     }
 }

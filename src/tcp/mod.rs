@@ -32,6 +32,7 @@ pub trait Service: Sized + Send + Sync + 'static {
     fn bind(&self, address: SocketAddr) -> impl Future<Output = io::Result<Self::Listener>> + Send;
     fn session(&self) -> Self::Session;
     fn stopped(&mut self) -> impl Future<Output = ()> + Send;
+    /// Stop the backend if necessary and wait for all worker resources to retire.
     fn shutdown(self) -> impl Future<Output = io::Result<()>> + Send;
 }
 
@@ -44,9 +45,25 @@ pub trait Listener: Send + 'static {
     fn accept(&mut self) -> impl Future<Output = io::Result<(Self::Stream, SocketAddr)>> + Send;
 }
 
+/// Drop ends ordinary use. The backend may finish accepted writes and drain reads in the background.
 pub trait Stream: ProtocolRead + ProtocolWrite + Send + Sync + Debug + 'static {
     fn local_addr(&self) -> io::Result<SocketAddr>;
     fn peer_addr(&self) -> io::Result<SocketAddr>;
+
+    /// Release without waiting for or scheduling a graceful drain. This does not guarantee a TCP reset.
+    fn abort(self);
+}
+
+/// Errors from TLS preparation, TLS acceptance or transparent TCP forwarding.
+#[derive(Debug, thiserror::Error)]
+pub enum TransferError {
+    /// A delayed error observed while draining accepted protocol writes before switching modes.
+    #[error("pending protocol write failed during handoff: {0}")]
+    Handoff(#[source] io::Error),
+
+    /// Any other failure, including resource reservation, TLS negotiation and forwarding.
+    #[error(transparent)]
+    General(#[from] io::Error),
 }
 
 pub trait Connector: Clone + Send + Sync + 'static {
@@ -64,11 +81,14 @@ pub trait Session: Send + Sync + 'static {
 
     /// Associate the accepted stream with this session before creating outbound connections.
     fn track_downstream(&mut self, stream: &Self::Stream);
+
+    /// Complete pending protocol writes on both streams before taking over their buffers.
     fn transfer(
         &mut self,
         client: Self::Stream,
         target: Self::Stream,
         stats: &mut TransferStats,
-    ) -> impl Future<Output = io::Result<()>> + Send;
+    ) -> impl Future<Output = Result<(), TransferError>> + Send;
+    /// Finalize session accounting and wait for retirement or safe transfer to backend-owned cleanup.
     fn finish(&mut self, stats: &mut TransferStats) -> impl Future<Output = io::Result<()>> + Send;
 }

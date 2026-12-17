@@ -1,12 +1,15 @@
 //! Downstream unbuffered TLS over RIO TCP.
 
-use std::{io, sync::Arc};
+use std::sync::Arc;
 
 use rustls::ServerConfig;
 
-use crate::tcp::tls::{
-    Backend,
-    unbuffered::{self, TlsStream},
+use crate::tcp::{
+    TransferError,
+    tls::{
+        Backend,
+        unbuffered::{self, TlsStream},
+    },
 };
 
 use self::slots::RioBuffers;
@@ -25,11 +28,14 @@ impl Backend for RioTls {
     type Stream = RioStream;
     type Downstream<'a> = TlsStream<'a, RioBuffers<'a>>;
 
-    async fn prepare(stream: &mut Self::Stream) -> io::Result<()> {
+    async fn prepare(stream: &mut Self::Stream) -> Result<(), TransferError> {
         stream.io.prepare_tls(&stream.lease).await
     }
 
-    async fn accept(stream: &mut Self::Stream, config: Arc<ServerConfig>) -> io::Result<(Self::Downstream<'_>, bool)> {
+    async fn accept(
+        stream: &mut Self::Stream,
+        config: Arc<ServerConfig>,
+    ) -> Result<(Self::Downstream<'_>, bool), TransferError> {
         let tls = unbuffered::accept(RioBuffers::new(stream).await?, config).await?;
         let h2 = tls.h2;
         tracing::debug!(h2, "TLS established over RIO");

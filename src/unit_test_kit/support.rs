@@ -1,7 +1,6 @@
 use std::{
     fs,
     io::{self, IoSlice, Write},
-    mem,
     path::Path,
     pin::Pin,
     task::{Context, Poll},
@@ -65,41 +64,37 @@ pub(crate) fn write_config_file(path: &Path, text: &str) {
     }
 }
 
-pub(crate) struct WrittenFrame {
-    pub(crate) bytes: Vec<u8>,
-    pub(crate) writes: Vec<usize>,
-}
-
 /// In-memory protocol peer with a deterministic per-operation byte limit.
 pub(crate) struct ProtocolIo<'a> {
     pub(crate) input: &'a [u8],
-    pub(crate) frames: Vec<WrittenFrame>,
+    pub(crate) output: Vec<u8>,
+    pub(crate) writes: Vec<usize>,
+    pub(crate) written_before_read: Vec<usize>,
     pub(crate) reads: Vec<usize>,
     pub(crate) read_error: Option<io::ErrorKind>,
     pub(crate) write_error: Option<io::ErrorKind>,
     limit: usize,
-    pending: Vec<u8>,
-    writes: Vec<usize>,
 }
 
 impl<'a> ProtocolIo<'a> {
     pub(crate) fn new(input: &'a [u8], limit: usize) -> Self {
         Self {
             input,
-            frames: Vec::new(),
+            output: Vec::new(),
+            writes: Vec::new(),
+            written_before_read: Vec::new(),
             reads: Vec::new(),
             read_error: None,
             write_error: None,
             limit,
-            pending: Vec::new(),
-            writes: Vec::new(),
         }
     }
 }
 
 impl AsyncRead for ProtocolIo<'_> {
     fn poll_read(mut self: Pin<&mut Self>, _cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
-        assert!(self.pending.is_empty(), "protocol read before flushing writes");
+        let written = self.output.len();
+        self.written_before_read.push(written);
         self.reads.push(buf.remaining());
         if let Some(error) = self.read_error.take() {
             return Poll::Ready(Err(error.into()));
@@ -114,15 +109,12 @@ impl AsyncRead for ProtocolIo<'_> {
 impl AsyncWrite for ProtocolIo<'_> {
     fn poll_write(mut self: Pin<&mut Self>, _cx: &mut Context<'_>, bytes: &[u8]) -> Poll<io::Result<usize>> {
         let count = bytes.len().min(self.limit);
-        self.pending.extend_from_slice(&bytes[..count]);
+        self.output.extend_from_slice(&bytes[..count]);
         self.writes.push(1);
         Poll::Ready(Ok(count))
     }
 
-    fn poll_flush(mut self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        let bytes = mem::take(&mut self.pending);
-        let writes = mem::take(&mut self.writes);
-        self.frames.push(WrittenFrame { bytes, writes });
+    fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         Poll::Ready(Ok(()))
     }
 
@@ -140,7 +132,7 @@ impl AsyncWrite for ProtocolIo<'_> {
         }
         let mut bytes = vec![0; self.limit];
         let count = bytes.as_mut_slice().write_vectored(bufs)?;
-        self.pending.extend_from_slice(&bytes[..count]);
+        self.output.extend_from_slice(&bytes[..count]);
         self.writes.push(bufs.len());
         Poll::Ready(Ok(count))
     }

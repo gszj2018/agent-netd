@@ -28,6 +28,77 @@ fn state_with_buffer(capacity: u32) -> (IoState, RegisteredBuffer, Arc<BufferSlo
 }
 
 #[test]
+fn tls_preparation_distinguishes_a_delayed_write_error_from_reservation_exhaustion() {
+    for write_fails in [true, false] {
+        let control = Arc::new(control());
+        let lease = Lease::new(1, control.clone());
+        let (stream, _buffer, _) = state_with_buffer(64);
+        let mut cx = Context::from_waker(Waker::noop());
+        let write = stream.poll_write_vectored(&mut cx, &[IoSlice::new(b"ok")], &control);
+        assert!(matches!(write, Poll::Ready(Ok(2))));
+        let mut prepare = pin!(stream.prepare_tls(&lease));
+        assert!(prepare.as_mut().poll(&mut cx).is_pending());
+        assert_eq!(stream.take_requests().write, Some(2));
+        if write_fails {
+            stream.fail(io::ErrorKind::OutOfMemory.into());
+            assert!(
+                matches!(prepare.poll(&mut cx), Poll::Ready(Err(TransferError::Handoff(e))) if e.kind() == io::ErrorKind::OutOfMemory)
+            );
+            assert!(stream.take_requests().tls.is_none());
+        } else {
+            stream.sent();
+            assert!(prepare.as_mut().poll(&mut cx).is_pending());
+            let Some(TlsRequest::Prepare(result)) = stream.take_requests().tls else {
+                panic!("missing TLS reservation");
+            };
+            result.send(Err(io::ErrorKind::OutOfMemory.into())).unwrap();
+            assert!(
+                matches!(prepare.poll(&mut cx), Poll::Ready(Err(TransferError::General(e))) if e.kind() == io::ErrorKind::OutOfMemory)
+            );
+            let reply = stream.poll_write_vectored(&mut cx, &[IoSlice::new(b"failure")], &control);
+            assert!(matches!(reply, Poll::Ready(Ok(7))));
+        }
+    }
+}
+
+#[test]
+fn tls_requests_wait_for_protocol_completion_before_reserving_or_detaching() {
+    let control = Arc::new(control());
+    let lease = Lease::new(1, control.clone());
+    let (stream, _buffer, slot) = state_with_buffer(64);
+    let mut cx = Context::from_waker(Waker::noop());
+    let write = |cx: &mut Context<'_>| {
+        let result = stream.poll_write_vectored(cx, &[IoSlice::new(b"ok")], &control);
+        assert!(matches!(result, Poll::Ready(Ok(2))));
+    };
+    write(&mut cx);
+    let mut prepare = pin!(stream.prepare_tls(&lease));
+    assert!(prepare.as_mut().poll(&mut cx).is_pending());
+    let requests = stream.take_requests();
+    assert!(requests.tls.is_none());
+    assert_eq!(requests.write, Some(2));
+    stream.sent();
+    assert!(prepare.as_mut().poll(&mut cx).is_pending());
+    let Some(TlsRequest::Prepare(result)) = stream.take_requests().tls else {
+        panic!("missing TLS reservation");
+    };
+    result.send(Ok(())).unwrap();
+    assert!(matches!(prepare.poll(&mut cx), Poll::Ready(Ok(()))));
+
+    write(&mut cx);
+    assert_eq!(stream.take_requests().write, Some(2));
+    let mut activate = pin!(stream.activate_tls(&lease));
+    assert!(activate.as_mut().poll(&mut cx).is_pending());
+    assert!(stream.take_requests().tls.is_none());
+    assert!(Arc::ptr_eq(stream.lock().write_buffer.as_ref().unwrap(), &slot));
+    stream.fail(io::ErrorKind::BrokenPipe.into());
+    assert!(
+        matches!(activate.poll(&mut cx), Poll::Ready(Err(TransferError::Handoff(e))) if e.kind() == io::ErrorKind::BrokenPipe)
+    );
+    assert!(stream.take_requests().tls.is_none());
+}
+
+#[test]
 fn cancelled_preparation_closes_the_lease_even_after_the_worker_replied() {
     let control = Arc::new(control());
     let lease = Lease::new(1, control.clone());
@@ -47,7 +118,7 @@ fn cancelled_preparation_closes_the_lease_even_after_the_worker_replied() {
         result.send(Ok(())).unwrap();
         // Cancel before the ready future observes success.
     }
-    assert!(lease.closed.load(Ordering::Acquire));
+    assert_eq!(lease.close.get(), CloseRequest::Abort);
     assert!(control.wake_pending.load(Ordering::Acquire));
 }
 
@@ -62,7 +133,7 @@ fn cancelled_tls_switch_revokes_the_ordinary_slot_and_drops_the_reply() {
         panic!("missing TLS activation");
     };
     assert!(result.is_closed());
-    assert!(lease.closed.load(Ordering::Acquire));
+    assert_eq!(lease.close.get(), CloseRequest::Abort);
     assert!(Arc::ptr_eq(&write, &slot));
     assert!(matches!(
         stream.poll_chunk(&mut cx, 0..1, &control),
@@ -72,6 +143,34 @@ fn cancelled_tls_switch_revokes_the_ordinary_slot_and_drops_the_reply() {
         stream.poll_write_vectored(&mut cx, &[IoSlice::new(b"!")], &control),
         Poll::Ready(Err(_))
     ));
+}
+
+#[test]
+fn drain_claims_only_unsubmitted_writes_and_releases_unconsumed_input() {
+    let control = control();
+    for submitted in [false, true] {
+        let (state, _write, _) = state_with_buffer(8);
+        let mut read = RegisteredBuffer::new(Api::load().unwrap(), 8).unwrap();
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(state.poll_chunk(&mut cx, 0..4, &control).is_pending());
+        assert_eq!(state.take_requests().read, Some(0..4));
+        state.received(Some((read.share(), 0..4)));
+        assert!(!read.reclaim());
+        assert!(matches!(
+            state.poll_write_vectored(&mut cx, &[IoSlice::new(b"ok")], &control),
+            Poll::Ready(Ok(2))
+        ));
+        if submitted {
+            assert_eq!(state.take_requests().write, Some(2));
+        }
+        assert_eq!(state.begin_drain().unwrap(), (!submitted).then_some(2));
+        assert!(read.reclaim());
+        assert!(matches!(state.poll_chunk(&mut cx, 0..1, &control), Poll::Ready(Err(_))));
+        assert!(matches!(
+            IoState::poll_writable(&mut state.lock(), &mut cx),
+            Poll::Ready(Err(_))
+        ));
+    }
 }
 
 #[test]
@@ -300,6 +399,61 @@ fn completed_read_remains_available_after_failure_and_deregistration() {
         pin!(stream.receive(1, true, &control, |bytes| bytes[0])).poll(&mut cx),
         Poll::Ready(Err(error)) if error.kind() == io::ErrorKind::ConnectionReset
     ));
+}
+
+#[test]
+fn control_reads_progress_while_a_write_is_queued_or_in_flight() {
+    for read_first in [true, false] {
+        let control = control();
+        let (stream, _write, _) = state_with_buffer(8);
+        let mut cx = Context::from_waker(Waker::noop());
+        let send = stream.poll_write_vectored(&mut cx, &[IoSlice::new(b"ok")], &control);
+        assert!(matches!(send, Poll::Ready(Ok(2))));
+        if !read_first {
+            assert_eq!(stream.take_requests().write, Some(2));
+        }
+        let mut read = pin!(stream.receive(1, true, &control, |bytes| bytes[0]));
+        assert!(read.as_mut().poll(&mut cx).is_pending());
+        let requests = stream.take_requests();
+        assert_eq!(requests.read, Some(0..1));
+        assert_eq!(requests.write, read_first.then_some(2));
+        if read_first {
+            stream.received(None);
+            stream.fail(io::ErrorKind::BrokenPipe.into());
+            assert!(matches!(read.poll(&mut cx), Poll::Ready(Err(e)) if e.kind() == io::ErrorKind::UnexpectedEof));
+            let handoff = pin!(stream.prepare_handoff()).poll(&mut cx);
+            assert!(matches!(handoff, Poll::Ready(Err(HandoffFailure(e))) if e.kind() == io::ErrorKind::BrokenPipe));
+        } else {
+            stream.sent();
+            assert!(read.as_mut().poll(&mut cx).is_pending());
+            let mut buffer = RegisteredBuffer::new(Api::load().unwrap(), 8).unwrap();
+            buffer.bytes_mut()[0] = 42;
+            stream.received(Some((buffer.share(), 0..1)));
+            assert!(matches!(read.poll(&mut cx), Poll::Ready(Ok(42))));
+        }
+    }
+}
+
+#[test]
+fn send_failure_wakes_a_silent_control_read_or_precedes_its_first_poll() {
+    for waiting in [false, true] {
+        let control = control();
+        let (stream, _write, _) = state_with_buffer(8);
+        let signal = Arc::new(Signal::default());
+        let waker = Waker::from(signal.clone());
+        let mut cx = Context::from_waker(&waker);
+        let send = stream.poll_write_vectored(&mut cx, &[IoSlice::new(b"reply")], &control);
+        assert!(matches!(send, Poll::Ready(Ok(5))));
+        assert_eq!(stream.take_requests().write, Some(5));
+        let mut read = pin!(stream.receive(1, true, &control, |bytes| bytes[0]));
+        if waiting {
+            assert!(read.as_mut().poll(&mut cx).is_pending());
+            assert_eq!(stream.take_requests().read, Some(0..1));
+        }
+        stream.fail(io::ErrorKind::ConnectionReset.into());
+        assert_eq!(signal.0.load(Ordering::Acquire), waiting);
+        assert!(matches!(read.poll(&mut cx), Poll::Ready(Err(e)) if e.kind() == io::ErrorKind::ConnectionReset));
+    }
 }
 
 #[test]

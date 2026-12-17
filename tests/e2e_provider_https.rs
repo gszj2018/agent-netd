@@ -153,6 +153,8 @@ async fn rio_reserves_both_pairs_before_connect_success_and_recovers_after_press
             let address = first.local_addr().unwrap();
             let mut rejected = server.connect().await;
             support::provider::expect_connect(&mut rejected, "localhost", port, 1).await;
+            rejected.shutdown().await.unwrap();
+            assert_eq!(rejected.read(&mut [0]).await.unwrap(), 0);
             let end = server
                 .wait_for_end(rejected.local_addr().unwrap(), "resource_limit")
                 .await;
@@ -164,13 +166,15 @@ async fn rio_reserves_both_pairs_before_connect_success_and_recovers_after_press
                 .collect();
             assert_eq!(events, ["decision", "end"]);
 
-            // The original tunnel still works. End it with a partial HTTP head, then wait for the RIO drain.
+            // End is not a native retirement barrier. Finish both TCP directions before reusing the small pool.
             let mut tls = connector(&root, &[b"http/1.1"])
                 .connect("localhost".try_into().unwrap(), first)
                 .await
                 .unwrap();
             tls.write_all(b"GET / HTTP/1.1\r\n").await.unwrap();
             tls.shutdown().await.unwrap();
+            let (mut tcp, _) = tls.into_inner();
+            tokio::io::copy(&mut tcp, &mut tokio::io::sink()).await.unwrap();
             server.wait_for_end(address, "http_error").await;
             let mut next = connect(&server, "localhost", port, &root, false).await;
             let address = next.get_ref().0.local_addr().unwrap();

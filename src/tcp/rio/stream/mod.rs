@@ -2,7 +2,6 @@
 
 use std::{
     fmt,
-    future::poll_fn,
     io::{self, IoSlice},
     net::SocketAddr,
     sync::Arc,
@@ -10,7 +9,7 @@ use std::{
 
 use crate::tcp::{ProtocolRead, ProtocolWrite};
 
-use super::control::{Client, Command, Lease, Pending, Scope};
+use super::control::{Client, CloseRequest, Command, Lease, Pending, Scope};
 
 mod state;
 
@@ -54,7 +53,7 @@ impl RioListener {
         self.active = None;
         result.map(|stream| {
             let peer = stream.peer_addr();
-            (stream, peer)
+            (stream.delivered(), peer)
         })
     }
 }
@@ -62,6 +61,7 @@ impl RioListener {
 pub struct RioStream {
     pub(super) lease: Lease,
     scope: Scope,
+    delivered: bool,
     local: SocketAddr,
     peer: SocketAddr,
     pub(super) io: Arc<IoState>,
@@ -72,9 +72,21 @@ impl RioStream {
         Self {
             lease,
             scope,
+            delivered: false,
             local,
             peer,
             io,
+        }
+    }
+
+    pub(super) fn delivered(mut self) -> Self {
+        self.delivered = true;
+        self
+    }
+
+    pub(super) fn release(&self) {
+        if self.delivered && !self.scope.closing() {
+            self.lease.request_close(CloseRequest::Drain);
         }
     }
 
@@ -86,6 +98,12 @@ impl RioStream {
     }
     pub(super) fn peer_addr(&self) -> SocketAddr {
         self.peer
+    }
+}
+
+impl Drop for RioStream {
+    fn drop(&mut self) {
+        self.release();
     }
 }
 
@@ -110,10 +128,6 @@ impl ProtocolWrite for RioStream {
 
     async fn send_segments(&mut self, segments: &mut [IoSlice<'_>]) -> io::Result<()> {
         self.io.send_segments(segments, &self.lease.control).await
-    }
-
-    async fn flush_writes(&mut self) -> io::Result<()> {
-        poll_fn(|cx| self.io.poll_flush(cx)).await
     }
 }
 

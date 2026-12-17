@@ -3,7 +3,7 @@ use super::*;
 use std::time::Duration;
 
 use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt, BufWriter, duplex},
+    io::{AsyncReadExt, AsyncWriteExt, duplex},
     time::timeout,
 };
 
@@ -36,8 +36,7 @@ async fn connects_with_both_methods_and_all_address_types_without_reading_payloa
             timeout(Duration::from_secs(2), async {
                 let target = Destination::parse_endpoint(target).unwrap();
                 let auth = credentials();
-                let (client, mut server) = duplex(1024);
-                let mut client = BufWriter::new(client);
+                let (mut client, mut server) = duplex(1024);
                 let peer = async {
                     let method = if authenticated { 2 } else { 0 };
                     let mut greeting = [0; 3];
@@ -112,14 +111,16 @@ async fn authenticated_handshake_gathers_each_message_and_handles_short_operatio
             b"\x01\x09mock-user\x0dmock-password",
             b"\x05\x01\x00\x03\x0bexample.net\x01\xbb",
         ];
-        assert_eq!(stream.frames.len(), expected.len());
-        for (frame, expected) in stream.frames.iter().zip(expected) {
-            assert_eq!(frame.bytes, expected);
-            assert_eq!(frame.writes.len(), expected.len().div_ceil(limit));
-        }
+        assert_eq!(stream.output, expected.concat());
+        let writes: usize = expected.iter().map(|message| message.len().div_ceil(limit)).sum();
+        assert_eq!(stream.writes.len(), writes);
+        let greeting = expected[0].len();
+        assert_eq!(
+            &stream.written_before_read[..3],
+            &[greeting, greeting + expected[1].len(), stream.output.len()]
+        );
         if limit == 1024 {
-            assert_eq!(stream.frames[1].writes, [4]);
-            assert_eq!(stream.frames[2].writes, [4]);
+            assert_eq!(stream.writes, [1, 4, 4]);
         }
     }
 }
@@ -127,8 +128,7 @@ async fn authenticated_handshake_gathers_each_message_and_handles_short_operatio
 #[tokio::test]
 async fn authenticated_udp_associate_uses_the_same_negotiation_and_reply_framing() {
     timeout(Duration::from_secs(2), async {
-        let (client, mut server) = duplex(1024);
-        let mut client = BufWriter::new(client);
+        let (mut client, mut server) = duplex(1024);
         let auth = credentials();
         let source = Endpoint::from("[::]:0".parse::<std::net::SocketAddr>().unwrap());
         let peer = async {

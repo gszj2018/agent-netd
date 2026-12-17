@@ -1,13 +1,14 @@
 //! Single-owner native connection setup, RIO scheduling and completion processing.
 
 use std::{
-    collections::HashMap,
+    collections::{BTreeSet, HashMap},
     io,
     net::SocketAddr,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
     },
+    time::Instant,
 };
 
 use socket2::{Domain, Socket};
@@ -16,7 +17,9 @@ use windows_sys::Win32::Networking::WinSock::RIORESULT;
 
 use super::{
     super::{
-        control::{Client, Command, Control, Lease, Reply, Ticket, TransferResult, stopped_error},
+        control::{
+            Client, CloseRequest, CloseSignal, Command, Control, Lease, Reply, Ticket, TransferResult, stopped_error,
+        },
         resources::{self, Api, CompletionQueue, Event, NativeRequest, invalid_completion},
         stream::{RioListener, RioStream},
     },
@@ -31,6 +34,41 @@ use super::{
 mod tests;
 
 const CONTROL_BATCH_SIZE: usize = 64;
+const MAX_WAIT_MS: u32 = 1000;
+
+#[derive(Default)]
+struct Deadlines(BTreeSet<(Instant, usize)>);
+
+impl Deadlines {
+    fn update(&mut self, id: usize, before: Option<Instant>, after: Option<Instant>) {
+        if before == after {
+            return;
+        }
+        if let Some(old) = before {
+            assert!(self.0.remove(&(old, id)));
+        }
+        if let Some(new) = after {
+            assert!(self.0.insert((new, id)));
+        }
+    }
+
+    fn wait_ms(&self, now: Instant) -> u32 {
+        let Some(&(deadline, _)) = self.0.first() else {
+            return MAX_WAIT_MS;
+        };
+        let remaining = deadline.saturating_duration_since(now);
+        remaining.as_nanos().div_ceil(1_000_000).min(MAX_WAIT_MS.into()) as u32
+    }
+
+    fn pop_expired(&mut self, now: Instant) -> Option<usize> {
+        let &(deadline, id) = self.0.first()?;
+        if deadline > now {
+            return None;
+        }
+        self.0.pop_first();
+        Some(id)
+    }
+}
 
 struct Batch {
     count: usize,
@@ -62,7 +100,7 @@ fn transfer_run(first: RIORESULT, rest: &[RIORESULT], sockets: [usize; 2]) -> im
 struct Listening {
     socket: Option<Socket>,
     domain: Domain,
-    closed: Arc<AtomicBool>,
+    close: Arc<CloseSignal>,
     pending: Option<usize>,
 }
 
@@ -93,6 +131,7 @@ pub(super) struct Engine {
     listeners: HashMap<usize, Listening>,
     native: HashMap<usize, Native>,
     connections: HashMap<usize, Connection>,
+    deadlines: Deadlines,
     transfers: HashMap<usize, TransferState>,
     transfer_sockets: HashMap<usize, usize>,
     pool: BufferPool,
@@ -121,6 +160,7 @@ impl Engine {
             listeners: HashMap::new(),
             native: HashMap::new(),
             connections: HashMap::new(),
+            deadlines: Deadlines::default(),
             transfers: HashMap::new(),
             transfer_sockets: HashMap::new(),
             pool: BufferPool::new(api, settings),
@@ -160,6 +200,7 @@ impl Engine {
             if self.control.wake_failed.load(Ordering::Acquire) {
                 return Err(io::Error::other("RIO control wakeup failed"));
             }
+            self.expire(Instant::now());
             if self.stopping()
                 && self.listeners.is_empty()
                 && self.native.is_empty()
@@ -172,10 +213,10 @@ impl Engine {
             if !self.queue.armed() && self.pending() {
                 self.queue.arm()?;
             }
-            match self.control.port.wait()? {
+            match self.control.port.wait(self.deadlines.wait_ms(Instant::now()))? {
                 Event::Wake => {
-                    self.control.wake_pending.store(false, Ordering::Release);
-                    self.process_control();
+                    self.control.wake_pending.swap(false, Ordering::AcqRel);
+                    self.process_control()?;
                 }
                 Event::Completion(token) => {
                     self.queue.notified(token)?;
@@ -195,13 +236,30 @@ impl Engine {
         Ok(self.next_id)
     }
 
-    fn process_control(&mut self) {
+    fn expire(&mut self, now: Instant) {
+        while let Some(id) = self.deadlines.pop_expired(now) {
+            let connection = self.connections.get_mut(&id).unwrap();
+            connection.close(io::ErrorKind::TimedOut.into());
+            if connection.finished() {
+                self.retire(id);
+            }
+        }
+    }
+
+    fn retire(&mut self, id: usize) {
+        self.connections
+            .remove(&id)
+            .unwrap()
+            .retire(&mut self.queue, &mut self.pool);
+    }
+
+    fn process_control(&mut self) -> io::Result<()> {
         let stopping = self.stopping();
         if stopping {
             self.commands.close();
         }
         for listener in self.listeners.values_mut() {
-            if stopping || listener.closed.load(Ordering::Acquire) {
+            if stopping || listener.close.get() != CloseRequest::Open {
                 drop(listener.socket.take());
             }
         }
@@ -235,11 +293,9 @@ impl Engine {
         self.listeners
             .retain(|_, listener| listener.socket.is_some() || listener.pending.is_some());
         for connection in self.connections.values_mut() {
-            if stopping || connection.cancelled() {
-                connection.close(stopped_error());
-            } else if let Err(error) = connection.process(&mut self.pool) {
-                connection.close(error);
-            }
+            let before = connection.deadline();
+            connection.drive(stopping, None, &mut self.pool)?;
+            self.deadlines.update(connection.id, before, connection.deadline());
         }
         for session in self.transfers.values_mut() {
             if stopping || session.cancelled() {
@@ -302,6 +358,7 @@ impl Engine {
         if !self.commands.is_empty() {
             self.control.wake();
         }
+        Ok(())
     }
 
     fn bind(&mut self, address: SocketAddr, client: Client) -> io::Result<RioListener> {
@@ -315,7 +372,7 @@ impl Engine {
             Listening {
                 socket: Some(socket),
                 domain: Domain::for_address(address),
-                closed: lease.closed.clone(),
+                close: lease.close.clone(),
                 pending: None,
             },
         );
@@ -405,7 +462,7 @@ impl Engine {
                 }
                 let status = request.complete(state.socket.as_ref(), status);
                 let connected = (|| {
-                    if stopping || result.is_closed() || state.closed.load(Ordering::Acquire) {
+                    if stopping || result.is_closed() || state.close.get() != CloseRequest::Open {
                         return Err(stopped_error());
                     }
                     status?;
@@ -479,10 +536,15 @@ impl Engine {
     ) {
         let ids = streams.each_ref().map(|stream| stream.lease.id);
         assert_ne!(ids[0], ids[1], "RIO transfer requires distinct streams");
-        if ids.iter().any(|id| !self.connections.contains_key(id)) {
+        // A TLS view can relinquish its socket while the borrowed stream facade still exists.
+        // Never move such a connection away from its worker-owned drain deadline.
+        if ids
+            .iter()
+            .any(|id| !self.connections.get(id).is_some_and(Connection::can_transfer))
+        {
             let _ = result.send(Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                "RIO transfer requires two live streams",
+                "RIO transfer requires two live plain streams",
             )));
             return;
         }
@@ -505,6 +567,8 @@ impl Engine {
     }
 
     fn process_completions(&mut self, limit: usize) -> io::Result<Batch> {
+        // A continuously busy CQ may never produce a port timeout.
+        self.expire(Instant::now());
         let count = self.queue.dequeue(&mut self.records[..limit])?;
         let stopping = self.stopping();
         let mut index = 0;
@@ -521,15 +585,11 @@ impl Engine {
             } else {
                 index += 1;
                 let connection = self.connections.get_mut(&id).ok_or_else(invalid_completion)?;
-                if stopping || connection.cancelled() {
-                    connection.close(stopped_error());
-                }
-                connection.completed(completion)?;
+                let before = connection.deadline();
+                connection.drive(stopping, Some(completion), &mut self.pool)?;
+                self.deadlines.update(id, before, connection.deadline());
                 if connection.finished() {
-                    self.connections
-                        .remove(&id)
-                        .unwrap()
-                        .retire(&mut self.queue, &mut self.pool);
+                    self.retire(id);
                 }
             }
         }
@@ -546,10 +606,7 @@ impl Engine {
             .filter_map(|(&id, connection)| connection.finished().then_some(id))
             .collect();
         for id in closed {
-            self.connections
-                .remove(&id)
-                .unwrap()
-                .retire(&mut self.queue, &mut self.pool);
+            self.retire(id);
         }
         let closed: Vec<_> = self
             .transfers

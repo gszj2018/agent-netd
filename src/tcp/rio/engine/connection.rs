@@ -4,10 +4,8 @@ use std::{
     io,
     net::Shutdown,
     ops::Range,
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
+    sync::Arc,
+    time::{Duration, Instant},
 };
 
 use socket2::Socket;
@@ -15,7 +13,7 @@ use windows_sys::Win32::Networking::WinSock::{RIO_RQ, RIORESULT};
 
 use super::{
     super::{
-        control::{Client, Lease, Ticket, stopped_error},
+        control::{Client, CloseRequest, CloseSignal, Lease, Ticket, stopped_error},
         resources::{CompletionQueue, RegisteredBuffer, invalid_completion, local_addr, peer_addr},
         stream::{IoState, Prefix, RioStream, TlsRequest},
         tls::traffic::{Received, Traffic},
@@ -25,6 +23,14 @@ use super::{
 
 const RECEIVE: usize = 1;
 const SEND: usize = 2;
+const WRITE_DRAIN_TIMEOUT: Duration = Duration::from_secs(10);
+const READ_DRAIN_TIMEOUT: Duration = Duration::from_secs(10);
+
+#[derive(Clone, Copy, Debug)]
+enum Drain {
+    Writes(Instant),
+    Reads(Instant),
+}
 
 enum Tls {
     Plain,
@@ -139,7 +145,10 @@ pub(super) struct Connection {
     tls: Tls,
     pub(super) id: usize,
     pub(super) queue: RIO_RQ,
-    closed: Arc<AtomicBool>,
+    close_request: Arc<CloseSignal>,
+    drain: Option<Drain>,
+    read_eof: bool,
+    write_shutdown: bool,
     shared: Arc<IoState>,
     ticket: Option<Ticket>,
 }
@@ -190,19 +199,124 @@ impl Connection {
             tls: Tls::Plain,
             id,
             queue,
-            closed: stream.lease.closed.clone(),
+            close_request: stream.lease.close.clone(),
+            drain: None,
+            read_eof: false,
+            write_shutdown: false,
             shared,
             ticket: Some(ticket),
         };
         Ok((connection, stream))
     }
 
+    fn request(&self) -> CloseRequest {
+        // Observe Scope closure first: a stream released before finish must retain its drain request.
+        let closing = self.ticket.as_ref().is_some_and(|ticket| ticket.scope.closing());
+        match self.close_request.get() {
+            CloseRequest::Open if closing => CloseRequest::Abort,
+            request => request,
+        }
+    }
+
     pub(super) fn cancelled(&self) -> bool {
-        self.closed.load(Ordering::Acquire) || self.ticket.as_ref().unwrap().scope.closing()
+        self.request() != CloseRequest::Open
+    }
+
+    pub(super) fn deadline(&self) -> Option<Instant> {
+        self.drain.map(|drain| match drain {
+            Drain::Writes(deadline) | Drain::Reads(deadline) => deadline,
+        })
+    }
+
+    // Control packets and completion records can arrive in either order. Check the handoff
+    // before publishing received data or starting any more I/O, but always retire the record.
+    pub(super) fn drive(
+        &mut self,
+        stopping: bool,
+        completion: Option<RIORESULT>,
+        pool: &mut BufferPool,
+    ) -> io::Result<()> {
+        if self.socket.is_some() {
+            match self.request() {
+                _ if stopping => self.close(stopped_error()),
+                CloseRequest::Abort => self.close(stopped_error()),
+                CloseRequest::Drain if self.drain.is_none() => {
+                    if let Err(error) = self.begin_drain() {
+                        self.close(error);
+                    }
+                }
+                _ => {}
+            }
+        }
+        if let Some(record) = completion {
+            self.completed(record)?;
+        }
+        if self.socket.is_some() {
+            let result = if self.drain.is_some() {
+                self.drain_io()
+            } else if completion.is_none() {
+                self.process(pool)
+            } else {
+                self.pump_tls()
+            };
+            if let Err(error) = result {
+                self.close(error);
+            }
+        }
+        Ok(())
+    }
+
+    fn begin_drain(&mut self) -> io::Result<()> {
+        let write = self.shared.begin_drain()?;
+        if let Tls::Active(tls) = &self.tls {
+            tls.traffic.begin_drain();
+        }
+        self.drain = Some(Drain::Writes(Instant::now() + WRITE_DRAIN_TIMEOUT));
+        drop(self.ticket.take());
+        if let Some(length) = write {
+            self.send(length)?;
+        }
+        Ok(())
+    }
+
+    fn drain_io(&mut self) -> io::Result<()> {
+        if matches!(self.drain, Some(Drain::Writes(_))) {
+            if self.writing.is_none() {
+                self.pump_tls()?;
+            }
+            if self.writing.is_some() {
+                return Ok(());
+            }
+            if !self.write_shutdown {
+                self.shutdown_write()?;
+                self.write_shutdown = true;
+            }
+            self.drain = Some(Drain::Reads(Instant::now() + READ_DRAIN_TIMEOUT));
+        }
+        if self.read_eof {
+            self.drain = None;
+            drop(self.socket.take());
+        } else if self.reading.is_none() {
+            let buffer = self.read.as_mut().unwrap();
+            if !buffer.reclaim() {
+                return Err(io::Error::other("RIO drain buffer still in use"));
+            }
+            let length = buffer.capacity();
+            let index = match &self.tls {
+                Tls::Active(tls) => tls.read_index,
+                _ => 0,
+            };
+            buffer.submit(self.queue, false, 0, length, RECEIVE + 2 * index, false)?;
+            self.reading = Some(0..length);
+        }
+        Ok(())
     }
 
     pub(super) fn close(&mut self, error: io::Error) {
         if self.socket.take().is_some() {
+            if let Some(phase) = self.drain.take() {
+                tracing::debug!(?phase, kind = ?error.kind(), os_error = error.raw_os_error(), "RIO background close interrupted");
+            }
             if let Tls::Active(tls) = &self.tls {
                 tls.traffic.fail(&error);
             }
@@ -231,10 +345,15 @@ impl Connection {
         Ok(())
     }
 
-    pub(super) fn process(&mut self, pool: &mut BufferPool) -> io::Result<()> {
-        if self.socket.is_none() {
-            return Ok(());
-        }
+    fn send(&mut self, length: u32) -> io::Result<()> {
+        assert!(self.writing.is_none());
+        let buffer = self.write.as_mut().unwrap();
+        buffer.submit(self.queue, true, 0, length, SEND, false)?;
+        self.writing = Some(SendProgress { offset: 0, length });
+        Ok(())
+    }
+
+    fn process(&mut self, pool: &mut BufferPool) -> io::Result<()> {
         let requests = self.shared.take_requests();
         if let Some(request) = requests.tls {
             assert!(!self.pending());
@@ -247,14 +366,12 @@ impl Connection {
             self.reading = Some(range);
         }
         if let Some(length) = requests.write {
-            assert!(self.writing.is_none());
-            let buffer = self.write.as_mut().unwrap();
-            buffer.submit(self.queue, true, 0, length, SEND, false)?;
-            self.writing = Some(SendProgress { offset: 0, length });
+            self.send(length)?;
         }
         if requests.shutdown {
             assert!(self.writing.is_none());
             self.shutdown_write()?;
+            self.write_shutdown = true;
             self.shared.shut_down();
         }
         self.pump_tls()
@@ -288,6 +405,10 @@ impl Connection {
                 if status != 0 {
                     Err(io::Error::from_raw_os_error(status))
                 } else {
+                    self.read_eof = count == 0;
+                    if self.drain.is_some() {
+                        return Ok(());
+                    }
                     if let Tls::Active(tls) = &self.tls {
                         tls.traffic.received((count != 0).then(|| Received {
                             index: read_index,
@@ -317,6 +438,9 @@ impl Connection {
                 } else if count == 0 {
                     Err(io::ErrorKind::WriteZero.into())
                 } else if count == progress.length {
+                    if self.drain.is_some() {
+                        return Ok(());
+                    }
                     let slot = buffer.share();
                     if let Tls::Active(tls) = &self.tls {
                         tls.traffic.sent(write_index, slot);
@@ -345,10 +469,14 @@ impl Connection {
             }
             _ => return Err(invalid_completion()),
         };
-        if let Err(error) = result.and_then(|()| self.pump_tls()) {
+        if let Err(error) = result {
             self.close(error);
         }
         Ok(())
+    }
+
+    pub(super) fn can_transfer(&self) -> bool {
+        self.socket.is_some() && self.drain.is_none() && matches!(self.tls, Tls::Plain)
     }
 
     pub(super) fn prepare_transfer(&mut self) -> io::Result<TransferPrefix> {
@@ -399,7 +527,7 @@ impl Connection {
         drop(self);
         cq.release();
         pool.release(buffers.into_iter().flatten().chain(extra.into_iter().flatten()));
-        // Publish the scope drain only after retiring the connection resources and updating CQ tracking.
+        // Cancelled operations and transfers still own their ticket through physical retirement.
         drop(ticket);
     }
 }

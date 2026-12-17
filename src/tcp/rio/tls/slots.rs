@@ -4,7 +4,7 @@ use std::{
     task::{Context, Poll, Waker, ready},
 };
 
-use crate::tcp::tls::unbuffered::TlsTransport;
+use crate::tcp::{TransferError, tls::unbuffered::TlsTransport};
 
 use super::{
     super::stream::RioStream,
@@ -23,7 +23,7 @@ pub struct RioBuffers<'a> {
 }
 
 impl<'a> RioBuffers<'a> {
-    pub(in crate::tcp::rio) async fn new(stream: &'a mut RioStream) -> io::Result<Self> {
+    pub(in crate::tcp::rio) async fn new(stream: &'a mut RioStream) -> Result<Self, TransferError> {
         let traffic = stream.io.activate_tls(&stream.lease).await?;
         Ok(Self {
             stream,
@@ -54,8 +54,9 @@ impl<'a> RioBuffers<'a> {
 
 impl Drop for RioBuffers<'_> {
     fn drop(&mut self) {
-        // Do not wait for a silent prefetch when the TLS consumer has gone away.
-        self.stream.lease.close();
+        // Relinquish even a partially consumed slot before publishing the handoff.
+        drop(self.input.take());
+        self.stream.release();
     }
 }
 

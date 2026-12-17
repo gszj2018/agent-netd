@@ -104,9 +104,13 @@ impl Worker {
         }
     }
 
-    pub(super) async fn shutdown(mut self) -> io::Result<()> {
+    fn begin_shutdown(&self) {
         self.client.control.stop();
         self.client.connecting.close();
+    }
+
+    pub(super) async fn shutdown(mut self) -> io::Result<()> {
+        self.begin_shutdown();
         self.stopped().await;
         // The worker has finished processing and dropping its engine before signaling done.
         self.thread
@@ -120,8 +124,7 @@ impl Worker {
 impl Drop for Worker {
     fn drop(&mut self) {
         if self.thread.is_some() {
-            self.client.control.stop();
-            self.client.connecting.close();
+            self.begin_shutdown();
         }
     }
 }

@@ -354,6 +354,12 @@ async fn udp_control_events_survive_repeated_datagram_activity() {
                 peer.write_all(&[1]).await.unwrap();
             }
             assert_eq!(peer.read(&mut [0]).await.unwrap(), 0);
+            // Only the upstream path ended. The next datagram must establish a new one.
+            let next = datagram(remote_addr, b"next");
+            client.send_to(&next, relay).await.unwrap();
+            let mut replacement = upstream_handshake(&upstream).await;
+            replacement.write_all(&reply).await.unwrap();
+            assert_eq!(receive(&remote).await.0, next);
             match outcome {
                 "completed" => control.shutdown().await.unwrap(),
                 "invalid_request" => control.write_all(&[1]).await.unwrap(),
@@ -361,6 +367,7 @@ async fn udp_control_events_survive_repeated_datagram_activity() {
             }
             drop(control);
             task.await.unwrap();
+            assert_eq!(replacement.read(&mut [0]).await.unwrap(), 0);
             assert_eq!(fixture.slots.available_permits(), 1);
         }
         let records = fixture.finish().await;
