@@ -668,7 +668,6 @@ impl RegisteredBuffer {
             }
             self.slot = None;
         }
-        memory.descriptor[0].Offset = 0;
         memory.descriptor[0].Length = 0;
         true
     }
@@ -686,17 +685,13 @@ impl RegisteredBuffer {
         &mut self,
         rq: RIO_RQ,
         send: bool,
-        offset: u32,
         length: u32,
         context: usize,
         defer: bool,
     ) -> io::Result<()> {
         assert!(!self.pending, "RIO buffer already has a pending request");
         assert_ne!(length, 0, "RIO request length must be nonzero");
-        assert!(
-            offset.checked_add(length).is_some_and(|end| end <= self.capacity()),
-            "RIO request exceeds buffer capacity"
-        );
+        assert!(length <= self.capacity(), "RIO request exceeds buffer capacity");
         let memory = self.memory.as_mut().unwrap();
         if memory.bytes.is_none() {
             // Reclaim ownership before submitting. No application-side access to the
@@ -704,7 +699,6 @@ impl RegisteredBuffer {
             memory.bytes = Some(self.slot.as_ref().unwrap().lock().take().unwrap());
         }
         let descriptor = &mut memory.descriptor;
-        descriptor[0].Offset = offset;
         descriptor[0].Length = length;
         let operation = if send { self.send } else { self.receive }.unwrap();
         let flags = if defer { RIO_MSG_DEFER } else { 0 };

@@ -29,6 +29,17 @@ mod transfer;
 #[path = "../../../unit_tests/tcp/rio/engine/mod_tests.rs"]
 mod tests;
 
+// Callers validate the completion's upper bound before classifying connection-level failures.
+fn check_send_length(length: u32, count: u32) -> io::Result<()> {
+    if count == 0 {
+        Err(io::ErrorKind::WriteZero.into())
+    } else if count != length {
+        Err(io::Error::other("short RIO send"))
+    } else {
+        Ok(())
+    }
+}
+
 pub(super) struct Worker {
     client: Client,
     done: oneshot::Receiver<()>,

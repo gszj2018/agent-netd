@@ -26,7 +26,7 @@ mod tests;
 
 enum ReadState {
     Idle,
-    Requested(Range<u32>),
+    Requested(u32),
     InFlight,
     Ready {
         buffer: Arc<BufferSlot>,
@@ -115,7 +115,7 @@ pub(in crate::tcp::rio) enum TlsRequest {
 
 pub(in crate::tcp::rio) struct Requests {
     pub(in crate::tcp::rio) tls: Option<TlsRequest>,
-    pub(in crate::tcp::rio) read: Option<Range<u32>>,
+    pub(in crate::tcp::rio) read: Option<u32>,
     pub(in crate::tcp::rio) write: Option<u32>,
     pub(in crate::tcp::rio) shutdown: bool,
 }
@@ -215,7 +215,7 @@ impl IoState {
         decode: impl FnOnce(&[u8]) -> T,
     ) -> io::Result<T> {
         protocol::check_length(length)?;
-        let Some(mut chunk) = poll_fn(|cx| self.poll_chunk(cx, 0..length, control)).await? else {
+        let Some(mut chunk) = poll_fn(|cx| self.poll_chunk(cx, length, control)).await? else {
             return if exact && length != 0 {
                 Err(io::ErrorKind::UnexpectedEof.into())
             } else {
@@ -239,7 +239,7 @@ impl IoState {
             if filled == length {
                 return Ok(decode(&field[..length]));
             }
-            chunk = poll_fn(|cx| self.poll_chunk(cx, 0..length - filled, control))
+            chunk = poll_fn(|cx| self.poll_chunk(cx, length - filled, control))
                 .await?
                 .ok_or(io::ErrorKind::UnexpectedEof)?;
         }
@@ -247,19 +247,14 @@ impl IoState {
 
     // Only the exclusive stream consumer can request another receive. It must
     // finish accessing this chunk synchronously before polling again.
-    fn poll_chunk(
-        &self,
-        cx: &mut Context<'_>,
-        range: Range<usize>,
-        control: &Control,
-    ) -> Poll<io::Result<Option<Chunk>>> {
-        if range.is_empty() {
+    fn poll_chunk(&self, cx: &mut Context<'_>, limit: usize, control: &Control) -> Poll<io::Result<Option<Chunk>>> {
+        if limit == 0 {
             return Poll::Ready(Ok(None));
         }
         let mut state = self.lock();
         match &mut state.read {
             ReadState::Ready { buffer, remaining } => {
-                let length = remaining.len().min(range.len());
+                let length = remaining.len().min(limit);
                 let chunk = Chunk {
                     buffer: buffer.clone(),
                     range: remaining.start..remaining.start + length,
@@ -281,9 +276,7 @@ impl IoState {
         }
         let submit = matches!(state.read, ReadState::Idle);
         if submit {
-            let end = range.end.min(self.buffer_size as usize);
-            assert!(range.start < end, "RIO receive range starts outside the buffer");
-            state.read = ReadState::Requested(range.start as u32..end as u32);
+            state.read = ReadState::Requested(limit.min(self.buffer_size as usize) as u32);
         }
         state.read_waker = Some(cx.waker().clone());
         drop(state);
@@ -448,10 +441,9 @@ impl IoState {
 
     pub(in crate::tcp::rio) fn take_requests(&self) -> Requests {
         let mut state = self.lock();
-        let read = if let ReadState::Requested(range) = &state.read {
-            let range = range.clone();
+        let read = if let ReadState::Requested(length) = state.read {
             state.read = ReadState::InFlight;
-            Some(range)
+            Some(length)
         } else {
             None
         };

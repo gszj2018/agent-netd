@@ -27,6 +27,13 @@ use super::super::{
 
 const BUFFER_SIZE: u32 = 16 * 1024;
 
+#[test]
+fn successful_sends_must_cover_the_submitted_length() {
+    check_send_length(8, 8).unwrap();
+    assert_eq!(check_send_length(8, 0).unwrap_err().kind(), io::ErrorKind::WriteZero);
+    assert_eq!(check_send_length(8, 7).unwrap_err().kind(), io::ErrorKind::Other);
+}
+
 async fn listener_and_worker(slots: u32) -> (RioListener, Worker) {
     let worker = Worker::start(slots, rio_settings(BUFFER_SIZE)).await.unwrap();
     let listener = worker.client().bind("127.0.0.1:0".parse().unwrap()).await.unwrap();

@@ -60,7 +60,7 @@ fn close_and_drain(receives: usize, sends: usize, immediate_prefix: usize) -> io
     let rq = cq.request_queue(&socket, SOCKET_CONTEXT, DEPTH)?;
     cq.arm()?;
     for (index, buffer) in buffers.iter_mut().enumerate() {
-        buffer.submit(rq, index >= receives, 0, LENGTH, index + 1, index >= immediate_prefix)?;
+        buffer.submit(rq, index >= receives, LENGTH, index + 1, index >= immediate_prefix)?;
     }
 
     // Never commit the deferred suffix. Keep the silent peer alive so neither data nor peer EOF can unblock reads.

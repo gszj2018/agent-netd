@@ -6,6 +6,7 @@ use windows_sys::Win32::Networking::WinSock::RIORESULT;
 
 use super::{
     super::resources::{RegisteredBuffer, invalid_completion},
+    check_send_length,
     connection::{Connection, TransferPrefix},
     pool::BufferPool,
 };
@@ -50,13 +51,13 @@ impl Request {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Operation {
     Receive,
-    Send { offset: u32, length: u32 },
+    Send(u32),
 }
 
 #[derive(Clone, Copy)]
 enum Slot {
     Free,
-    Ready { offset: u32, length: u32 },
+    Ready(u32),
     Eof,
     Pending(Operation),
 }
@@ -98,7 +99,7 @@ impl Flow {
 
     fn prefix(&mut self, length: u32) -> usize {
         let slot = self.free.pop().unwrap();
-        self.slots[slot] = Slot::Ready { offset: 0, length };
+        self.slots[slot] = Slot::Ready(length);
         self.ordered.push_back(slot);
         slot
     }
@@ -111,7 +112,7 @@ impl Flow {
             let slot = self.ordered[0];
             match self.slots[slot] {
                 Slot::Pending(Operation::Receive) => break,
-                Slot::Ready { offset, length } => {
+                Slot::Ready(length) => {
                     if self.input == Input::Ended {
                         return Err(io::Error::new(io::ErrorKind::InvalidData, "RIO data after ordered EOF"));
                     }
@@ -120,8 +121,8 @@ impl Flow {
                         && self
                             .ordered
                             .get(1)
-                            .is_some_and(|&next| matches!(self.slots[next], Slot::Ready { .. }));
-                    let operation = Operation::Send { offset, length };
+                            .is_some_and(|&next| matches!(self.slots[next], Slot::Ready(_)));
+                    let operation = Operation::Send(length);
                     submit(slot, operation, defer)?;
                     self.slots[slot] = Slot::Pending(operation);
                     self.sending += 1;
@@ -158,7 +159,7 @@ impl Flow {
         };
         let (send, limit) = match operation {
             Operation::Receive => (false, capacity),
-            Operation::Send { length, .. } => (true, length),
+            Operation::Send(length) => (true, length),
         };
         if request.send != send || (completion.Status == 0 && completion.BytesTransferred > limit) {
             return Err(invalid_completion());
@@ -181,32 +182,17 @@ impl Flow {
                 }
                 self.slots[slot] = Slot::Eof;
             }
-            Operation::Receive => {
-                self.slots[slot] = Slot::Ready {
-                    offset: 0,
-                    length: count,
-                }
+            Operation::Receive => self.slots[slot] = Slot::Ready(count),
+            Operation::Send(length) => {
+                check_send_length(length, count)?;
+                self.free.push(slot);
             }
-            Operation::Send { .. } if count == 0 => return Err(io::ErrorKind::WriteZero.into()),
-            Operation::Send { offset, length } if count < length => {
-                if self.depth > 1 {
-                    // Later sends may already be in the byte stream, even if they completed first.
-                    return Err(io::Error::other("short RIO send with multiple sends enabled"));
-                }
-                // A later receive may already be ready. The unsent suffix must go first.
-                self.slots[slot] = Slot::Ready {
-                    offset: offset + count,
-                    length: length - count,
-                };
-                self.ordered.push_front(slot);
-            }
-            Operation::Send { .. } => self.free.push(slot),
         }
         Ok(())
     }
 
     fn needs_immediate_pump(&self) -> bool {
-        // Never defer short-write recovery, ordered EOF handling, or a low receive window we can refill.
+        // Never defer a depth-one flow, ordered EOF handling, or a low receive window we can refill.
         self.depth == 1 || self.input != Input::Open || (self.receiving <= self.depth / 2 && !self.free.is_empty())
     }
 
@@ -252,15 +238,14 @@ impl Pipeline {
 
     pub(super) fn pump(&mut self, direction: usize, connections: &[Connection; 2]) -> io::Result<()> {
         self.flow.pump(|slot, operation, defer| {
-            let (send, offset, length) = match operation {
-                Operation::Receive => (false, 0, self.capacity),
-                Operation::Send { offset, length } => (true, offset, length),
+            let (send, length) = match operation {
+                Operation::Receive => (false, self.capacity),
+                Operation::Send(length) => (true, length),
             };
             let request = Request { direction, slot, send };
             self.buffers[slot].submit(
                 connections[request.socket()].queue,
                 send,
-                offset,
                 length,
                 request.context(),
                 defer,

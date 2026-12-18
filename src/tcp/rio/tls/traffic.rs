@@ -87,9 +87,8 @@ impl Traffic {
             None
         };
         let write = if can_write { state.queued.pop_front() } else { None };
-        // From take through completion (including submission and short-send retries), the
-        // worker must pump this direction again or fail it. Clear the claim under this same
-        // lock before that next pump so a later publisher cannot miss an idle worker.
+        // Once claimed, the worker must pump this direction again after completion or fail it.
+        // Clear the claim under this lock before that pump so a later publisher cannot miss an idle worker.
         state.read_claimed |= read.is_some();
         state.write_claimed |= write.is_some();
         (read, write)

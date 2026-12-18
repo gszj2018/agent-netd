@@ -171,7 +171,7 @@ async fn udp_control_read_observes_a_late_reply_failure_and_releases_the_associa
             .await;
             if packet.is_empty() {
                 assert_eq!(requests.write, Some(10));
-                assert_eq!(requests.read, Some(0..1));
+                assert_eq!(requests.read, Some(1));
                 assert_eq!(slots.available_permits(), 0);
                 break;
             }
@@ -179,8 +179,7 @@ async fn udp_control_read_observes_a_late_reply_failure_and_releases_the_associa
                 assert_eq!(length, 2);
                 io.sent();
             }
-            let range = requests.read.unwrap();
-            let (field, rest) = packet.split_at(range.len());
+            let (field, rest) = packet.split_at(requests.read.unwrap() as usize);
             packet = rest;
             let mut input = RegisteredBuffer::new(Api::load().unwrap(), 64).unwrap();
             input.bytes_mut()[..field.len()].copy_from_slice(field);
@@ -219,7 +218,7 @@ async fn terminal_reply_hands_off_before_end_and_late_failure_does_not_rewrite_t
             let mut session = pin!(serve(client, stream, config.clone(), audit, stop, slots));
             let mut cx = Context::from_waker(Waker::noop());
             assert!(session.as_mut().poll(&mut cx).is_pending());
-            assert_eq!(io.take_requests().read, Some(0..2));
+            assert_eq!(io.take_requests().read, Some(2));
             let mut input = RegisteredBuffer::new(Api::load().unwrap(), 64).unwrap();
             input.bytes_mut()[..2].copy_from_slice(&[5, 0]);
             io.received(Some((input.share(), 0..2)));

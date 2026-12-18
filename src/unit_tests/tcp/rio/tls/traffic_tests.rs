@@ -34,7 +34,7 @@ fn with_borrowed_prefix(writes: [Arc<BufferSlot>; 2]) -> Traffic {
 }
 
 #[test]
-fn a_second_write_can_queue_but_not_overtake_a_short_send_or_satisfy_flush() {
+fn a_second_write_can_queue_but_not_overtake_an_in_flight_send_or_satisfy_flush() {
     let mut buffers = [buffer(), buffer()];
     let slots = buffers.each_mut().map(RegisteredBuffer::share);
     let traffic = Traffic::new(Prefix::Empty, slots.clone());

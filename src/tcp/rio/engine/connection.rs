@@ -18,6 +18,7 @@ use super::{
         stream::{IoState, Prefix, RioStream, TlsRequest},
         tls::traffic::{Received, Traffic},
     },
+    check_send_length,
     pool::{BufferPool, resource_shortage},
 };
 
@@ -83,8 +84,8 @@ impl Tls {
     }
 }
 
-// The active buffers stay in Connection, sharing the ordinary completion and
-// short-send path. Only switch a direction after its previous request retired.
+// The active buffers stay in Connection and share the ordinary completion path.
+// Only switch a direction after its previous request retired.
 struct DoubleBuffers {
     traffic: Arc<Traffic>,
     read: RegisteredBuffer,
@@ -99,8 +100,8 @@ impl DoubleBuffers {
         queue: RIO_RQ,
         read: &mut RegisteredBuffer,
         write: &mut RegisteredBuffer,
-        reading: &mut Option<Range<u32>>,
-        writing: &mut Option<SendProgress>,
+        reading: &mut Option<u32>,
+        writing: &mut Option<u32>,
     ) -> io::Result<()> {
         let (receive, send) = self.traffic.take(reading.is_none(), writing.is_none());
         if let Some(index) = receive {
@@ -109,16 +110,16 @@ impl DoubleBuffers {
                 self.read_index = index;
             }
             let length = read.capacity().min(u16::MAX.into());
-            read.submit(queue, false, 0, length, RECEIVE + 2 * index, false)?;
-            *reading = Some(0..length);
+            read.submit(queue, false, length, RECEIVE + 2 * index, false)?;
+            *reading = Some(length);
         }
         if let Some((index, length)) = send {
             if index != self.write_index {
                 std::mem::swap(write, &mut self.write);
                 self.write_index = index;
             }
-            write.submit(queue, true, 0, length, SEND + 2 * index, false)?;
-            *writing = Some(SendProgress { offset: 0, length });
+            write.submit(queue, true, length, SEND + 2 * index, false)?;
+            *writing = Some(length);
         }
         Ok(())
     }
@@ -130,18 +131,13 @@ pub(super) enum TransferPrefix {
     Eof,
 }
 
-struct SendProgress {
-    offset: u32,
-    length: u32,
-}
-
 pub(super) struct Connection {
     // Close the socket before dropping any potentially in-flight registered memory.
     socket: Option<Socket>,
     read: Option<RegisteredBuffer>,
     write: Option<RegisteredBuffer>,
-    reading: Option<Range<u32>>,
-    writing: Option<SendProgress>,
+    reading: Option<u32>,
+    writing: Option<u32>,
     tls: Tls,
     pub(super) id: usize,
     pub(super) queue: RIO_RQ,
@@ -306,8 +302,8 @@ impl Connection {
                 Tls::Active(tls) => tls.read_index,
                 _ => 0,
             };
-            buffer.submit(self.queue, false, 0, length, RECEIVE + 2 * index, false)?;
-            self.reading = Some(0..length);
+            buffer.submit(self.queue, false, length, RECEIVE + 2 * index, false)?;
+            self.reading = Some(length);
         }
         Ok(())
     }
@@ -348,8 +344,8 @@ impl Connection {
     fn send(&mut self, length: u32) -> io::Result<()> {
         assert!(self.writing.is_none());
         let buffer = self.write.as_mut().unwrap();
-        buffer.submit(self.queue, true, 0, length, SEND, false)?;
-        self.writing = Some(SendProgress { offset: 0, length });
+        buffer.submit(self.queue, true, length, SEND, false)?;
+        self.writing = Some(length);
         Ok(())
     }
 
@@ -359,11 +355,11 @@ impl Connection {
             assert!(!self.pending());
             self.tls.handle(request, pool)?;
         }
-        if let Some(range) = requests.read {
+        if let Some(length) = requests.read {
             assert!(self.reading.is_none());
             let buffer = self.read.as_mut().unwrap();
-            buffer.submit(self.queue, false, range.start, range.end - range.start, RECEIVE, false)?;
-            self.reading = Some(range);
+            buffer.submit(self.queue, false, length, RECEIVE, false)?;
+            self.reading = Some(length);
         }
         if let Some(length) = requests.write {
             self.send(length)?;
@@ -393,10 +389,10 @@ impl Connection {
         };
         let result = match completion.RequestContext {
             value if value == (RECEIVE + 2 * read_index) as u64 => {
-                let range = self.reading.take().ok_or_else(invalid_completion)?;
+                let length = self.reading.take().ok_or_else(invalid_completion)?;
                 let buffer = self.read.as_mut().unwrap();
                 buffer.complete();
-                if status == 0 && count > range.end - range.start {
+                if status == 0 && count > length {
                     return Err(invalid_completion());
                 }
                 if self.socket.is_none() {
@@ -416,18 +412,17 @@ impl Connection {
                             range: 0..count as usize,
                         }));
                     } else {
-                        let start = range.start as usize;
-                        let data = (count != 0).then(|| (buffer.share(), start..start + count as usize));
+                        let data = (count != 0).then(|| (buffer.share(), 0..count as usize));
                         self.shared.received(data);
                     }
                     Ok(())
                 }
             }
             value if value == (SEND + 2 * write_index) as u64 => {
-                let progress = self.writing.take().ok_or_else(invalid_completion)?;
+                let length = self.writing.take().ok_or_else(invalid_completion)?;
                 let buffer = self.write.as_mut().unwrap();
                 buffer.complete();
-                if status == 0 && count > progress.length {
+                if status == 0 && count > length {
                     return Err(invalid_completion());
                 }
                 if self.socket.is_none() {
@@ -435,36 +430,18 @@ impl Connection {
                 }
                 if status != 0 {
                     Err(io::Error::from_raw_os_error(status))
-                } else if count == 0 {
-                    Err(io::ErrorKind::WriteZero.into())
-                } else if count == progress.length {
-                    if self.drain.is_some() {
-                        return Ok(());
-                    }
-                    let slot = buffer.share();
-                    if let Tls::Active(tls) = &self.tls {
-                        tls.traffic.sent(write_index, slot);
-                    } else {
-                        self.shared.sent();
-                    }
-                    Ok(())
                 } else {
-                    let progress = SendProgress {
-                        offset: progress.offset + count,
-                        length: progress.length - count,
-                    };
-                    buffer
-                        .submit(
-                            self.queue,
-                            true,
-                            progress.offset,
-                            progress.length,
-                            SEND + 2 * write_index,
-                            false,
-                        )
-                        .map(|()| {
-                            self.writing = Some(progress);
-                        })
+                    check_send_length(length, count).map(|()| {
+                        if self.drain.is_some() {
+                            return;
+                        }
+                        let slot = buffer.share();
+                        if let Tls::Active(tls) = &self.tls {
+                            tls.traffic.sent(write_index, slot);
+                        } else {
+                            self.shared.sent();
+                        }
+                    })
                 }
             }
             _ => return Err(invalid_completion()),
