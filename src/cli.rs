@@ -6,7 +6,7 @@ use crate::{
     app,
     benchmark::{self, Mode},
     config::load_config,
-    destination::Destination,
+    destination::{Destination, DomainName},
     diagnostics,
     error::{Error, Result},
     rpc::{self, RpcEndpoint},
@@ -51,6 +51,26 @@ enum Command {
         listen: SocketAddr,
         #[command(flatten)]
         options: BenchmarkOptions,
+    },
+    /// Serve a generated file at /benchmark.bin over HTTPS.
+    BenchHttpsServer {
+        #[arg(long, value_name = "ADDRESS")]
+        listen: SocketAddr,
+        /// DNS name for the server certificate and curl example.
+        #[arg(long, value_parser = DomainName::parse)]
+        domain: DomainName,
+        /// Download size in bytes (1 byte to 16 GiB, inclusive).
+        #[arg(long, value_name = "BYTES", value_parser = clap::value_parser!(u64).range(1..=17_179_869_184))]
+        size: u64,
+        /// Write the temporary CA certificate as PEM, overwriting the specified file.
+        #[arg(long, value_name = "PATH")]
+        ca_cert: Option<PathBuf>,
+        /// Offer HTTP/2 in addition to HTTP/1.1.
+        #[arg(long)]
+        h2: bool,
+        /// Enable platform optimizations (RIO on Windows, no effect on other platforms).
+        #[arg(long)]
+        optimize: bool,
     },
     /// Connect to a TCP benchmark server directly or via SOCKS5 and verify incoming data.
     BenchClient {
@@ -141,6 +161,14 @@ impl Cli {
     fn execute(self) -> Result<()> {
         match self.command {
             Command::BenchServer { listen, options } => benchmark::run(Mode::Server(listen), options.send),
+            Command::BenchHttpsServer {
+                listen,
+                domain,
+                size,
+                ca_cert,
+                h2,
+                optimize,
+            } => benchmark::https::run(listen, domain, size, ca_cert.as_deref(), h2, optimize),
             Command::BenchClient {
                 target,
                 socks5,

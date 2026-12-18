@@ -9,7 +9,7 @@ use hyper::rt::Executor;
 use tokio::task::JoinSet;
 
 #[derive(Clone)]
-pub(super) struct SessionExecutor(Weak<Mutex<Option<JoinSet<()>>>>);
+pub(crate) struct SessionExecutor(Weak<Mutex<Option<JoinSet<()>>>>);
 
 impl<F> Executor<F> for SessionExecutor
 where
@@ -29,18 +29,18 @@ where
     }
 }
 
-pub(super) struct Tasks(Arc<Mutex<Option<JoinSet<()>>>>);
+pub(crate) struct Tasks(Arc<Mutex<Option<JoinSet<()>>>>);
 
 impl Tasks {
-    pub(super) fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self(Arc::new(Mutex::new(Some(JoinSet::new()))))
     }
 
-    pub(super) fn executor(&self) -> SessionExecutor {
+    pub(crate) fn executor(&self) -> SessionExecutor {
         SessionExecutor(Arc::downgrade(&self.0))
     }
 
-    pub(super) async fn shutdown(self) {
+    pub(crate) async fn shutdown(self) {
         // Retire the executor before awaiting task cancellation. No task may
         // spawn another connection after the set has been retired.
         let mut tasks = self.0.lock().unwrap().take().unwrap();

@@ -6,13 +6,16 @@ mod tests;
 
 const PERIOD: usize = 64 * 1024;
 
+pub(super) fn cycle() -> Vec<u8> {
+    (0..(PERIOD / 4) as u32).flat_map(u32::to_le_bytes).collect()
+}
+
 pub(super) struct Pattern(Vec<u8>);
 
 impl Pattern {
     pub(super) fn new(max_block: usize) -> Self {
-        let cycle: Vec<_> = (0..(PERIOD / 4) as u32).flat_map(u32::to_le_bytes).collect();
         // One extra period lets even an unaligned block borrow a single contiguous slice.
-        Self(cycle.repeat(max_block.div_ceil(PERIOD) + 1))
+        Self(cycle().repeat(max_block.div_ceil(PERIOD) + 1))
     }
 
     pub(super) fn block(&self, offset: u64, length: usize) -> &[u8] {

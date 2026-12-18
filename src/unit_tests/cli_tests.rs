@@ -109,6 +109,68 @@ fn benchmark_endpoints_and_send_sizes() {
 }
 
 #[test]
+fn https_benchmark_requires_a_domain_address_and_bounded_file_size() {
+    let args = [
+        "agent-netd",
+        "bench-https-server",
+        "--listen",
+        "[::1]:0",
+        "--domain",
+        "Bench.test.",
+        "--size",
+        "1",
+    ];
+    let Command::BenchHttpsServer {
+        listen,
+        domain,
+        size,
+        ca_cert,
+        h2,
+        optimize,
+    } = Cli::try_parse_from(args).unwrap().command
+    else {
+        panic!("expected HTTPS benchmark server");
+    };
+    assert_eq!(listen, "[::1]:0".parse().unwrap());
+    assert_eq!(domain.as_str(), "bench.test");
+    assert_eq!(size, 1);
+    assert!(ca_cert.is_none() && !h2 && !optimize);
+
+    let options = ["17179869184", "--ca-cert", "ca.pem", "--h2", "--optimize"];
+    let cli = Cli::try_parse_from(args[..7].iter().copied().chain(options)).unwrap();
+    let Command::BenchHttpsServer {
+        size,
+        ca_cert,
+        h2,
+        optimize,
+        ..
+    } = cli.command
+    else {
+        panic!("expected HTTPS benchmark server");
+    };
+    assert_eq!(size, 16_u64 << 30);
+    assert_eq!(ca_cert, Some(PathBuf::from("ca.pem")));
+    assert!(h2 && optimize);
+    for index in [2, 4, 6] {
+        let mut missing = args.to_vec();
+        missing.drain(index..index + 2);
+        assert!(Cli::try_parse_from(missing).is_err());
+    }
+    for (index, value) in [
+        (3, "127.0.0.1"),
+        (5, "127.0.0.1"),
+        (5, "*.test"),
+        (7, "0"),
+        (7, "17179869185"),
+        (7, "18446744073709551616"),
+    ] {
+        let mut invalid = args;
+        invalid[index] = value;
+        assert!(Cli::try_parse_from(invalid).is_err(), "{invalid:?}");
+    }
+}
+
+#[test]
 fn rpc_modes_and_required_reload_endpoint() {
     let cli = Cli::try_parse_from(["agent-netd", "serve", "--config", "config.yaml"]).unwrap();
     let Command::Serve { rpc, rpc_systemd, .. } = cli.command else {

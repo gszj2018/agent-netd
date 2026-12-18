@@ -1,77 +1,22 @@
-use std::{
-    fs::{self, File},
-    net::SocketAddr,
-    path::PathBuf,
-    process::{Child, Command, ExitStatus, Stdio},
-    time::Duration,
-};
+use std::{fs, net::SocketAddr, time::Duration};
 
-use tempfile::TempDir;
+use support::benchmark::Benchmark;
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream},
     time::{sleep, timeout},
 };
 
-struct Benchmark {
-    child: Child,
-    stdout: PathBuf,
-    stderr: PathBuf,
-    _root: TempDir,
-}
+mod support;
 
-impl Benchmark {
-    fn start(args: &[&str]) -> Self {
-        let root = tempfile::tempdir().unwrap();
-        let stdout = root.path().join("stdout");
-        let stderr = root.path().join("stderr");
-        let child = Command::new(env!("CARGO_BIN_EXE_agent-netd"))
-            .current_dir(root.path())
-            .args(args)
-            .stdin(Stdio::null())
-            .stdout(File::create(&stdout).unwrap())
-            .stderr(File::create(&stderr).unwrap())
-            .spawn()
-            .unwrap();
-        Self {
-            child,
-            stdout,
-            stderr,
-            _root: root,
+async fn address(server: &mut Benchmark) -> SocketAddr {
+    loop {
+        let text = server.diagnostics();
+        assert!(server.child.try_wait().unwrap().is_none(), "server exited: {text}");
+        if let Some(address) = text.strip_prefix("Listening on ").and_then(|s| s.strip_suffix('\n')) {
+            return address.parse().unwrap();
         }
-    }
-
-    fn diagnostics(&self) -> String {
-        fs::read_to_string(&self.stderr).unwrap()
-    }
-
-    async fn address(&mut self) -> SocketAddr {
-        loop {
-            let text = self.diagnostics();
-            assert!(self.child.try_wait().unwrap().is_none(), "server exited: {text}");
-            if let Some(address) = text.strip_prefix("Listening on ").and_then(|s| s.strip_suffix('\n')) {
-                return address.parse().unwrap();
-            }
-            sleep(Duration::from_millis(10)).await;
-        }
-    }
-
-    async fn wait(&mut self) -> ExitStatus {
-        loop {
-            if let Some(status) = self.child.try_wait().unwrap() {
-                return status;
-            }
-            sleep(Duration::from_millis(10)).await;
-        }
-    }
-}
-
-impl Drop for Benchmark {
-    fn drop(&mut self) {
-        if !matches!(self.child.try_wait(), Ok(Some(_))) {
-            let _ = self.child.kill();
-            let _ = self.child.wait();
-        }
+        sleep(Duration::from_millis(10)).await;
     }
 }
 
@@ -85,7 +30,7 @@ async fn check_stream(stream: &mut TcpStream) {
 
 async fn server_sessions() {
     let mut server = Benchmark::start(&["bench-server", "--listen", "127.0.0.1:0", "--send", "257"]);
-    let address = server.address().await;
+    let address = address(&mut server).await;
     assert!(address.ip().is_loopback());
     let mut stream = TcpStream::connect(address).await.unwrap();
     check_stream(&mut stream).await;

@@ -1,4 +1,4 @@
-//! Standalone TCP throughput measurements using Tokio sockets only.
+//! Standalone TCP throughput tools and HTTPS download server.
 
 use std::{io, net::SocketAddr, num::NonZeroUsize};
 
@@ -17,6 +17,7 @@ use crate::{
 
 use self::session::Benchmark;
 
+pub(crate) mod https;
 mod pattern;
 mod session;
 mod socks5;

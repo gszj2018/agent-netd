@@ -10,7 +10,7 @@ use crate::error::{Error, Result};
 mod body;
 pub mod ca;
 mod connector;
-mod executor;
+pub(crate) mod executor;
 mod http;
 pub(crate) mod session;
 
