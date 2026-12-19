@@ -105,14 +105,37 @@ fn strict_schema_and_bounds() {
 }
 
 #[test]
-fn optimization_configuration_validates_and_preserves_values() {
-    for enabled in [true, false] {
+fn io_optimizations_are_selected_for_the_current_platform() {
+    let linux = cfg!(target_os = "linux");
+    let windows = cfg!(windows);
+    for (features, expected) in [
+        (None, false),
+        (Some("[]"), false),
+        (Some("[splice]"), linux),
+        (Some("[rio]"), windows),
+        (Some("[splice, rio]"), linux || windows),
+        (Some("[rio, splice, rio]"), linux || windows),
+    ] {
         let mut main = sample_config();
-        main["optimize"]["io"]["enabled"] = enabled.into();
+        let io = &mut main["optimize"]["io"];
+        if let Some(features) = features {
+            io["enabled"] = yaml_serde::from_str(features).unwrap();
+        } else {
+            io.as_mapping_mut().unwrap().remove("enabled");
+        }
+        let config = compile_config(&main, &sample_policy(), EMPTY_CREDENTIALS).unwrap();
+        assert_eq!(config.static_config.optimize.io.enabled, expected, "{features:?}");
+    }
+}
+
+#[test]
+fn optimization_configuration_validates_and_preserves_buffer_size() {
+    for features in ["[]", "[splice, rio]"] {
+        let mut main = sample_config();
+        main["optimize"]["io"]["enabled"] = yaml_serde::from_str(features).unwrap();
         for buffer_size in [1u32, 65536, i32::MAX as u32] {
             main["optimize"]["io"]["buffer_size"] = buffer_size.into();
             let config = compile_config(&main, &sample_policy(), EMPTY_CREDENTIALS).unwrap();
-            assert_eq!(config.static_config.optimize.io.enabled, enabled);
             assert_eq!(config.static_config.optimize.io.buffer_size, buffer_size);
         }
         for buffer_size in [0u32, i32::MAX as u32 + 1] {
@@ -123,20 +146,25 @@ fn optimization_configuration_validates_and_preserves_values() {
 }
 
 #[test]
-fn rio_mapping_is_required_only_for_enabled_windows_optimization() {
-    for enabled in [false, true] {
-        for absent_as_null in [false, true] {
-            let mut main = sample_config();
-            let io = &mut main["optimize"]["io"];
-            io["enabled"] = enabled.into();
-            if absent_as_null {
-                io["rio"] = Value::Null;
-            } else {
-                io.as_mapping_mut().unwrap().remove("rio");
-            }
-            let result = compile_config(&main, &sample_policy(), EMPTY_CREDENTIALS);
-            assert_eq!(result.is_err(), cfg!(windows) && enabled);
-        }
+fn rio_settings_are_required_and_validated_only_when_rio_is_active() {
+    for (features, rio) in [
+        ("[]", false),
+        ("[splice]", false),
+        ("[rio]", true),
+        ("[splice, rio]", true),
+    ] {
+        let mut main = sample_config();
+        main["optimize"]["io"]["enabled"] = yaml_serde::from_str(features).unwrap();
+        let check = |main: &Value| {
+            let result = compile_config(main, &sample_policy(), EMPTY_CREDENTIALS);
+            assert_eq!(result.is_err(), cfg!(windows) && rio, "{features}");
+        };
+        main["optimize"]["io"]["rio"]["depth"] = 0.into();
+        check(&main);
+        main["optimize"]["io"]["rio"] = Value::Null;
+        check(&main);
+        main["optimize"]["io"].as_mapping_mut().unwrap().remove("rio");
+        check(&main);
     }
 }
 

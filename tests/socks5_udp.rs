@@ -25,7 +25,7 @@ use yaml_serde::Value as Yaml;
 use agent_netd::tcp::RioService as TestService;
 #[cfg(not(windows))]
 use agent_netd::tcp::TokioService as TestService;
-use support::config::{path_value, sample_config, sample_policy, yaml_text};
+use support::config::{path_value, sample_config, sample_policy, set_io_optimizations, yaml_text};
 
 mod support;
 
@@ -320,7 +320,7 @@ async fn udp_control_events_survive_repeated_datagram_activity() {
         let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let remote = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let mut fixture = Fixture::<S>::new("127.0.0.1:0", |main, policy| {
-            main["optimize"]["io"]["enabled"] = optimize.into();
+            set_io_optimizations(main, optimize);
             policy["upstream"]["socks"] = upstream.local_addr().unwrap().to_string().into();
             policy["upstream"]["exclude"] = Yaml::Sequence(Vec::new());
         })

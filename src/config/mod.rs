@@ -186,7 +186,7 @@ fn build_static_config(raw: ConfigFile) -> Result<StaticConfig> {
         return Err(Error::Config("server.listen port must be nonzero"));
     }
     raw.limits.check()?;
-    raw.optimize.check(raw.limits.max_connections)?;
+    let optimize = platform::compile_optimization(raw.optimize, raw.limits.max_connections)?;
     Ok(StaticConfig {
         listen: raw.server.listen,
         policy_file: raw.policy.file,
@@ -200,7 +200,7 @@ fn build_static_config(raw: ConfigFile) -> Result<StaticConfig> {
         },
         logging: raw.logging,
         limits: raw.limits,
-        optimize: raw.optimize,
+        optimize,
     })
 }
 

@@ -29,7 +29,7 @@ use tokio::{
 use tokio_rustls::client::TlsStream;
 
 use support::{
-    config::{path_value, yaml_text},
+    config::{path_value, set_io_optimizations, yaml_text},
     e2e::run_cli,
     provider::{connect_tls, connector, root_ca, tls_endpoint, tunnel, write_file},
     socks5::Server,
@@ -137,7 +137,7 @@ async fn rio_reserves_both_pairs_before_connect_success_and_recovers_after_press
         let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = upstream.local_addr().unwrap().port();
         let server = Server::start(&root, |main, policy| {
-            main["optimize"]["io"]["enabled"] = true.into();
+            main["optimize"]["io"]["enabled"] = yaml_serde::from_str("[rio]").unwrap();
             main["optimize"]["io"]["rio"]["max_buffers"] = 6.into();
             main["optimize"]["io"]["rio"]["low_watermark"] = 6.into();
             main["provider_auth"]["ca"]["cert_file"] = path_value(&root.join("downstream.crt"));
@@ -474,7 +474,7 @@ async fn provider_https_service() {
                 &root,
                 |main, policy| {
                     drop(rpc_reservation);
-                    main["optimize"]["io"]["enabled"] = optimize.into();
+                    set_io_optimizations(main, optimize);
                     main["provider_auth"]["h2"] = true.into();
                     if limited {
                         // Two active TLS downstreams consume all eight blocks, even below the watermark.

@@ -51,7 +51,6 @@ fn requires_all_non_optional_config_fields() {
             &["limits", "max_http_header_bytes"],
             &["optimize"],
             &["optimize", "io"],
-            &["optimize", "io", "enabled"],
             &["optimize", "io", "buffer_size"],
         ],
     );
@@ -122,18 +121,20 @@ fn rejects_invalid_logging_values() {
 #[test]
 fn rejects_invalid_optimization_values() {
     for invalid in [
-        "io: {enabled: invalid, buffer_size: 65536}",
-        "io: {enabled: true, buffer_size: invalid}",
-        "io: {enabled: true, buffer_size: -1}",
-        "io: {enabled: false}",
-        "io: {enabled: false, buffer_size: null}",
-        "io: {enabled: true, buffer_size: 65536, rio: invalid}",
-        "io: {enabled: true, buffer_size: 65536, unknown: 1}",
-        "io: {enabled: true, buffer_size: 65536}\nunknown: false",
-        "io: {enabled: true, enabled: false, buffer_size: 65536}",
+        "io: {enabled: splice, buffer_size: 65536}",
+        "io: {enabled: true, buffer_size: 65536}",
+        "io: {enabled: false, buffer_size: 65536}",
+        "io: {enabled: [splice, invalid], buffer_size: 65536}",
+        "io: {buffer_size: invalid}",
+        "io: {buffer_size: -1}",
+        "io: {buffer_size: null}",
+        "io: {buffer_size: 65536, rio: invalid}",
+        "io: {buffer_size: 65536, unknown: 1}",
+        "io: {buffer_size: 65536}\nunknown: false",
+        "io: {enabled: [splice], enabled: [rio], buffer_size: 65536}",
     ] {
         assert!(matches!(
-            parse::<OptimizeConfig>(invalid, FileRole::MainConfig),
+            parse::<Optimize>(invalid, FileRole::MainConfig),
             Err(Error::Yaml { .. })
         ));
     }

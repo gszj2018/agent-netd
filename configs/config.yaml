@@ -38,20 +38,21 @@ limits:
 
 optimize:
   io:
-    # Enable platform-specific I/O optimizations (Linux splice, Windows RIO).
-    enabled: true
+    # Enabled platform-specific I/O optimizations ("splice" on Linux, "rio" on Windows).
+    # Options for other platforms are ignored.
+    enabled: [splice]
     # Capacity in bytes per buffer.
     buffer_size: 262144
-    # Windows Registered I/O.
+    # Windows Registered I/O. Add "rio" to "enabled" to use the RIO TCP implementation.
     rio:
       # Shared completion queue slots.
-      queue_size: 131072
+      queue_size: 65536
       # Maximum registered buffers shared by all connections.
-      max_buffers: 16384
+      max_buffers: 8192
       # Use depth 1 for new transfers below this many available buffers.
       low_watermark: 1024
       # Maximum outstanding requests per socket, separately for receives and sends.
-      depth: 64
+      depth: 32
       # Maximum completion records per dequeue.
       batch_size: 64
       # Maximum completion records per notification.

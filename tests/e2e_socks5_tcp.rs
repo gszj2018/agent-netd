@@ -6,7 +6,10 @@ use tokio::{
     time::timeout,
 };
 
-use support::{config::path_value, socks5::Server};
+use support::{
+    config::{path_value, set_io_optimizations},
+    socks5::Server,
+};
 
 mod support;
 
@@ -328,7 +331,7 @@ async fn verify_disabled_access_log() {
     let root = temp.path().canonicalize().unwrap();
     let server = Server::start(&root, |main, _| {
         main["logging"]["access"]["enabled"] = false.into();
-        main["optimize"]["io"]["enabled"] = false.into();
+        set_io_optimizations(main, false);
     })
     .await;
     #[cfg(unix)]

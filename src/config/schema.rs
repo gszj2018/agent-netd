@@ -1,4 +1,8 @@
-use std::{collections::HashMap, net::SocketAddr, path::PathBuf};
+use std::{
+    collections::{HashMap, HashSet},
+    net::SocketAddr,
+    path::PathBuf,
+};
 
 use serde::Deserialize;
 
@@ -9,7 +13,7 @@ use crate::{
 
 use super::{
     check_absolute_path,
-    runtime::{CaConfig, Limits, LoggingConfig, OptimizeConfig},
+    runtime::{CaConfig, Limits, LoggingConfig, RioConfig},
 };
 
 #[cfg(test)]
@@ -26,7 +30,7 @@ pub(super) struct ConfigFile {
     pub(super) secrets: Option<FileReference>,
     pub(super) logging: LoggingConfig,
     pub(super) limits: Limits,
-    pub(super) optimize: OptimizeConfig,
+    pub(super) optimize: Optimize,
 }
 
 impl ConfigFile {
@@ -50,6 +54,28 @@ impl ConfigFile {
 #[serde(deny_unknown_fields)]
 pub(super) struct Server {
     pub(super) listen: SocketAddr,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Optimize {
+    pub(super) io: IoOptimize,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct IoOptimize {
+    #[serde(default)]
+    pub(super) enabled: HashSet<IoOptimization>,
+    pub(super) buffer_size: u32,
+    pub(super) rio: Option<RioConfig>,
+}
+
+#[derive(Deserialize, PartialEq, Eq, Hash)]
+#[serde(rename_all = "lowercase")]
+pub(super) enum IoOptimization {
+    Splice,
+    Rio,
 }
 
 #[derive(Deserialize)]

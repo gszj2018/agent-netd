@@ -25,7 +25,7 @@ use agent_netd::{
     tcp::{self, Listener, Service, Session},
 };
 
-use support::config::{sample_config, sample_policy, yaml_text};
+use support::config::{sample_config, sample_policy, set_io_optimizations, yaml_text};
 
 mod support;
 
@@ -165,7 +165,7 @@ fn load_policy(policy: yaml_serde::Value, optimize_io: bool) -> Arc<agent_netd::
     let config_file = root.join("config.yaml");
     let policy_file = root.join("policy.yaml");
     let mut config = sample_config(&policy_file);
-    config["optimize"]["io"]["enabled"] = optimize_io.into();
+    set_io_optimizations(&mut config, optimize_io);
     fs::write(&config_file, yaml_text(&config)).unwrap();
     fs::write(&policy_file, yaml_text(&policy)).unwrap();
     #[cfg(unix)]

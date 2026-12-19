@@ -2,9 +2,24 @@
 
 use crate::error::{Error, Result};
 
-use super::runtime::IoOptimizeConfig;
+use super::{
+    runtime::{IoOptimizeConfig, OptimizeConfig},
+    schema::{IoOptimization, Optimize},
+};
 
-pub(super) fn check_io_optimization(config: &IoOptimizeConfig, max_connections: u32) -> Result<()> {
+pub(super) fn compile_optimization(raw: Optimize, max_connections: u32) -> Result<OptimizeConfig> {
+    let enabled = (cfg!(target_os = "linux") && raw.io.enabled.contains(&IoOptimization::Splice))
+        || (cfg!(windows) && raw.io.enabled.contains(&IoOptimization::Rio));
+    let io = IoOptimizeConfig {
+        enabled,
+        buffer_size: raw.io.buffer_size,
+        rio: raw.io.rio,
+    };
+    check_io_optimization(&io, max_connections)?;
+    Ok(OptimizeConfig { io })
+}
+
+fn check_io_optimization(config: &IoOptimizeConfig, max_connections: u32) -> Result<()> {
     #[cfg(windows)]
     if config.enabled {
         return rio_settings(config, max_connections).map(|_| ());

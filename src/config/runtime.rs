@@ -11,10 +11,7 @@ use crate::{
     provider_auth::ca::Authority,
 };
 
-use super::{
-    platform,
-    secrets::{ApiKey, UpstreamAuth},
-};
+use super::secrets::{ApiKey, UpstreamAuth};
 
 #[derive(Debug)]
 pub struct RuntimeConfig {
@@ -144,14 +141,12 @@ pub enum LogLevel {
     Trace,
 }
 
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Debug)]
 pub struct OptimizeConfig {
     pub io: IoOptimizeConfig,
 }
 
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Debug)]
 pub struct IoOptimizeConfig {
     pub enabled: bool,
     pub buffer_size: u32,
@@ -167,12 +162,6 @@ pub struct RioConfig {
     pub depth: u32,
     pub batch_size: u32,
     pub completion_budget: u32,
-}
-
-impl OptimizeConfig {
-    pub(super) fn check(&self, max_connections: u32) -> Result<()> {
-        platform::check_io_optimization(&self.io, max_connections)
-    }
 }
 
 /// Limits must be positive before a runtime snapshot is created.
