@@ -14,7 +14,7 @@ use std::{
 
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
-    net::{TcpSocket, TcpStream},
+    net::{TcpListener, TcpStream},
     time::timeout,
 };
 
@@ -139,12 +139,15 @@ async fn connect_fails_when_all_candidates_are_unreachable() {
         service.shutdown().await.unwrap();
     }
     timeout(Duration::from_secs(20), async {
-        // Keep both ports reserved without listening, so no listener can race with the connection attempts.
-        let sockets = [TcpSocket::new_v4().unwrap(), TcpSocket::new_v4().unwrap()];
-        for socket in &sockets {
-            socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
-        }
-        let candidates = sockets.each_ref().map(|socket| socket.local_addr().unwrap());
+        // Reserve the client ports with established connections. On macOS, bound-only sockets silently drop SYNs.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let connect_pair = async || {
+            let (client, accepted) = tokio::join!(TcpStream::connect(address), listener.accept());
+            (client.unwrap(), accepted.unwrap().0)
+        };
+        let pairs = [connect_pair().await, connect_pair().await];
+        let candidates = pairs.each_ref().map(|(client, _)| client.local_addr().unwrap());
         check::<TokioService>(false, &candidates).await;
         #[cfg(not(windows))]
         check::<TokioService>(true, &candidates).await;
