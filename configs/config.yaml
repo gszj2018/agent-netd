@@ -38,7 +38,9 @@ limits:
 
 optimize:
   io:
-    # Enabled platform-specific I/O optimizations ("splice" on Linux, "rio" on Windows).
+    # Platform-specific I/O optimization. Available options:
+    # - splice: Use splice() for zero-copy transparent TCP forwarding. Only available on Linux.
+    # - rio: Use Windows Registered I/O for all TCP transfers. Experimental. Only available on Windows.
     # Options for other platforms are ignored.
     enabled: [splice]
     # Capacity in bytes per buffer.
