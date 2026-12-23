@@ -1,0 +1,206 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "agent-netd policy",
+  "description": "Reloaded together with credentials. Changes apply to newly accepted SOCKS5 sessions only.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["acl", "udp"],
+  "properties": {
+    "acl": {
+      "description": "Access rules match the requested address type. IP rules do not inspect DNS results.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["default"],
+      "properties": {
+        "default": {
+          "description": "Action to take when no rule matches.",
+          "allOf": [{ "$ref": "#/definitions/action" }]
+        },
+        "rules": {
+          "description": "Ordered access rules. The first match wins. Omit or use [] to apply only the default action.",
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["action"],
+            "properties": {
+              "domain": { "$ref": "#/definitions/domainRule" },
+              "cidr": { "$ref": "#/definitions/cidr" },
+              "action": { "$ref": "#/definitions/action" }
+            },
+            "oneOf": [{ "required": ["domain"] }, { "required": ["cidr"] }]
+          }
+        }
+      }
+    },
+    "udp": {
+      "description": "SOCKS5 UDP relay policy.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["enabled"],
+      "properties": {
+        "enabled": {
+          "description": "Allow UDP ASSOCIATE. Each datagram is checked against the ACL. Provider targets reject UDP.",
+          "type": "boolean"
+        }
+      }
+    },
+    "upstream": {
+      "description": "Optional SOCKS5 proxy. Proxy failures do not fall back to direct routing.",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "socks": {
+          "description": "Domain, IPv4 or bracketed IPv6 and port (1 to 65535). Omit or use null for direct routing.",
+          "type": ["string", "null"],
+          "anyOf": [
+            {
+              "pattern": "^[A-Za-z0-9-]{1,63}(?:\\.[A-Za-z0-9-]{1,63})*\\.?:[0-9]+$",
+              "not": { "pattern": "(?:^|\\.)-|-[.:]" }
+            },
+            { "pattern": "^\\[[0-9A-Fa-f]{0,4}:[0-9A-Fa-f]{0,4}:[0-9A-Fa-f:.]{0,43}(?:%0+)?\\]:[0-9]+$" }
+          ],
+          "pattern": ":0*(?:[1-9][0-9]{0,3}|[1-5][0-9]{4}|6[0-4][0-9]{3}|65[0-4][0-9]{2}|655[0-2][0-9]|6553[0-5])$",
+          "examples": ["proxy.example.com:1081", "127.0.0.1:1081", "[::1]:1081"]
+        },
+        "auth": {
+          "description": "Name in the credentials file's upstream_auths table. Omit or use null for no authentication.",
+          "anyOf": [{ "$ref": "#/definitions/credentialName" }, { "type": "null" }]
+        },
+        "exclude": {
+          "description": "Connect directly to any matching destination. These rules do not bypass the ACL.",
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "domain": { "$ref": "#/definitions/domainRule" },
+              "cidr": { "$ref": "#/definitions/cidr" }
+            },
+            "oneOf": [{ "required": ["domain"] }, { "required": ["cidr"] }]
+          }
+        }
+      }
+    },
+    "provider_auth": {
+      "description": "HTTPS credential injection. Nonempty targets require a signing CA loaded at startup.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["targets"],
+      "properties": {
+        "targets": {
+          "description": "Exact domains on all ports. Case and a trailing dot do not distinguish targets. Use {} for none.",
+          "type": "object",
+          "propertyNames": { "$ref": "#/definitions/targetDomain" },
+          "additionalProperties": { "$ref": "#/definitions/target" }
+        }
+      }
+    }
+  },
+  "definitions": {
+    "action": {
+      "description": "Allow or deny the request.",
+      "enum": ["allow", "deny"]
+    },
+    "domainRule": {
+      "description": "Exact domain, .example.com for itself and all descendants, or *.example.com for direct children only.",
+      "type": "string",
+      "pattern": "^(?:\\*?\\.)?[A-Za-z0-9-]{1,63}(?:\\.[A-Za-z0-9-]{1,63})*\\.?$",
+      "allOf": [{ "pattern": "^(?:\\*?\\.)?.{1,253}\\.?$" }],
+      "not": {
+        "anyOf": [
+          { "pattern": "(?:^|\\.)-|-(?:\\.|$)" },
+          { "pattern": "^(?:\\*?\\.)?(?:[0-9]+|0[xX][0-9A-Fa-f]+)(?:\\.(?:[0-9]+|0[xX][0-9A-Fa-f]+))*\\.?$" }
+        ]
+      },
+      "examples": ["api.example.com", ".example.com", "*.example.com"]
+    },
+    "targetDomain": {
+      "description": "A domain without a wildcard, suffix marker, IP literal or port.",
+      "allOf": [{ "$ref": "#/definitions/domainRule" }],
+      "pattern": "^[A-Za-z0-9]"
+    },
+    "cidr": {
+      "description": "A single IPv4 or IPv6 address, or a network with a prefix length of 0–32 or 0–128 respectively.",
+      "type": "string",
+      "anyOf": [
+        { "pattern": "^(?:(?:25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])\\.){3}(?:25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])(?:/0*(?:[0-9]|[12][0-9]|3[0-2]))?$" },
+        { "pattern": "^[0-9A-Fa-f]{0,4}:[0-9A-Fa-f]{0,4}:[0-9A-Fa-f:.]{0,43}(?:/0*(?:[0-9]{1,2}|1[01][0-9]|12[0-8]))?$" }
+      ],
+      "examples": ["192.0.2.1", "192.0.2.0/24", "2001:db8::/32"]
+    },
+    "credentialName": {
+      "description": "Name of an entry in the corresponding credentials table, not the secret itself.",
+      "type": "string",
+      "pattern": "^[A-Za-z0-9_-]{1,128}$"
+    },
+    "target": {
+      "description": "How to recognize and replace credentials for this HTTPS domain.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["auth", "mapping"],
+      "properties": {
+        "auth": {
+          "description": "Bearer or custom header. Requests without the selected header pass through without injection.",
+          "oneOf": [
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["kind"],
+              "properties": {
+                "kind": { "const": "bearer", "description": "Replace the token in Authorization: Bearer <token>." }
+              }
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["kind", "header"],
+              "properties": {
+                "kind": { "const": "header", "description": "Replace the entire value of the specified header." },
+                "header": { "$ref": "#/definitions/headerName" }
+              }
+            }
+          ]
+        },
+        "mapping": {
+          "description": "Map complete placeholders to api_keys names. Keys may be shared. An empty map matches nothing.",
+          "type": "object",
+          "propertyNames": {
+            "description": "1 to 8192 UTF-8 bytes, without control characters or surrounding whitespace.",
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 8192,
+            "not": { "pattern": "[\\u0000-\\u001f\\u007f-\\u009f]|^\\s|\\s$" }
+          },
+          "additionalProperties": { "$ref": "#/definitions/credentialName" }
+        }
+      }
+    },
+    "headerName": {
+      "description": "HTTP field name. Routing, framing and connection control headers are reserved regardless of case.",
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 256,
+      "pattern": "^[A-Za-z0-9!#$%&'*+.^_`|~-]+$",
+      "not": {
+        "anyOf": [
+          { "pattern": "^[Hh][Oo][Ss][Tt]$" },
+          { "pattern": "^[Cc][Oo][Nn][Nn][Ee][Cc][Tt][Ii][Oo][Nn]$" },
+          { "pattern": "^[Kk][Ee][Ee][Pp]-[Aa][Ll][Ii][Vv][Ee]$" },
+          { "pattern": "^[Tt][Ee]$" },
+          { "pattern": "^[Tt][Rr][Aa][Ii][Ll][Ee][Rr]$" },
+          { "pattern": "^[Tt][Rr][Aa][Nn][Ss][Ff][Ee][Rr]-[Ee][Nn][Cc][Oo][Dd][Ii][Nn][Gg]$" },
+          { "pattern": "^[Uu][Pp][Gg][Rr][Aa][Dd][Ee]$" },
+          { "pattern": "^[Cc][Oo][Nn][Tt][Ee][Nn][Tt]-[Ll][Ee][Nn][Gg][Tt][Hh]$" },
+          { "pattern": "^[Cc][Oo][Nn][Tt][Ee][Nn][Tt]-[Ee][Nn][Cc][Oo][Dd][Ii][Nn][Gg]$" },
+          { "pattern": "^[Ee][Xx][Pp][Ee][Cc][Tt]$" },
+          { "pattern": "^[Vv][Ii][Aa]$" },
+          { "pattern": "^[Ff][Oo][Rr][Ww][Aa][Rr][Dd][Ee][Dd]$" },
+          { "pattern": "^[Pp][Rr][Oo][Xx][Yy]-" },
+          { "pattern": "^[Xx]-[Ff][Oo][Rr][Ww][Aa][Rr][Dd][Ee][Dd]-" }
+        ]
+      },
+      "examples": ["X-API-Key"]
+    }
+  }
+}

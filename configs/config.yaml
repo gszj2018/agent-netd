@@ -1,3 +1,5 @@
+# yaml-language-server: $schema=./schemas/config.schema.json
+
 # Example static configuration. Copy this file and adapt it for the deployment.
 # All configured file paths must be absolute. Changes require a service restart.
 

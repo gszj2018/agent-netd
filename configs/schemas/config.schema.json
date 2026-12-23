@@ -1,0 +1,217 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "agent-netd static configuration",
+  "description": "Changes require a restart. All file paths must be absolute on the host running agent-netd.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["server", "policy", "logging", "limits", "optimize"],
+  "properties": {
+    "server": {
+      "description": "SOCKS5 listener for trusted clients. This endpoint does not authenticate clients.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["listen"],
+      "properties": {
+        "listen": {
+          "description": "IPv4 or bracketed IPv6 address with a port from 1 to 65535. Hostnames are not allowed.",
+          "type": "string",
+          "anyOf": [
+            { "pattern": "^(?:(?:25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])\\.){3}(?:25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9]):[0-9]+$" },
+            { "pattern": "^\\[[0-9A-Fa-f]{0,4}:[0-9A-Fa-f]{0,4}:[0-9A-Fa-f:.]{0,43}(?:%[0-9]+)?\\]:[0-9]+$" }
+          ],
+          "pattern": ":0*(?:[1-9][0-9]{0,3}|[1-5][0-9]{4}|6[0-4][0-9]{3}|65[0-4][0-9]{2}|655[0-2][0-9]|6553[0-5])$",
+          "examples": ["127.0.0.1:1080", "[::1]:1080"]
+        }
+      }
+    },
+    "policy": {
+      "description": "Policy file. Reload reads the contents again using this fixed path.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["file"],
+      "properties": {
+        "file": { "$ref": "#/definitions/absolutePath" }
+      }
+    },
+    "secrets": {
+      "description": "Private file required for credential references. Reload uses the same path.",
+      "type": ["object", "null"],
+      "additionalProperties": false,
+      "required": ["file"],
+      "properties": {
+        "file": { "$ref": "#/definitions/absolutePath" }
+      }
+    },
+    "provider_auth": {
+      "description": "TLS settings for HTTPS credential injection. The policy selects the target domains.",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "h2": {
+          "description": "Allow HTTP/2 and HTTP/1.1 on each side independently. Only true enables HTTP/2.",
+          "type": ["boolean", "null"]
+        },
+        "ca": {
+          "description": "Signing CA for downstream TLS. An existing CA is required to serve any configured targets.",
+          "type": ["object", "null"],
+          "additionalProperties": false,
+          "required": ["cert_file", "key_file"],
+          "properties": {
+            "cert_file": {
+              "description": "Public CA certificate in PEM format. Trust this certificate in the sandbox client.",
+              "allOf": [{ "$ref": "#/definitions/absolutePath" }]
+            },
+            "key_file": {
+              "description": "CA private key in PEM format. Keep this file outside the sandbox.",
+              "allOf": [{ "$ref": "#/definitions/absolutePath" }]
+            }
+          }
+        },
+        "upstream_ca_file": {
+          "description": "Additional PEM trust anchors for upstream HTTPS servers only.",
+          "anyOf": [{ "$ref": "#/definitions/absolutePath" }, { "type": "null" }]
+        }
+      }
+    },
+    "logging": {
+      "description": "Independent controls for service diagnostics and session access logs.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["error", "access"],
+      "properties": {
+        "error": {
+          "description": "Service diagnostics written to stderr.",
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["level", "format", "filter_source"],
+          "properties": {
+            "level": {
+              "description": "Most verbose diagnostic level to include.",
+              "enum": ["error", "warn", "info", "debug", "trace"]
+            },
+            "format": {
+              "description": "Emit plain text or JSON Lines.",
+              "enum": ["text", "json"]
+            },
+            "filter_source": {
+              "description": "Restrict diagnostics to agent-netd. Disabling this may expose sensitive dependency logs.",
+              "type": "boolean"
+            }
+          }
+        },
+        "access": {
+          "description": "JSON Lines access logs written to stdout.",
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["enabled"],
+          "properties": {
+            "enabled": {
+              "description": "Record access events for the entire lifetime of each accepted session.",
+              "type": "boolean"
+            }
+          }
+        }
+      }
+    },
+    "limits": {
+      "description": "Positive resource limits. The service also checks platform-specific capacity constraints.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "max_connections", "max_udp_associations", "max_http_streams_per_connection", "max_http_header_bytes"
+      ],
+      "properties": {
+        "max_connections": {
+          "description": "Maximum concurrent SOCKS5 sessions, including handshakes.",
+          "allOf": [{ "$ref": "#/definitions/positiveUint32" }]
+        },
+        "max_udp_associations": {
+          "description": "Maximum concurrent UDP associations. Required even when UDP is disabled.",
+          "allOf": [{ "$ref": "#/definitions/positiveUint32" }]
+        },
+        "max_http_streams_per_connection": {
+          "description": "Maximum concurrent downstream HTTP streams per provider connection.",
+          "allOf": [{ "$ref": "#/definitions/positiveUint32" }]
+        },
+        "max_http_header_bytes": {
+          "description": "HTTP header size limit in bytes for provider traffic.",
+          "allOf": [{ "$ref": "#/definitions/positiveUint32" }]
+        }
+      }
+    },
+    "optimize": {
+      "description": "Platform-specific performance settings.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["io"],
+      "properties": {
+        "io": {
+          "description": "TCP forwarding buffers and optional I/O backends.",
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["buffer_size"],
+          "properties": {
+            "enabled": {
+              "description": "Omit or use [] to disable. Duplicates and options for other platforms are ignored.",
+              "type": "array",
+              "items": {
+                "oneOf": [
+                  { "const": "splice", "description": "Use splice for transparent TCP forwarding on Linux." },
+                  { "const": "rio", "description": "Use Registered I/O on Windows. Requires the rio settings below." }
+                ]
+              }
+            },
+            "buffer_size": {
+              "description": "Capacity in bytes per buffer. Required on every platform.",
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 2147483647
+            },
+            "rio": { "$ref": "#/definitions/rio" }
+          }
+        }
+      }
+    }
+  },
+  "definitions": {
+    "absolutePath": {
+      "description": "Absolute file path on the deployment host. The service checks the path and file permissions.",
+      "type": "string",
+      "pattern": "^(?:/|[A-Za-z]:[\\\\/]|\\\\[\\\\/])"
+    },
+    "uint32": { "type": "integer", "minimum": 0, "maximum": 4294967295 },
+    "positiveUint32": { "type": "integer", "minimum": 1, "maximum": 4294967295 },
+    "rio": {
+      "description": "Supply all six fields if present. Required and range-checked only for active RIO on Windows.",
+      "type": ["object", "null"],
+      "additionalProperties": false,
+      "required": ["queue_size", "max_buffers", "low_watermark", "depth", "batch_size", "completion_budget"],
+      "properties": {
+        "queue_size": {
+          "description": "Shared completion queue slots, from 1 to RIO_MAX_CQ_SIZE when active.",
+          "allOf": [{ "$ref": "#/definitions/uint32" }]
+        },
+        "max_buffers": {
+          "description": "Maximum registered buffers across all connections, at least 4 when active.",
+          "allOf": [{ "$ref": "#/definitions/uint32" }]
+        },
+        "low_watermark": {
+          "description": "Use depth 1 below this many free buffers (0 to max_buffers). Zero disables this threshold.",
+          "allOf": [{ "$ref": "#/definitions/uint32" }]
+        },
+        "depth": {
+          "description": "Outstanding requests per socket in each direction, from 1 to 256 when active.",
+          "allOf": [{ "$ref": "#/definitions/uint32" }]
+        },
+        "batch_size": {
+          "description": "Maximum completions per dequeue, from 1 to 1024 when active.",
+          "allOf": [{ "$ref": "#/definitions/uint32" }]
+        },
+        "completion_budget": {
+          "description": "Maximum completions per notification, from 1 to 65536 when active.",
+          "allOf": [{ "$ref": "#/definitions/uint32" }]
+        }
+      }
+    }
+  }
+}
