@@ -30,6 +30,12 @@ fn fixture() -> Arc<RuntimeConfig> {
     load_config(&root.join("config.yaml")).unwrap().into_config()
 }
 
+fn bearer_target(config: &RuntimeConfig) -> (Destination, &ProviderTarget) {
+    let domain = DomainName::parse("api.example.com").unwrap();
+    let provider = config.provider_auth.target(&domain).unwrap();
+    (Destination::new(Host::Domain(domain), 443).unwrap(), provider)
+}
+
 #[test]
 fn binds_target_and_maps_only_configured_credential() {
     let config = fixture();
@@ -80,14 +86,13 @@ fn binds_target_and_maps_only_configured_credential() {
 #[test]
 fn rejects_wrong_authority_protocol_and_credentials() {
     let config = fixture();
-    let target = Destination::parse_endpoint("api.example.com:443").unwrap();
-    let provider = config
-        .provider_auth
-        .target(&DomainName::parse("api.example.com").unwrap())
-        .unwrap();
+    let (target, provider) = bearer_target(&config);
     for (authority, uri, version) in [
         ("other.example.com", "/", Version::HTTP_11),
         ("api.example.com:8443", "/", Version::HTTP_11),
+        ("user@api.example.com", "/", Version::HTTP_11),
+        ("api.example.com:65536", "/", Version::HTTP_11),
+        ("api.example.com:invalid", "/", Version::HTTP_11),
         ("api.example.com", "https://api.example.com/", Version::HTTP_11),
         ("api.example.com", "https://other.example.com/", Version::HTTP_2),
     ] {
@@ -143,4 +148,128 @@ fn rejects_wrong_authority_protocol_and_credentials() {
     prepare_request(&mut h2, &target, provider, 65536).unwrap();
     assert_eq!(h2.uri(), "https://api.example.com/v1");
     assert!(!h2.headers().contains_key(header::HOST));
+}
+
+#[test]
+fn rejects_tunnels_and_connection_nominated_fields_before_injection() {
+    let config = fixture();
+    let domain = "api.example.com";
+    let (target, provider) = bearer_target(&config);
+    for builder in [
+        Request::builder().method(Method::CONNECT),
+        Request::builder().header("upgrade", "websocket"),
+        Request::builder().header("connection", "keep-alive, Host"),
+        Request::builder().header("connection", "content-length"),
+        Request::builder().header("connection", "transfer-encoding"),
+        Request::builder().header("connection", "Upgrade"),
+    ] {
+        let mut request = builder
+            .header("host", domain)
+            .header("authorization", "Bearer placeholder")
+            .body(())
+            .unwrap();
+        assert_eq!(
+            prepare_request(&mut request, &target, provider, 65536),
+            Err(StatusCode::BAD_REQUEST)
+        );
+        assert_eq!(request.headers()[header::AUTHORIZATION], "Bearer placeholder");
+    }
+    for (domain, name, value) in [
+        (domain, "Authorization", "Bearer placeholder"),
+        ("custom.example.com", "X-Api-Key", "placeholder"),
+    ] {
+        let target = Destination::parse_endpoint(&format!("{domain}:443")).unwrap();
+        let provider = config
+            .provider_auth
+            .target(&DomainName::parse(domain).unwrap())
+            .unwrap();
+        let mut request = Request::builder()
+            .header("host", domain)
+            .header(name, value)
+            .header("connection", "keep-alive")
+            .header("connection", format!("x-local, {name}"))
+            .body(())
+            .unwrap();
+        assert_eq!(
+            prepare_request(&mut request, &target, provider, 65536),
+            Err(StatusCode::FORBIDDEN)
+        );
+        assert_eq!(request.headers()[name], value);
+    }
+}
+
+#[test]
+fn rejects_ambiguous_framing_in_both_directions() {
+    let config = fixture();
+    let (target, provider) = bearer_target(&config);
+    for fields in [
+        &[("content-length", "3"), ("transfer-encoding", "chunked")][..],
+        &[("content-length", "3"), ("content-length", "3")],
+        &[("transfer-encoding", "gzip")],
+        &[("transfer-encoding", "gzip, chunked")],
+        &[("transfer-encoding", "chunked"), ("transfer-encoding", "chunked")],
+    ] {
+        let mut request = Request::builder().header("host", "api.example.com");
+        let mut response = Response::builder();
+        for &(name, value) in fields {
+            request = request.header(name, value);
+            response = response.header(name, value);
+        }
+        assert_eq!(
+            prepare_request(&mut request.body(()).unwrap(), &target, provider, 65536),
+            Err(StatusCode::BAD_REQUEST),
+            "{fields:?}"
+        );
+        assert_eq!(
+            prepare_response(&mut response.body(()).unwrap(), Version::HTTP_2, 65536),
+            Err(StatusCode::BAD_GATEWAY),
+            "{fields:?}"
+        );
+    }
+}
+
+#[test]
+fn request_and_response_header_limits_are_inclusive() {
+    let config = fixture();
+    let (target, provider) = bearer_target(&config);
+    let mut request = Request::get("/").header("host", "api.example.com").body(()).unwrap();
+    let limit = ("GET".len() + "/".len() + "host: api.example.com\r\n".len()) as u32;
+    assert_eq!(
+        prepare_request(&mut request, &target, provider, limit - 1),
+        Err(StatusCode::REQUEST_HEADER_FIELDS_TOO_LARGE)
+    );
+    prepare_request(&mut request, &target, provider, limit).unwrap();
+    let mut response = Response::builder().header("x-test", "value").body(()).unwrap();
+    let limit = ("200".len() + "x-test: value\r\n".len()) as u32;
+    assert_eq!(
+        prepare_response(&mut response, Version::HTTP_2, limit - 1),
+        Err(StatusCode::BAD_GATEWAY)
+    );
+    prepare_response(&mut response, Version::HTTP_2, limit).unwrap();
+    assert_eq!(response.version(), Version::HTTP_2);
+    assert_eq!(response.headers()["x-test"], "value");
+}
+
+#[test]
+fn strips_hop_by_hop_fields_but_preserves_end_to_end_metadata() {
+    let config = fixture();
+    let (target, provider) = bearer_target(&config);
+    let mut request = Request::builder().header("host", "api.example.com").body(()).unwrap();
+    let mut response = Response::builder().status(201).body(()).unwrap();
+    for headers in [request.headers_mut(), response.headers_mut()] {
+        headers.insert("transfer-encoding", HeaderValue::from_static("Chunked"));
+        headers.insert("trailer", HeaderValue::from_static("x-checksum"));
+        headers.insert("connection", HeaderValue::from_static("keep-alive, X-Local"));
+        headers.insert("x-local", HeaderValue::from_static("private"));
+        headers.insert("x-request-id", HeaderValue::from_static("preserved"));
+    }
+    prepare_request(&mut request, &target, provider, 65536).unwrap();
+    prepare_response(&mut response, Version::HTTP_2, 65536).unwrap();
+    assert_eq!(response.status(), StatusCode::CREATED);
+    for headers in [request.headers(), response.headers()] {
+        assert_eq!(headers["x-request-id"], "preserved");
+        for field in ["connection", "x-local", "trailer", "transfer-encoding"] {
+            assert!(!headers.contains_key(field), "{field}");
+        }
+    }
 }

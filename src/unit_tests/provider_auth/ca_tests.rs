@@ -5,6 +5,8 @@ fn generated_root_loads_and_rejects_unrelated_keys() {
     let (cert, key) = generate().unwrap();
     assert!(Authority::load(cert.as_bytes(), key.as_bytes(), false).is_ok());
     let (_, other_key) = generate().unwrap();
+    let multiple = Zeroizing::new([key.as_bytes(), other_key.as_bytes()].concat());
+    assert!(Authority::load(cert.as_bytes(), &multiple, false).is_err());
     assert!(matches!(
         Authority::load(cert.as_bytes(), other_key.as_bytes(), false),
         Err(Error::Tls("CA certificate and private key do not match"))
@@ -37,6 +39,73 @@ fn rejects_non_ca_and_invalid_validity() {
             Err(Error::Tls("CA certificate is not currently valid"))
         ));
     }
+}
+
+#[test]
+fn rejects_restricted_roots_and_invalid_self_signatures() {
+    use rcgen::{CustomExtension, GeneralSubtree, NameConstraints};
+
+    let key = KeyPair::generate().unwrap();
+    let pem = key.serialize_pem();
+    let mut params = CertificateParams::default();
+    params.is_ca = IsCa::Ca(BasicConstraints::Constrained(0));
+    params.key_usages = vec![KeyUsagePurpose::DigitalSignature];
+    let load = |params: &CertificateParams| {
+        let cert = params.self_signed(&key).unwrap();
+        Authority::load(cert.pem().as_bytes(), pem.as_bytes(), false)
+    };
+    assert!(load(&params).is_err());
+    params.key_usages = vec![KeyUsagePurpose::KeyCertSign];
+    load(&params).unwrap();
+
+    let mut constrained = params.clone();
+    constrained.name_constraints = Some(NameConstraints {
+        permitted_subtrees: vec![GeneralSubtree::DnsName("example.com".into())],
+        excluded_subtrees: vec![],
+    });
+    assert!(load(&constrained).is_err());
+
+    let mut extended = params.clone();
+    let mut unknown = CustomExtension::from_oid_content(&[1, 3, 6, 1, 4, 1, 32473, 1], vec![5, 0]);
+    unknown.set_criticality(true);
+    extended.custom_extensions.push(unknown);
+    assert!(load(&extended).is_err());
+    extended.custom_extensions[0].set_criticality(false);
+    load(&extended).unwrap();
+
+    // Match both the issuer name and the supplied private key, but sign with a different key.
+    let other = Issuer::new(params.clone(), KeyPair::generate().unwrap());
+    let invalid = params.signed_by(&key, &other).unwrap();
+    assert!(matches!(
+        Authority::load(invalid.pem().as_bytes(), pem.as_bytes(), false),
+        Err(Error::Tls("invalid CA self-signature"))
+    ));
+}
+
+#[tokio::test]
+async fn rechecks_cached_leaf_and_loaded_authority_validity() {
+    let (cert, key) = generate().unwrap();
+    let mut authority = Authority::load(cert.as_bytes(), key.as_bytes(), false).unwrap();
+    let domain = DomainName::parse("api.example.com").unwrap();
+    let original = authority.server_config(&domain).await.unwrap();
+    let now = OffsetDateTime::now_utc();
+    // Simulate a wall-clock rollback without expiring the cache's monotonic timer.
+    let invalid = CachedCertificate {
+        config: original.clone(),
+        not_before: now + TimeDuration::days(1),
+        not_after: now + TimeDuration::days(2),
+    };
+    authority.cache.insert(domain.clone(), Arc::new(invalid)).await;
+    assert!(authority.server_config(&domain).await.is_err());
+    assert!(authority.cache.get(&domain).await.is_none());
+    let replacement = authority.server_config(&domain).await.unwrap();
+    assert!(!Arc::ptr_eq(&original, &replacement));
+
+    authority.not_after = now - TimeDuration::seconds(1);
+    assert!(authority.server_config(&domain).await.is_err());
+    let other = DomainName::parse("other.example.com").unwrap();
+    assert!(authority.server_config(&other).await.is_err());
+    assert!(authority.cache.get(&other).await.is_none());
 }
 
 #[tokio::test]
