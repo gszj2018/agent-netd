@@ -11,6 +11,26 @@ fn api_key_validation_and_secret_debug() {
 }
 
 #[test]
+fn credential_names_are_validated_in_both_tables_before_lookup() {
+    for (table, fields) in [
+        ("api_keys", "{value: fictional-key}"),
+        ("upstream_auths", "{username: demo, password: fictional-password}"),
+    ] {
+        let validate = |name: &str| {
+            let file: Credentials = yaml_serde::from_str(&format!("{table}:\n  '{name}': {fields}\n")).unwrap();
+            file.validate()
+        };
+        validate(&"aB1-_".repeat(25)).unwrap();
+        validate(&"a".repeat(128)).unwrap();
+        for name in ["", "invalid.name", "leading space", "非ASCII", &"a".repeat(129)] {
+            let error = validate(name).unwrap_err();
+            assert!(matches!(error, Error::Config(_)));
+            assert!(!error.to_string().contains("fictional-"));
+        }
+    }
+}
+
+#[test]
 fn credentials_require_entry_fields() {
     for missing in [
         "api_keys:\n  test: {}",

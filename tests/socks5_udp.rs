@@ -15,7 +15,7 @@ use serde_json::Value;
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream, UdpSocket},
-    sync::{Semaphore, watch},
+    sync::{Notify, Semaphore, watch},
     task::JoinHandle,
     time::timeout,
 };
@@ -38,17 +38,46 @@ struct Fixture<S: Service> {
     slots: Arc<Semaphore>,
     audit: AuditLog,
     stop: watch::Sender<bool>,
-    records: Arc<Mutex<Vec<u8>>>,
+    capture: Capture,
     writer: JoinHandle<std::io::Result<()>>,
     next_id: u64,
     tcp_service: S,
 }
 
-struct Capture(Arc<Mutex<Vec<u8>>>);
+#[derive(Clone, Default)]
+struct Capture {
+    bytes: Arc<Mutex<Vec<u8>>>,
+    changed: Arc<Notify>,
+}
+
+impl Capture {
+    fn records(&self) -> Vec<Value> {
+        let bytes = self.bytes.lock().unwrap();
+        String::from_utf8_lossy(&bytes)
+            .split_inclusive('\n')
+            .filter(|line| line.ends_with('\n'))
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect()
+    }
+
+    async fn wait_for(&self, event: &str, id: u64) -> Value {
+        loop {
+            if let Some(record) = self
+                .records()
+                .into_iter()
+                .find(|r| r["event"] == event && r["request_id"] == id)
+            {
+                return record;
+            }
+            self.changed.notified().await;
+        }
+    }
+}
 
 impl std::io::Write for Capture {
     fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
-        self.0.lock().unwrap().extend(data);
+        self.bytes.lock().unwrap().extend(data);
+        self.changed.notify_one();
         Ok(data.len())
     }
     fn flush(&mut self) -> std::io::Result<()> {
@@ -86,8 +115,8 @@ impl<S: Service> Fixture<S> {
         .await
         .unwrap();
         let listener = tcp_service.bind(listen.parse().unwrap()).await.unwrap();
-        let records = Arc::new(Mutex::new(Vec::new()));
-        let (audit, writer) = AuditLog::start(Capture(records.clone()));
+        let capture = Capture::default();
+        let (audit, writer) = AuditLog::start(capture.clone());
         let (stop, _) = watch::channel(false);
         Self {
             listener,
@@ -97,7 +126,7 @@ impl<S: Service> Fixture<S> {
             config,
             audit,
             stop,
-            records,
+            capture,
             writer,
             next_id: 0,
             tcp_service,
@@ -134,11 +163,11 @@ impl<S: Service> Fixture<S> {
         self.tcp_service.shutdown().await.unwrap();
         drop(self.audit);
         self.writer.await.unwrap().unwrap();
-        let bytes = self.records.lock().unwrap();
-        String::from_utf8_lossy(&bytes)
-            .lines()
-            .map(|line| serde_json::from_str(line).unwrap())
-            .collect()
+        {
+            let bytes = self.capture.bytes.lock().unwrap();
+            assert!(bytes.is_empty() || bytes.ends_with(b"\n"));
+        }
+        self.capture.records()
     }
 }
 
@@ -385,6 +414,78 @@ async fn udp_control_events_survive_repeated_datagram_activity() {
     })
     .await
     .unwrap();
+}
+
+#[tokio::test]
+async fn stalled_upstream_drops_only_the_overflow_and_drains_without_replay() {
+    timeout(WAIT, async {
+        let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let remote = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let direct = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let mut fixture = Fixture::<TestService>::new("127.0.0.1:0", |_, policy| {
+            policy["acl"]["rules"] =
+                yaml_serde::from_str("[{cidr: 127.0.0.1, action: allow}, {domain: localhost, action: allow}]").unwrap();
+            policy["upstream"]["socks"] = upstream.local_addr().unwrap().to_string().into();
+            policy["upstream"]["exclude"] = yaml_serde::from_str("[{cidr: 127.0.0.1}]").unwrap();
+        })
+        .await;
+        let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let (mut control, task) = fixture.session().await;
+        let (code, relay) = request(&mut control, &address_bytes(client.local_addr().unwrap())).await;
+        assert_eq!(code, 0);
+        let packet = |id| domain_datagram("localhost", direct.local_addr().unwrap().port(), &[id]);
+        client.send_to(&packet(1), relay).await.unwrap();
+        // The first request is out of the queue and cannot finish until we reply to ASSOCIATE.
+        let mut peer = upstream_handshake(&upstream).await;
+        for id in 2..=10 {
+            client.send_to(&packet(id), relay).await.unwrap();
+            fixture.capture.wait_for("udp_decision", u64::from(id)).await;
+        }
+        // Observe the drop before releasing the handshake; sending nine packets alone is not a barrier.
+        let overflow = fixture.capture.wait_for("udp_datagram", 10).await;
+        assert_eq!(overflow["result"], "resource_limit");
+        direct_round_trip(&client, relay, &direct, b"direct").await;
+        let reply = [&[5, 0, 0][..], &address_bytes(remote.local_addr().unwrap())].concat();
+        peer.write_all(&reply).await.unwrap();
+        let mut received = Vec::new();
+        for _ in 1..=9 {
+            received.push(receive(&remote).await.0);
+        }
+        received.sort();
+        assert_eq!(received, (1..=9).map(packet).collect::<Vec<_>>());
+        client.send_to(&packet(12), relay).await.unwrap();
+        let (last, outbound) = receive(&remote).await;
+        assert_eq!(last, packet(12));
+        remote.send_to(&last, outbound).await.unwrap();
+        assert_eq!(receive(&client).await, (last, relay));
+        control.shutdown().await.unwrap();
+        task.await.unwrap();
+        assert_eq!(peer.read(&mut [0]).await.unwrap(), 0);
+        assert_eq!(fixture.slots.available_permits(), 1);
+        let records = fixture.finish().await;
+        let sends: Vec<_> = records
+            .iter()
+            .filter(|r| r["event"] == "udp_datagram" && r["direction"] == "request" && r["route"] == "upstream")
+            .collect();
+        assert_eq!(sends.len(), 11);
+        for id in (1..=10).chain([12]) {
+            let entry = sends.iter().find(|r| r["request_id"] == id).unwrap();
+            let (result, bytes) = if id == 10 {
+                ("resource_limit", 0)
+            } else {
+                ("completed", 1)
+            };
+            assert_eq!(entry["result"], result);
+            assert_eq!(entry["bytes"], bytes);
+        }
+        let end = records.last().unwrap();
+        assert_eq!(end["event"], "end");
+        assert_eq!(end["result"], "completed");
+        assert_eq!(end["bytes"]["client_to_target"], 10 + b"direct".len());
+        assert_eq!(end["bytes"]["target_to_client"], 1 + b"response".len());
+    })
+    .await
+    .expect("stalled upstream deadline");
 }
 
 #[tokio::test]

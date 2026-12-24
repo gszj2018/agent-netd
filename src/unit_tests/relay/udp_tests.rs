@@ -1,4 +1,4 @@
-use std::{sync::Arc, time::Duration};
+use std::{io::Seek, sync::Arc, time::Duration};
 
 use tokio::{
     net::{TcpListener, TcpStream, ToSocketAddrs},
@@ -7,7 +7,7 @@ use tokio::{
 
 use crate::{
     config::load_config,
-    unit_test_kit::support::{sample_config, sample_policy, write_config_file},
+    unit_test_kit::support::{ProtocolIo, sample_config, sample_policy, write_config_file},
 };
 
 use super::*;
@@ -190,6 +190,96 @@ fn direct_udp_rechecks_audit_after_resolution() {
         .await
         .expect("UDP resolution deadline");
     });
+}
+
+async fn drain_audit(
+    mut file: std::fs::File,
+    writer: tokio::task::JoinHandle<io::Result<()>>,
+) -> Vec<serde_json::Value> {
+    writer.await.unwrap().unwrap();
+    file.rewind().unwrap();
+    serde_json::Deserializer::from_reader(file)
+        .into_iter()
+        .map(Result::unwrap)
+        .collect()
+}
+
+#[tokio::test]
+async fn oversized_direct_response_is_dropped_without_retiring_the_path() {
+    timeout(Duration::from_secs(5), async {
+        let relay = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let peer = client.local_addr().unwrap();
+        let file = tempfile::tempfile().unwrap();
+        let (audit, writer) = AuditLog::start(file.try_clone().unwrap());
+        let mut stats = TransferStats::default();
+        let state = shared(&relay, &audit, &mut stats);
+        state.client.set(peer).unwrap();
+        // A legal IPv4 payload exceeds the downstream limit by one byte after adding the ten-byte header.
+        let source = "127.0.0.1:53".parse().unwrap();
+        let large = vec![0; 65_498];
+        assert!(direct_response(&state, Ok((large.len(), source)), &large).await);
+        assert!(direct_response(&state, Ok((2, source)), b"ok").await);
+        let mut bytes = [0; 32];
+        let (n, sender) = client.recv_from(&mut bytes).await.unwrap();
+        assert_eq!(sender, relay.local_addr().unwrap());
+        let (target, payload) = framing::decode(&bytes[..n]).unwrap();
+        assert_eq!(target, Destination::parse_endpoint("127.0.0.1:53").unwrap());
+        assert_eq!(payload, b"ok");
+        assert_eq!(stats.target_to_client, 2);
+        drop(audit);
+        let records = drain_audit(file, writer).await;
+        assert_eq!(records.len(), 2);
+        assert_eq!(records[0]["direction"], "response");
+        assert_eq!(records[0]["route"], "direct");
+        assert_eq!(records[0]["result"], "invalid_request");
+        assert_eq!(records[0]["bytes"], 0);
+        assert_eq!(records[1]["result"], "completed");
+        assert_eq!(records[1]["bytes"], 2);
+    })
+    .await
+    .expect("UDP response deadline");
+}
+
+#[tokio::test]
+async fn upstream_control_eof_preempts_send_and_retires_the_path() {
+    timeout(Duration::from_secs(5), async {
+        let remote = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let relay = remote.local_addr().unwrap();
+        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        socket.connect(relay).await.unwrap();
+        // The control read returns EOF synchronously, independent of TCP readiness or task scheduling.
+        let mut path = outbound_udp::UpstreamAssociation {
+            control: ProtocolIo::new(&[], 1),
+            socket,
+            relay,
+        };
+        let packet = Datagram {
+            id: 7,
+            target: Destination::parse_endpoint("example.test:53").unwrap(),
+            payload: b"probe".to_vec(),
+        };
+        let file = tempfile::tempfile().unwrap();
+        let (audit, writer) = AuditLog::start(file.try_clone().unwrap());
+        let mut stats = TransferStats::default();
+        let state = shared(&remote, &audit, &mut stats);
+        assert!(!send_upstream(&state, &packet, &mut path).await);
+        assert_eq!(stats.client_to_target, 0);
+        drop(audit);
+        let records = drain_audit(file, writer).await;
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0]["request_id"], 7);
+        assert_eq!(records[0]["route"], "upstream");
+        assert_eq!(records[0]["result"], "connect_failed");
+        assert_eq!(records[0]["bytes"], 0);
+        assert!(
+            timeout(Duration::from_millis(100), remote.recv_from(&mut [0; 64]))
+                .await
+                .is_err()
+        );
+    })
+    .await
+    .expect("UDP control deadline");
 }
 
 #[derive(Clone)]

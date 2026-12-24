@@ -370,6 +370,29 @@ fn readonly_inputs_can_share_a_file() {
 }
 
 #[test]
+fn empty_main_path_and_non_utf8_inputs_are_rejected_before_parsing() {
+    assert!(matches!(
+        load_config(Path::new("")),
+        Err(Error::Config("empty configuration path"))
+    ));
+    for role in [FileRole::MainConfig, FileRole::Policy, FileRole::Credentials] {
+        let fixture = Fixture::new();
+        let credentials = fixture.write("secrets.yaml", "{}", 0o600);
+        fixture.main(&fixture.with_secrets(fixture.config(), "secrets.yaml"));
+        let input = match role {
+            FileRole::MainConfig => &fixture.main,
+            FileRole::Policy => &fixture.policy,
+            FileRole::Credentials => &credentials,
+            _ => unreachable!(),
+        };
+        fs::write(input, b"fictional-sensitive-content\xff\n").unwrap();
+        let error = load_config(&fixture.main).unwrap_err();
+        assert!(matches!(&error, Error::File { role: reported, path, .. } if *reported == role && path == input));
+        assert!(!format!("{error} {error:?}").contains("fictional-sensitive-content"));
+    }
+}
+
+#[test]
 fn bounded_input_and_redacted_parse_failure() {
     let fixture = Fixture::new();
     fixture.main(&fixture.with_secrets(fixture.config(), "credentials.yaml"));

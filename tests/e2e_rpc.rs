@@ -147,6 +147,75 @@ async fn rpc_endpoints_and_reload() {
     .expect("RPC E2E deadline");
 }
 
+#[tokio::test]
+async fn reload_reports_unknown_results_and_sanitizes_rpc_errors_without_retrying() {
+    const UNKNOWN: &str = "reload result unknown";
+    // A valid success padded to one byte beyond the frame limit must not be accepted.
+    let mut oversized = br#"{"id":1,"result":{"generation":5}}"#.to_vec();
+    oversized.resize(8193, b' ');
+    oversized.push(b'\n');
+    let cases: &[(&[u8], &str)] = &[
+        (b"", UNKNOWN),
+        (br#"{"id":1,"result":{"generation":5"#, UNKNOWN),
+        (b"{\"id\":2,\"result\":{\"generation\":5}}\n", UNKNOWN),
+        (b"not-json-private-detail\n", UNKNOWN),
+        (
+            b"{\"id\":1,\"error\":{\"code\":\"busy\",\"message\":\"private-detail\xff\"}}\n",
+            UNKNOWN,
+        ),
+        (&oversized, UNKNOWN),
+        (
+            b"{\"id\":1,\"error\":{\"code\":\"busy\",\"message\":\"private-detail\"}}\n",
+            "Configuration reload is already in progress",
+        ),
+        (
+            b"{\"id\":1,\"error\":{\"code\":\"shutting_down\",\"message\":\"private-detail\"}}\n",
+            "Service is shutting down",
+        ),
+    ];
+    for &(reply, expected) in cases {
+        timeout(Duration::from_secs(12), async {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap().to_string();
+            let temp = tempfile::tempdir().unwrap();
+            let cli = tokio::task::spawn_blocking(move || run_cli(temp.path(), &["reload", "--rpc-tcp", &address]));
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut stream = BufReader::new(stream);
+            assert_eq!(response(&mut stream).await, json!({"id":1,"method":"reload"}));
+            stream.get_mut().write_all(reply).await.unwrap();
+            if !reply.ends_with(b"\n") {
+                stream.get_mut().shutdown().await.unwrap();
+            }
+            let output = cli.await.unwrap();
+            assert_eq!(output.status.code(), Some(1));
+            assert!(output.stdout.is_empty());
+            let message = String::from_utf8(output.stderr).unwrap();
+            assert!(message.contains(expected), "{message}");
+            assert!(!message.contains("private-detail") && !message.contains("generation"));
+            if expected != UNKNOWN {
+                assert!(!message.contains(UNKNOWN));
+            }
+            // Once the child exits, check both the original connection and the listener backlog for retries.
+            match stream.read_u8().await {
+                Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => {}
+                Err(error)
+                    if reply.len() > 8192
+                        && matches!(
+                            error.kind(),
+                            io::ErrorKind::ConnectionReset | io::ErrorKind::ConnectionAborted
+                        ) => {}
+                other => panic!("unexpected data after reload: {other:?}"),
+            }
+            assert_eq!(
+                listener.into_std().unwrap().accept().unwrap_err().kind(),
+                io::ErrorKind::WouldBlock
+            );
+        })
+        .await
+        .expect("reload client deadline");
+    }
+}
+
 async fn verify_local_endpoint() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().canonicalize().unwrap();

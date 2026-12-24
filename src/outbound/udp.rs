@@ -15,6 +15,10 @@ use crate::{
 
 use super::{ConnectError, connect_tcp, upstream};
 
+#[cfg(test)]
+#[path = "../unit_tests/outbound/udp_tests.rs"]
+mod tests;
+
 pub(crate) async fn resolve(target: &Destination) -> io::Result<SocketAddr> {
     match &target.host {
         Host::Ip(ip) => Ok(SocketAddr::new(*ip, target.port.get())),

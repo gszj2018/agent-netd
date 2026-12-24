@@ -327,6 +327,49 @@ async fn verify_upstream() {
     .expect("upstream SOCKS5 E2E deadline");
 }
 
+#[tokio::test]
+async fn json_diagnostics_and_access_records_use_separate_streams() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let mut server = Server::start(&root, |main, _| {
+        main["logging"]["error"]["format"] = "json".into();
+    })
+    .await;
+    timeout(Duration::from_secs(10), async {
+        let mut client = server.connect().await;
+        negotiate(&mut client).await;
+        let target = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut request = b"\x05\x01\x00\x03\x09localhost".to_vec();
+        request.extend(target.local_addr().unwrap().port().to_be_bytes());
+        client.write_all(&request).await.unwrap();
+        assert_eq!(reply(&mut client).await, 2);
+        assert_closed(&mut client).await;
+        let end = server.wait_for_end(client.local_addr().unwrap(), "denied").await;
+        server.stop_on_unix().await;
+        let records = server.records();
+        assert!(
+            records
+                .iter()
+                .any(|r| r["event"] == "decision" && r["session_id"] == end["session_id"])
+        );
+        assert!(
+            records
+                .iter()
+                .all(|r| r["event"].is_string() && r.get("level").is_none())
+        );
+        let diagnostics = fs::read_to_string(&server.stderr).unwrap();
+        let mut ready = false;
+        for line in diagnostics.lines() {
+            let entry: serde_json::Value = serde_json::from_str(line).unwrap();
+            assert!(entry["level"].is_string() && entry.get("event").is_none());
+            ready |= entry["fields"]["message"] == "SOCKS5 listener ready";
+        }
+        assert!(ready);
+    })
+    .await
+    .expect("JSON diagnostic deadline");
+}
+
 async fn verify_disabled_access_log() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().canonicalize().unwrap();

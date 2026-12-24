@@ -65,6 +65,7 @@ pub(crate) fn write_config_file(path: &Path, text: &str) {
 }
 
 /// In-memory protocol peer with a deterministic per-operation byte limit.
+#[derive(Debug)]
 pub(crate) struct ProtocolIo<'a> {
     pub(crate) input: &'a [u8],
     pub(crate) output: Vec<u8>,
@@ -89,6 +90,18 @@ impl<'a> ProtocolIo<'a> {
             limit,
         }
     }
+}
+
+impl crate::tcp::Stream for ProtocolIo<'static> {
+    fn local_addr(&self) -> io::Result<std::net::SocketAddr> {
+        Err(io::ErrorKind::Unsupported.into())
+    }
+
+    fn peer_addr(&self) -> io::Result<std::net::SocketAddr> {
+        Err(io::ErrorKind::Unsupported.into())
+    }
+
+    fn abort(self) {}
 }
 
 impl AsyncRead for ProtocolIo<'_> {
