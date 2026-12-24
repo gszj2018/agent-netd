@@ -175,6 +175,7 @@ async fn interrupted_download() {
         let _other = connect(address, &client, DOMAIN).await.unwrap();
         tasks.shutdown().await;
     }
+    server.finish_server().await;
 }
 
 #[tokio::test]
@@ -186,7 +187,7 @@ async fn https_benchmark_command() {
         ready(&mut no_export).await;
         // Only the two files opened by the capture fixture should exist.
         assert_eq!(fs::read_dir(no_export.root.path()).unwrap().count(), 2);
-        drop(no_export);
+        no_export.finish_server().await;
         args.extend(["--ca-cert", "missing/ca.pem"]);
         let mut failed = Benchmark::start(&args);
         assert_eq!(failed.wait().await.code(), Some(1));
@@ -199,7 +200,7 @@ async fn https_benchmark_command() {
         assert!(connect(address, &connector(root, &[b"h2"]), DOMAIN).await.is_err());
         assert!(connect(address, &both, "wrong.example.test").await.is_err());
         http1_download(address, &both).await;
-        drop(server);
+        server.finish_server().await;
 
         for options in [&["--h2"][..], &["--h2", "--optimize"]] {
             let (server, address) = start(&SIZE.to_string(), options).await;
@@ -209,15 +210,8 @@ async fn https_benchmark_command() {
             http2_download(address, &connector(root, &[b"h2", b"http/1.1"])).await;
             http1_download(address, &connector(root, &[b"http/1.1"])).await;
             #[cfg(unix)]
-            {
-                use rustix::process::{Pid, Signal, kill_process};
-                let mut server = server;
-                let _idle = TcpStream::connect(address).await.unwrap();
-                assert!(server.child.try_wait().unwrap().is_none());
-                let pid = Pid::from_raw(server.child.id().try_into().unwrap()).unwrap();
-                kill_process(pid, Signal::TERM).unwrap();
-                assert!(server.wait().await.success(), "{}", server.diagnostics());
-            }
+            let _idle = TcpStream::connect(address).await.unwrap();
+            server.finish_server().await;
         }
         interrupted_download().await;
     })

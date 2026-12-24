@@ -92,7 +92,7 @@ async fn udp_service_lifecycle() {
         let peer = control.local_addr().unwrap();
         #[cfg(unix)]
         {
-            server.stop().await;
+            server.stop_on_unix().await;
             assert_eq!(control.read(&mut [0]).await.unwrap(), 0);
         }
         #[cfg(not(unix))]

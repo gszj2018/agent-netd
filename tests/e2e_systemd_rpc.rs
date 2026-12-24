@@ -64,7 +64,7 @@ async fn systemd_activation_and_mode_consistency() {
     let result = run_cli(&root, &["reload", "--rpc-tcp", &rpc_address.to_string()]);
     assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
     assert!(String::from_utf8_lossy(&result.stdout).contains("generation 2"));
-    server.stop().await;
+    server.stop_on_unix().await;
     // The activated TCP descriptor has no remaining owner in the service.
     // A fresh bind can be affected by TCP TIME_WAIT, so use the actual RPC call.
     assert!(
@@ -86,7 +86,7 @@ async fn systemd_activation_and_mode_consistency() {
     .await;
     let result = run_cli(&root, &["reload", "--rpc-unix", path.to_str().unwrap()]);
     assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
-    server.stop().await;
+    server.stop_on_unix().await;
     assert!(path.exists(), "systemd owns the activation path");
     fs::remove_file(path).unwrap();
     drop(server);

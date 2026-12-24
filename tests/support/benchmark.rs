@@ -4,11 +4,9 @@ use std::{
     fs::{self, File},
     path::PathBuf,
     process::{Child, Command, ExitStatus, Stdio},
-    time::Duration,
 };
 
 use tempfile::TempDir;
-use tokio::time::sleep;
 
 pub(crate) struct Benchmark {
     pub(crate) child: Child,
@@ -46,12 +44,11 @@ impl Benchmark {
     }
 
     pub(crate) async fn wait(&mut self) -> ExitStatus {
-        loop {
-            if let Some(status) = self.child.try_wait().unwrap() {
-                return status;
-            }
-            sleep(Duration::from_millis(10)).await;
-        }
+        super::e2e::wait_for_exit(&mut self.child).await
+    }
+
+    pub(crate) async fn finish_server(mut self) {
+        super::e2e::stop_on_unix(&mut self.child, &self.stderr).await;
     }
 }
 

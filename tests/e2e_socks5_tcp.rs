@@ -172,7 +172,7 @@ async fn socks5_tcp_service_and_audit() {
             peer.read_exact(&mut bytes).await.unwrap();
             let mut pending = server.connect().await;
             negotiate(&mut pending).await;
-            server.stop().await;
+            server.stop_on_unix().await;
             assert_closed(&mut active).await;
             assert_closed(&mut peer).await;
             assert_closed(&mut pending).await;
@@ -222,7 +222,7 @@ async fn verify_upstream() {
     let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let direct = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let target = direct.local_addr().unwrap();
-    let server = Server::start(&root, |main, policy| {
+    let mut server = Server::start(&root, |main, policy| {
         policy["acl"]["rules"]
             .as_sequence_mut()
             .unwrap()
@@ -302,6 +302,7 @@ async fn verify_upstream() {
         assert!(timeout(Duration::from_millis(100), upstream.accept()).await.is_err());
         assert!(timeout(Duration::from_millis(100), direct.accept()).await.is_err());
 
+        server.stop_on_unix().await;
         let records = server.records();
         for (end, route) in [
             (completed, Some("upstream")),
@@ -329,13 +330,11 @@ async fn verify_upstream() {
 async fn verify_disabled_access_log() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().canonicalize().unwrap();
-    let server = Server::start(&root, |main, _| {
+    let mut server = Server::start(&root, |main, _| {
         main["logging"]["access"]["enabled"] = false.into();
         set_io_optimizations(main, false);
     })
     .await;
-    #[cfg(unix)]
-    let mut server = server;
     timeout(Duration::from_secs(10), async {
         let target = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = target.local_addr().unwrap();
@@ -363,8 +362,7 @@ async fn verify_disabled_access_log() {
         assert_closed(&mut client).await;
         assert!(timeout(Duration::from_millis(100), target.accept()).await.is_err());
 
-        #[cfg(unix)]
-        server.stop().await;
+        server.stop_on_unix().await;
         assert!(fs::read(&server.stdout).unwrap().is_empty());
         assert!(
             fs::read_to_string(&server.stderr)

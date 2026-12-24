@@ -138,6 +138,7 @@ impl Server {
     pub(crate) async fn hangup(&mut self, generation: u64) {
         assert!(self.child.try_wait().unwrap().is_none());
         use rustix::process::{Pid, Signal, kill_process};
+        // As in stop_on_unix, PID reuse is prevented only while no other code or SIGCHLD policy reaps the child.
         kill_process(Pid::from_raw(self.child.id().try_into().unwrap()).unwrap(), Signal::HUP).unwrap();
         timeout(Duration::from_secs(5), async {
             loop {
@@ -157,30 +158,8 @@ impl Server {
         .expect("SIGHUP reload deadline");
     }
 
-    #[cfg(unix)]
-    pub(crate) async fn stop(&mut self) {
-        assert!(self.child.try_wait().unwrap().is_none());
-        // Send SIGTERM only to the still-owned child. No process discovery or group signal.
-        let status = Command::new("kill")
-            .args(["-TERM", &self.child.id().to_string()])
-            .status()
-            .unwrap();
-        assert!(status.success());
-        timeout(Duration::from_secs(5), async {
-            loop {
-                if let Some(status) = self.child.try_wait().unwrap() {
-                    assert!(
-                        status.success(),
-                        "service exit failed: {}",
-                        fs::read_to_string(&self.stderr).unwrap()
-                    );
-                    break;
-                }
-                sleep(Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .expect("shutdown deadline");
+    pub(crate) async fn stop_on_unix(&mut self) {
+        super::e2e::stop_on_unix(&mut self.child, &self.stderr).await;
     }
 }
 

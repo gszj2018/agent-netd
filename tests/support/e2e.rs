@@ -1,10 +1,43 @@
 use std::{
     io::{Read, Seek, SeekFrom},
     path::Path,
-    process::{Command, Output, Stdio},
+    process::{Child, Command, ExitStatus, Output, Stdio},
     thread,
     time::{Duration, Instant},
 };
+
+pub(super) async fn wait_for_exit(child: &mut Child) -> ExitStatus {
+    loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            return status;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+#[cfg(unix)]
+pub(super) async fn stop_on_unix(child: &mut Child, stderr: &Path) {
+    use rustix::process::{Pid, Signal, kill_process};
+
+    let diagnostics = || std::fs::read_to_string(stderr).unwrap();
+    assert!(
+        child.try_wait().unwrap().is_none(),
+        "child exited early: {}",
+        diagnostics()
+    );
+    // Signal only the child, never the process group. Even if it exits after try_wait, its PID stays reserved
+    // until reaped. This requires the fixture to be the sole reaper and SIGCHLD auto-reaping to be disabled.
+    let pid = Pid::from_raw(child.id().try_into().unwrap()).unwrap();
+    kill_process(pid, Signal::TERM).unwrap();
+    let status = tokio::time::timeout(Duration::from_secs(5), wait_for_exit(child))
+        .await
+        .expect("child shutdown deadline");
+    assert!(status.success(), "child exit failed ({status}): {}", diagnostics());
+}
+
+// Other platforms retain the fixture's existing Drop cleanup.
+#[cfg(not(unix))]
+pub(super) async fn stop_on_unix(_child: &mut Child, _stderr: &Path) {}
 
 pub(crate) fn run_cli(cwd: &Path, args: &[&str]) -> Output {
     let mut command = Command::new(env!("CARGO_BIN_EXE_agent-netd"));

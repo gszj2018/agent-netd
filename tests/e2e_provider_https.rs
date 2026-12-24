@@ -236,7 +236,7 @@ async fn check_h2_opt_in(via_socks: bool) {
     let port = listener.local_addr().unwrap().port();
     let reservation = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let rpc = reservation.local_addr().unwrap().to_string();
-    let server = Server::start_with_args(
+    let mut server = Server::start_with_args(
         &root,
         |main, policy| {
             drop(reservation);
@@ -354,17 +354,19 @@ async fn check_h2_opt_in(via_socks: bool) {
     assert!(String::from_utf8_lossy(&output.stdout).contains("generation 2"));
     exchange(original, false, "old-key").await;
     exchange(open(&server).await, false, "new-key").await;
+    server.stop_on_unix().await;
     drop(server);
 
     // Restart with the edited configuration, reserving a fresh listen address for the child.
     let saved_policy = fs::read_to_string(root.join("policy.yaml")).unwrap();
-    let server = Server::start(&root, |new_main, policy| {
+    let mut server = Server::start(&root, |new_main, policy| {
         main["server"]["listen"] = new_main["server"]["listen"].clone();
         *new_main = main;
         *policy = yaml_serde::from_str(&saved_policy).unwrap();
     })
     .await;
     exchange(open(&server).await, true, "new-key").await;
+    server.stop_on_unix().await;
 }
 
 #[tokio::test]
@@ -706,7 +708,7 @@ async fn provider_https_service() {
                 let mut server = server;
                 let idle = connect(&server, domain, port, &root, downstream_h2).await;
                 let address = idle.get_ref().0.local_addr().unwrap();
-                server.stop().await;
+                server.stop_on_unix().await;
                 server.wait_for_end(address, "shutdown").await;
                 server
             };

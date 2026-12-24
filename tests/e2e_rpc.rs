@@ -43,9 +43,7 @@ async fn rpc_endpoints_and_reload() {
         let reservation = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let address = reservation.local_addr().unwrap();
         let address_arg = address.to_string();
-        let server = Server::start_with_args(&root, |_, _| drop(reservation), &["--rpc-tcp", &address_arg]).await;
-        #[cfg(unix)]
-        let mut server = server;
+        let mut server = Server::start_with_args(&root, |_, _| drop(reservation), &["--rpc-tcp", &address_arg]).await;
         let target = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let mut old = connect(&server, target.local_addr().unwrap(), 0).await;
         let (mut peer, _) = target.accept().await.unwrap();
@@ -126,8 +124,7 @@ async fn rpc_endpoints_and_reload() {
             server.wait_for_end(denied.local_addr().unwrap(), "denied").await["generation"],
             3
         );
-        #[cfg(unix)]
-        server.stop().await;
+        server.stop_on_unix().await;
         drop(server);
         assert!(!run_cli(&root, &["reload", "--rpc-tcp", &address_arg]).status.success());
         verify_local_endpoint().await;
@@ -143,7 +140,7 @@ async fn rpc_endpoints_and_reload() {
                 server.wait_for_end(denied.local_addr().unwrap(), "denied").await["generation"],
                 2
             );
-            server.stop().await;
+            server.stop_on_unix().await;
         }
     })
     .await
@@ -164,9 +161,7 @@ async fn verify_local_endpoint() {
             root.file_name().unwrap().to_string_lossy()
         ),
     );
-    let server = Server::start_with_args(&root, |_, _| {}, &[flag, &name]).await;
-    #[cfg(unix)]
-    let mut server = server;
+    let mut server = Server::start_with_args(&root, |_, _| {}, &[flag, &name]).await;
     let result = run_cli(&root, &["reload", flag, &name]);
     assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
     assert!(String::from_utf8_lossy(&result.stdout).contains("generation 2"));
@@ -177,10 +172,8 @@ async fn verify_local_endpoint() {
             .create(&name)
             .is_err()
     );
+    server.stop_on_unix().await;
     #[cfg(unix)]
-    {
-        server.stop().await;
-        assert!(!Path::new(&name).exists());
-    }
+    assert!(!Path::new(&name).exists());
     drop(server);
 }
