@@ -16,10 +16,7 @@ use crate::{
     relay::{self, TransferStats},
 };
 
-use self::{
-    macros::{retry, tokio_protocol},
-    tls::TokioTls,
-};
+use self::{macros::tokio_protocol, tls::TokioTls};
 use super::{Connector, Listener, ProtocolWrite, Service, Session, Stream, TransferError, protocol};
 
 mod macros;
@@ -99,7 +96,10 @@ async fn receive<T>(
     let mut field = [0; protocol::MAX_FIELD];
     let mut filled = 0;
     while filled < length {
-        let count = retry!(reader.read(&mut field[filled..length]).await)?;
+        let count = match reader.read(&mut field[filled..length]).await {
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            result => result?,
+        };
         filled += count;
         if !exact {
             break;

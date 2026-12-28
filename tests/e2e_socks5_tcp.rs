@@ -170,14 +170,14 @@ async fn socks5_tcp_service_and_audit() {
             active.write_all(b"active").await.unwrap();
             let mut bytes = [0; 6];
             peer.read_exact(&mut bytes).await.unwrap();
+            assert_eq!(&bytes, b"active");
             let mut pending = server.connect().await;
             negotiate(&mut pending).await;
             server.stop_on_unix().await;
             assert_closed(&mut active).await;
             assert_closed(&mut peer).await;
             assert_closed(&mut pending).await;
-            let shutdown = server.wait_for_end(active.local_addr().unwrap(), "shutdown").await;
-            assert_eq!(shutdown["bytes"]["client_to_target"], 6);
+            server.wait_for_end(active.local_addr().unwrap(), "shutdown").await;
             server.wait_for_end(pending.local_addr().unwrap(), "shutdown").await;
         }
     })

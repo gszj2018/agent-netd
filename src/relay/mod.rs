@@ -1,12 +1,9 @@
 //! Relay modes, transfer statistics and generic bidirectional copying.
 
-use std::{
-    io,
-    pin::Pin,
-    task::{Context, Poll},
-};
+use std::io;
 
-use tokio::io::{AsyncRead, AsyncWrite, ReadBuf, copy_bidirectional_with_sizes};
+use tokio::io::{AsyncRead, AsyncWrite, copy_bidirectional_with_sizes};
+
 pub(crate) mod udp;
 
 #[cfg(test)]
@@ -20,6 +17,9 @@ pub enum RelayMode {
     ProviderHttps,
 }
 
+/// Exact directional payload totals for completed sessions within the `u64` range, not proof of peer delivery.
+/// Count transparent TCP writes, payloads of successfully sent UDP datagrams, or body data handed to HTTP.
+/// Other outcomes are best effort: either total may be incomplete or zero.
 #[derive(Default, Debug, serde::Serialize)]
 pub struct TransferStats {
     pub client_to_target: u64,
@@ -33,37 +33,8 @@ pub(crate) fn is_connection_closed(error: &io::Error) -> bool {
     )
 }
 
-/// Count bytes actually written, including partial progress before an error or cancellation.
-struct Metered<'a, S> {
-    stream: &'a mut S,
-    written: &'a mut u64,
-}
-
-impl<S: AsyncRead + Unpin> AsyncRead for Metered<'_, S> {
-    fn poll_read(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut *self.stream).poll_read(cx, buf)
-    }
-}
-
-impl<S: AsyncWrite + Unpin> AsyncWrite for Metered<'_, S> {
-    fn poll_write(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
-        let result = Pin::new(&mut *self.stream).poll_write(cx, buf);
-        if let Poll::Ready(Ok(n)) = result {
-            *self.written = self.written.saturating_add(n as u64);
-        }
-        result
-    }
-
-    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut *self.stream).poll_flush(cx)
-    }
-
-    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut *self.stream).poll_shutdown(cx)
-    }
-}
-
 /// Copy both directions using `buffer_size` bytes per direction.
+/// Tokio reports both totals only when the copy completes successfully.
 ///
 /// # Panics
 ///
@@ -78,15 +49,7 @@ where
     A: AsyncRead + AsyncWrite + Unpin,
     B: AsyncRead + AsyncWrite + Unpin,
 {
-    let mut client = Metered {
-        stream: client,
-        written: &mut stats.target_to_client,
-    };
-    let mut target = Metered {
-        stream: target,
-        written: &mut stats.client_to_target,
-    };
-    copy_bidirectional_with_sizes(&mut client, &mut target, buffer_size, buffer_size)
-        .await
-        .map(|_| ())
+    (stats.client_to_target, stats.target_to_client) =
+        copy_bidirectional_with_sizes(client, target, buffer_size, buffer_size).await?;
+    Ok(())
 }

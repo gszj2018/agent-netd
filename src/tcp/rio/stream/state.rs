@@ -371,11 +371,14 @@ impl IoState {
         Ok(())
     }
 
-    pub(super) async fn send_segments(&self, segments: &mut [IoSlice<'_>], control: &Control) -> io::Result<()> {
-        let mut segments = protocol::Segments(segments);
-        while let Some(bufs) = segments.remaining() {
-            let count = poll_fn(|cx| self.poll_write_vectored(cx, bufs, control)).await?;
-            segments.advance(count)?;
+    pub(super) async fn send_segments(&self, mut segments: &mut [IoSlice<'_>], control: &Control) -> io::Result<()> {
+        while let Some(first) = segments.iter().position(|buf| !buf.is_empty()) {
+            segments = &mut segments[first..];
+            let count = poll_fn(|cx| self.poll_write_vectored(cx, segments, control)).await?;
+            if count == 0 {
+                return Err(io::ErrorKind::WriteZero.into());
+            }
+            IoSlice::advance_slices(&mut segments, count);
         }
         Ok(())
     }

@@ -66,20 +66,3 @@ pub(super) fn encode_field(bytes: &mut [u8], encode: impl FnOnce(&mut [u8]) -> i
     }
     Ok(())
 }
-
-pub(super) struct Segments<'s, 'a>(pub(super) &'s mut [IoSlice<'a>]);
-
-impl Segments<'_, '_> {
-    pub(super) fn remaining(&self) -> Option<&[IoSlice<'_>]> {
-        let first = self.0.iter().position(|buf| !buf.is_empty())?;
-        Some(&self.0[first..])
-    }
-
-    pub(super) fn advance(&mut self, count: usize) -> io::Result<()> {
-        if count == 0 {
-            return Err(ErrorKind::WriteZero.into());
-        }
-        IoSlice::advance_slices(&mut self.0, count);
-        Ok(())
-    }
-}

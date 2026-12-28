@@ -348,8 +348,6 @@ async fn cancellation_drains_completions_and_releases_session_capacity() {
             transfer.cancel();
             let outcome = transfer.wait().await;
             outcome.result.unwrap();
-            assert_eq!(outcome.stats.client_to_target, 7);
-            assert_eq!(outcome.stats.target_to_client, 0);
             assert!(
                 pin!(scope.wait())
                     .poll(&mut Context::from_waker(Waker::noop()))
@@ -369,7 +367,7 @@ async fn cancellation_drains_completions_and_releases_session_capacity() {
 }
 
 #[tokio::test]
-async fn connection_closure_ends_both_directions_with_completed_counts() {
+async fn connection_closure_ends_both_directions() {
     timeout(Duration::from_secs(10), async {
         let mut settings = rio_settings(BUFFER_SIZE);
         settings.depth = 4;
@@ -395,8 +393,6 @@ async fn connection_closure_ends_both_directions_with_completed_counts() {
             let outcome = transfer.wait().await;
             let error = outcome.result.unwrap_err();
             assert!(is_connection_closed(&error), "{error:?}");
-            assert_eq!(outcome.stats.client_to_target, if downstream_closed { 0 } else { 9 });
-            assert_eq!(outcome.stats.target_to_client, if downstream_closed { 9 } else { 0 });
             assert!(
                 pin!(scope.wait())
                     .poll(&mut Context::from_waker(Waker::noop()))

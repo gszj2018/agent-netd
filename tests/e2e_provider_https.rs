@@ -649,16 +649,19 @@ async fn provider_https_service() {
                 // A second SOCKS5 session must not use the first session's
                 // upstream TCP connection, even while the first is alive.
                 let second = connect(&server, domain, port, &root, false).await;
+                let second_address = second.get_ref().0.local_addr().unwrap();
                 let (mut second_sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(second))
                     .await
                     .unwrap();
                 client_tasks.spawn(async move {
                     let _ = connection.await;
                 });
-                let response = second_sender
-                    .send_request(request("/second-session", None))
-                    .await
-                    .unwrap();
+                // End this session normally before stopping the client tasks so both body totals are available.
+                let mut second_request = request("/second-session", None);
+                second_request
+                    .headers_mut()
+                    .insert(header::CONNECTION, "close".parse().unwrap());
+                let response = second_sender.send_request(second_request).await.unwrap();
                 assert_eq!(response.status(), StatusCode::ACCEPTED);
                 assert_eq!(
                     response.into_body().collect().await.unwrap().to_bytes(),
@@ -670,6 +673,9 @@ async fn provider_https_service() {
                     observed,
                     ("/second-session".into(), None, Bytes::from_static(b"payload"))
                 );
+                let end = server.wait_for_end(second_address, "completed").await;
+                assert_eq!(end["bytes"]["client_to_target"], b"payload".len());
+                assert_eq!(end["bytes"]["target_to_client"], b"response".len());
                 drop(sender);
                 drop(second_sender);
             }

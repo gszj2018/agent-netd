@@ -1,25 +1,12 @@
-// Retry transient Tokio operations, not terminal errors stored by a completion backend.
-macro_rules! retry {
-    ($operation:expr) => {
-        loop {
-            match $operation {
-                Err(error) if error.kind() == ::std::io::ErrorKind::Interrupted => continue,
-                result => break result,
-            }
-        }
-    };
-}
-
 // Opt in only the Tokio stream and the in-memory protocol fixtures.
 macro_rules! tokio_protocol {
     ($stream:ty) => {
         const _: () = {
             use ::std::io::{self, IoSlice};
-            use ::tokio::io::AsyncWriteExt;
+            use ::tokio_util::io::write_all_vectored;
             use $crate::tcp::{
                 ProtocolRead, ProtocolWrite,
-                protocol::Segments,
-                tokio::{macros::retry, receive, send_buffered},
+                tokio::{receive, send_buffered},
             };
 
             impl ProtocolRead for $stream {
@@ -50,16 +37,11 @@ macro_rules! tokio_protocol {
                 }
 
                 async fn send_segments(&mut self, segments: &mut [IoSlice<'_>]) -> io::Result<()> {
-                    let mut segments = Segments(segments);
-                    while let Some(bufs) = segments.remaining() {
-                        let count = retry!(self.write_vectored(bufs).await)?;
-                        segments.advance(count)?;
-                    }
-                    Ok(())
+                    write_all_vectored(self, segments).await
                 }
             }
         };
     };
 }
 
-pub(super) use {retry, tokio_protocol};
+pub(super) use tokio_protocol;
