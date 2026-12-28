@@ -14,7 +14,8 @@ use hyper::{
 };
 use hyper_util::rt::{TokioIo, TokioTimer};
 use rustls::ServerConfig;
-use tokio::{runtime, sync::watch, task::JoinSet};
+use tokio::{runtime, task::JoinSet};
+use tokio_util::sync::CancellationToken;
 
 use crate::{
     config::runtime::{IoOptimizeConfig, RioConfig},
@@ -112,7 +113,7 @@ async fn serve<S: Service>(
 ) -> Result<()> {
     let mut service = S::start(config, MAX_CONNECTIONS).await.map_err(service_error)?;
     let mut sessions = JoinSet::new();
-    let (stop, _) = watch::channel(());
+    let stop = CancellationToken::new();
     let result = tokio::select! {
         biased;
         signal = super::shutdown() => signal.map_err(service_error),
@@ -125,7 +126,7 @@ async fn serve<S: Service>(
             accept_connections(&mut service, listener, &mut sessions, &stop, tls, download).await.map_err(service_error)
         } => result,
     };
-    drop(stop);
+    stop.cancel();
     let shutdown = service.shutdown().await.map_err(service_error);
     let mut result = result.and(shutdown);
     while let Some(joined) = sessions.join_next().await {
@@ -140,7 +141,7 @@ async fn accept_connections<S: Service>(
     service: &mut S,
     mut listener: S::Listener,
     sessions: &mut JoinSet<()>,
-    stop: &watch::Sender<()>,
+    stop: &CancellationToken,
     tls: Arc<ServerConfig>,
     download: Download,
 ) -> io::Result<()> {
@@ -162,7 +163,7 @@ async fn accept_connections<S: Service>(
                     stream,
                     tls.clone(),
                     download.clone(),
-                    stop.subscribe(),
+                    stop.clone(),
                 ));
             }
             Err(error) if is_connection_closed(&error) => continue,
@@ -176,16 +177,13 @@ async fn connection<S: Session>(
     mut stream: S::Stream,
     config: Arc<ServerConfig>,
     download: Download,
-    mut stop: watch::Receiver<()>,
+    stop: CancellationToken,
 ) {
     session.track_downstream(&stream);
     let tasks = Tasks::new();
-    tokio::select! {
-        biased;
-        _ = stop.changed() => {}
-        result = serve_http::<S::Tls>(&mut stream, config, download, &tasks) => if let Err(message) = result {
-            eprintln!("HTTPS benchmark: {message}");
-        },
+    let http = serve_http::<S::Tls>(&mut stream, config, download, &tasks);
+    if let Some(Err(message)) = stop.run_until_cancelled(http).await {
+        eprintln!("HTTPS benchmark: {message}");
     }
     tasks.shutdown().await;
     drop(stream);

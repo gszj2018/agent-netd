@@ -2,12 +2,8 @@
 
 use std::{io, sync::Arc};
 
-use tokio::{
-    runtime,
-    sync::{Semaphore, watch},
-    task::JoinSet,
-    time::Instant,
-};
+use tokio::{runtime, sync::Semaphore, task::JoinSet, time::Instant};
+use tokio_util::sync::CancellationToken;
 
 use crate::{
     audit::{AuditLog, SessionContext},
@@ -112,7 +108,7 @@ async fn run<S: Service>(
     let udp_slots = Arc::new(Semaphore::new(
         config.static_config.limits.max_udp_associations as usize,
     ));
-    let (force_stop, stop_receiver) = watch::channel(false);
+    let force_stop = CancellationToken::new();
     let mut sessions = JoinSet::new();
     let mut session_id = 0u64;
     let mut accept_retry_at = None;
@@ -156,7 +152,7 @@ async fn run<S: Service>(
                 rpc_retry_at = None;
                 match incoming {
                     Ok(stream) => {
-                        rpc_sessions.spawn(rpc::server::serve(stream, coordinator.clone(), stop_receiver.clone()));
+                        rpc_sessions.spawn(rpc::server::serve(stream, coordinator.clone(), force_stop.clone()));
                     }
                     Err(source) => match classify_accept_error(&source) {
                         AcceptErrorAction::Retry => continue,
@@ -191,7 +187,7 @@ async fn run<S: Service>(
                         let config = coordinator.snapshot();
                         let context = SessionContext { session_id, generation: config.generation, client: peer };
                         let session_audit = audit.for_session(config.static_config.logging.access.enabled);
-                        sessions.spawn(socks5::serve(client, context, config, session_audit, stop_receiver.clone(), udp_slots.clone(), tcp_service.session()));
+                        sessions.spawn(socks5::serve(client, context, config, session_audit, force_stop.clone(), udp_slots.clone(), tcp_service.session()));
                     }
                     Err(source) => match classify_accept_error(&source) {
                         AcceptErrorAction::Retry => continue,
@@ -215,7 +211,7 @@ async fn run<S: Service>(
         drop(listener);
         tracing::info!("RPC listener stopped");
     }
-    force_stop.send_replace(true);
+    force_stop.cancel();
     let tcp_result = tcp_service.shutdown().await.map_err(|source| {
         tracing::error!(kind = ?source.kind(), os_error = source.raw_os_error(), "TCP worker shutdown failed");
         Error::Service {

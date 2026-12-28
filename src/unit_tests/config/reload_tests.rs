@@ -2,6 +2,7 @@ use std::time::Duration;
 
 use secrecy::ExposeSecret;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio_util::sync::CancellationToken;
 
 use crate::{
     config::load_config,
@@ -130,8 +131,7 @@ fn shutdown_rejects_queued_call() {
 async fn rpc_reload(coordinator: Arc<Coordinator>, id: u64) -> serde_json::Value {
     // Keep the transport open to observe the coordinator's answer rather than a shutdown-induced EOF.
     let (client, server) = tokio::io::duplex(1024);
-    let (_stop, stop) = tokio::sync::watch::channel(false);
-    let connection = crate::rpc::server::serve(Box::new(server), coordinator, stop);
+    let connection = crate::rpc::server::serve(Box::new(server), coordinator, CancellationToken::new());
     let request = async {
         let mut client = BufReader::new(client);
         let request = serde_json::json!({"id": id, "method": "reload"});

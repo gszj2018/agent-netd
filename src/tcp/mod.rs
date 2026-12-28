@@ -61,6 +61,10 @@ pub enum TransferError {
     #[error("pending protocol write failed during handoff: {0}")]
     Handoff(#[source] io::Error),
 
+    /// The backend cancelled the operation before normal completion.
+    #[error("transfer cancelled")]
+    Cancelled,
+
     /// Any other failure, including resource reservation, TLS negotiation and forwarding.
     #[error(transparent)]
     General(#[from] io::Error),

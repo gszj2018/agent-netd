@@ -299,7 +299,7 @@ impl Engine {
         }
         for session in self.transfers.values_mut() {
             if stopping || session.cancelled() {
-                session.close(Ok(()));
+                session.cancel();
             }
         }
         self.finish_closed();
@@ -551,7 +551,7 @@ impl Engine {
         let connections = ids.map(|id| self.connections.remove(&id).unwrap());
         let mut session = TransferState::new(connections, streams, cancelled, result);
         if stopping {
-            session.close(Ok(()));
+            session.cancel();
         } else {
             session.start(&mut self.pool);
         }

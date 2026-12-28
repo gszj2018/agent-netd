@@ -2,7 +2,8 @@
 
 use std::{sync::Arc, time::Instant};
 
-use tokio::sync::{Semaphore, watch};
+use tokio::sync::Semaphore;
+use tokio_util::sync::CancellationToken;
 
 use crate::{
     audit::{AuditLog, Event, Outcome, SessionContext, Target},
@@ -38,7 +39,7 @@ pub async fn serve<S: tcp::Session>(
     context: SessionContext,
     config: Arc<RuntimeConfig>,
     audit: AuditLog,
-    mut force_stop: watch::Receiver<bool>,
+    force_stop: CancellationToken,
     udp_slots: Arc<Semaphore>,
     mut tcp: S,
 ) {
@@ -53,11 +54,10 @@ pub async fn serve<S: tcp::Session>(
         provider: None,
         tcp,
     };
-    let outcome = tokio::select! {
-        biased;
-        _ = force_stop.wait_for(|stop| *stop) => Outcome::Shutdown,
-        outcome = session.run(client, &audit, &udp_slots) => outcome,
-    };
+    let outcome = force_stop
+        .run_until_cancelled(session.run(client, &audit, &udp_slots))
+        .await
+        .unwrap_or(Outcome::Shutdown);
     if let Some(provider) = session.provider.take() {
         provider.finish(&mut session.stats, outcome).await;
     }
@@ -165,6 +165,7 @@ impl<S: tcp::Session> Session<S> {
             };
             match S::Tls::prepare(&mut client).await {
                 Ok(()) => {}
+                Err(TransferError::Cancelled) => return Outcome::Shutdown,
                 Err(TransferError::Handoff(error)) => {
                     return self.with_diagnose_io("handshake", &error, Outcome::IoError);
                 }
@@ -207,6 +208,7 @@ impl<S: tcp::Session> Session<S> {
         }
         match self.tcp.transfer(client, connected.stream, &mut self.stats).await {
             Ok(()) => Outcome::Completed,
+            Err(TransferError::Cancelled) => Outcome::Shutdown,
             Err(TransferError::Handoff(error)) => self.with_diagnose_io("handoff", &error, Outcome::IoError),
             Err(TransferError::General(error)) if relay::is_connection_closed(&error) => Outcome::ConnectionClosed,
             Err(TransferError::General(error)) => self.with_diagnose_io("relay", &error, Outcome::IoError),

@@ -15,11 +15,12 @@ use tempfile::TempDir;
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream},
-    sync::{Semaphore, oneshot, watch},
+    sync::{Semaphore, oneshot},
     task::{JoinHandle, JoinSet},
     time::timeout,
 };
 use tokio_rustls::{TlsAcceptor, client::TlsStream};
+use tokio_util::sync::CancellationToken;
 
 use agent_netd::{
     audit::{AuditLog, Event, SessionContext},
@@ -128,14 +129,14 @@ impl Fixture {
     async fn run<S: Service>(
         &self,
         audit: AuditLog,
-        exercise: impl AsyncFnOnce(TlsStream<TcpStream>, watch::Sender<bool>),
+        exercise: impl AsyncFnOnce(TlsStream<TcpStream>, CancellationToken),
     ) {
         let config = self.config.clone();
         let service = S::start(&config.static_config.optimize.io, 1).await.unwrap();
         let mut listener = service.bind("127.0.0.1:0".parse().unwrap()).await.unwrap();
         let (client, accepted) = tokio::join!(TcpStream::connect(listener.local_addr().unwrap()), listener.accept());
         let (stream, peer) = accepted.unwrap();
-        let (force, stop) = watch::channel(false);
+        let stop = CancellationToken::new();
         let session = serve(
             stream,
             SessionContext {
@@ -145,14 +146,14 @@ impl Fixture {
             },
             config,
             audit,
-            stop,
+            stop.clone(),
             Arc::new(Semaphore::new(1)),
             service.session(),
         );
         let peers = async {
             let h2 = self.config.static_config.provider_tls.h2;
             let client = connect_tls(client.unwrap(), "localhost", self.port, self.temp.path(), h2).await;
-            exercise(client, force.clone()).await;
+            exercise(client, stop).await;
         };
         tokio::join!(session, peers);
         drop(listener);
@@ -191,7 +192,7 @@ async fn check_cancellation<S: Service>(stage: Stage) {
                     let mut hello = vec![0; u16::from_be_bytes([header[3], header[4]]) as usize];
                     remote.read_exact(&mut hello).await.unwrap();
                     assert_eq!(hello[0], 1);
-                    force.send_replace(true);
+                    force.cancel();
                 }
                 Stage::EventStream => {
                     let mut tls = fixture.upstream.accept(&mut remote).await.unwrap();
@@ -390,7 +391,7 @@ async fn shutdown_drains_a_backpressured_http_completion_exactly_once() {
                 remote.write_all(b"b").await.unwrap();
                 remote.flush().await.unwrap();
                 assert_eq!(client.read_u8().await.unwrap(), b'b');
-                force.send_replace(true);
+                force.cancel();
                 // The upstream must be retired before we allow the blocked completion to reach the writer.
                 wait_for_upstream_close(remote.into_inner().0).await;
                 resume.send(Ok(())).unwrap();

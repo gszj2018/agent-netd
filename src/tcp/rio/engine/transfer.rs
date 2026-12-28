@@ -10,7 +10,7 @@ use std::{
 
 use windows_sys::Win32::Networking::WinSock::RIORESULT;
 
-use crate::relay::TransferStats;
+use crate::{relay::TransferStats, tcp::TransferError};
 
 use super::{
     super::{
@@ -65,7 +65,7 @@ pub(super) struct TransferState {
     cancelled: Arc<AtomicBool>,
     result: Reply<TransferResult>,
     stats: TransferStats,
-    closing: Option<io::Result<()>>,
+    closing: Option<Result<(), TransferError>>,
 }
 
 impl TransferState {
@@ -92,7 +92,7 @@ impl TransferState {
 
     pub(super) fn start(&mut self, pool: &mut BufferPool) {
         if self.cancelled() {
-            self.close(Ok(()));
+            self.cancel();
             return;
         }
         let result = (|| {
@@ -106,8 +106,7 @@ impl TransferState {
             ]);
             for index in 0..2 {
                 if self.cancelled() {
-                    self.close(Ok(()));
-                    return Ok(());
+                    return Err(TransferError::Cancelled);
                 }
                 self.directions.as_mut().unwrap()[index].pump(index, &self.connections)?;
             }
@@ -135,7 +134,11 @@ impl TransferState {
             || self.connections.iter().any(Connection::cancelled)
     }
 
-    pub(super) fn close(&mut self, result: io::Result<()>) {
+    pub(super) fn cancel(&mut self) {
+        self.close(Err(TransferError::Cancelled));
+    }
+
+    fn close(&mut self, result: Result<(), TransferError>) {
         if self.closing.is_none() {
             self.closing = Some(result);
             // RQs close with their sockets. Keep buffers and queue tracking until all
@@ -167,7 +170,7 @@ impl TransferState {
         let mut consumed = 0;
         for record in records {
             if stopping || self.cancelled() {
-                self.close(Ok(()));
+                self.cancel();
             }
             self.completed(record, &mut batch)?;
             consumed += 1;
@@ -185,12 +188,12 @@ impl TransferState {
                 return;
             }
             if self.cancelled() {
-                self.close(Ok(()));
+                self.cancel();
                 return;
             }
             let pipeline = &mut self.directions.as_mut().unwrap()[direction];
             if let Err(error) = pipeline.pump(direction, &self.connections) {
-                self.close(Err(error));
+                self.close(Err(error.into()));
             } else if pipeline.shut_down() {
                 self.check_eof();
             }
@@ -217,7 +220,7 @@ impl TransferState {
             return Ok(());
         }
         if completion.Status != 0 {
-            self.close(Err(io::Error::from_raw_os_error(completion.Status)));
+            self.close(Err(io::Error::from_raw_os_error(completion.Status).into()));
             return Ok(());
         }
         match pipeline.advance(request, operation, completion.BytesTransferred) {
@@ -226,7 +229,7 @@ impl TransferState {
                     self.flush(batch);
                 }
             }
-            Err(error) => self.close(Err(error)),
+            Err(error) => self.close(Err(error.into())),
         }
         Ok(())
     }
@@ -258,7 +261,7 @@ impl TransferState {
     }
 
     pub(super) fn fail(mut self) {
-        self.close(Err(stopped_error()));
+        self.close(Err(stopped_error().into()));
         let Self {
             connections,
             directions,
@@ -271,7 +274,7 @@ impl TransferState {
         drop(connections);
         drop(streams);
         let _ = result.send(Ok(TransferResult {
-            result: Err(stopped_error()),
+            result: Err(stopped_error().into()),
             stats,
         }));
     }

@@ -95,6 +95,7 @@ impl ProviderSession {
     pub(crate) async fn run<B: Backend>(&mut self, client: &mut B::Stream, server: Arc<ServerConfig>) -> Outcome {
         let (tls, h2) = match B::accept(client, server).await {
             Ok(tls) => tls,
+            Err(TransferError::Cancelled) => return Outcome::Shutdown,
             Err(TransferError::Handoff(error)) => {
                 tracing::debug!(
                     session_id = self.state.context.session_id,

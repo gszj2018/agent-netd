@@ -2,7 +2,8 @@
 
 use std::{io, sync::Arc};
 
-use tokio::{io::BufReader, sync::watch};
+use tokio::io::BufReader;
+use tokio_util::sync::CancellationToken;
 
 use crate::config::reload::{Coordinator, ReloadError};
 
@@ -11,13 +12,8 @@ use super::{
     protocol::{Code, Frame, Response, parse_request, read_frame, write_message},
 };
 
-pub(crate) async fn serve(stream: Box<dyn Stream>, coordinator: Arc<Coordinator>, mut stop: watch::Receiver<bool>) {
-    let result = tokio::select! {
-        biased;
-        _ = stop.wait_for(|stopped| *stopped) => return,
-        result = serve_connection(stream, &coordinator) => result,
-    };
-    if let Err(error) = result {
+pub(crate) async fn serve(stream: Box<dyn Stream>, coordinator: Arc<Coordinator>, stop: CancellationToken) {
+    if let Some(Err(error)) = stop.run_until_cancelled(serve_connection(stream, &coordinator)).await {
         tracing::debug!(kind = ?error.kind(), os_error = error.raw_os_error(), "RPC connection ended with I/O error");
     }
 }

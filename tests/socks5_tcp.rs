@@ -9,9 +9,10 @@ use std::{
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream},
-    sync::{Semaphore, watch},
+    sync::Semaphore,
     time::timeout,
 };
+use tokio_util::sync::CancellationToken;
 
 use tracing::instrument::WithSubscriber;
 
@@ -189,7 +190,7 @@ async fn terminal_replies_are_complete_before_control_eof() {
         let service = S::start(&config.static_config.optimize.io, 1).await.unwrap();
         let mut listener = service.bind("127.0.0.1:0".parse().unwrap()).await.unwrap();
         let (audit, writer) = AuditLog::start(io::sink());
-        let (_force, stop) = watch::channel(false);
+        let stop = CancellationToken::new();
         let [high, low] = listener.local_addr().unwrap().port().to_be_bytes();
         let cases = [
             (vec![5, 1, 2], vec![5, 255]),
@@ -288,7 +289,7 @@ async fn check_mapped_connect<S: Service>(
     .unwrap();
     let mut listener = service.bind("127.0.0.1:0".parse().unwrap()).await.unwrap();
     let (audit, writer) = AuditLog::start(io::sink());
-    let (_force, stop) = watch::channel(false);
+    let stop = CancellationToken::new();
     let mut client = TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
     let (stream, peer) = listener.accept().await.unwrap();
     let context = SessionContext {
@@ -360,7 +361,7 @@ async fn check_audit_failure<S: Service>() {
         let target = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let target_address = target.local_addr().unwrap();
         let (audit, writer) = AuditLog::start(FailAfterFirstWrite(false));
-        let (force, stop) = watch::channel(false);
+        let stop = CancellationToken::new();
         let mut client = TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
         let (stream, peer) = listener.accept().await.unwrap();
         let context = SessionContext {
@@ -438,7 +439,6 @@ async fn check_audit_failure<S: Service>() {
         existing.await.unwrap();
         drop(listener);
         service.shutdown().await.unwrap();
-        drop(force);
     })
     .await
     .unwrap();
@@ -475,7 +475,7 @@ async fn check_relay_termination<S: Service>(config: Arc<agent_netd::config::run
                 .with_writer(Mutex::new(diagnostics.try_clone().unwrap()))
                 .finish(),
         );
-        let (_force, stop) = watch::channel(false);
+        let stop = CancellationToken::new();
         // Graceful close, downstream reset, and upstream reset.
         let cases = [None, Some(true), Some(false)];
         for (index, reset_downstream) in cases.into_iter().enumerate() {
@@ -585,14 +585,14 @@ async fn rio_session_shutdown_drains_before_final_audit() {
         let address = target.local_addr().unwrap();
         let mut records = tempfile::tempfile().unwrap();
         let (audit, writer) = AuditLog::start(records.try_clone().unwrap());
-        let (force, stop) = watch::channel(false);
+        let stop = CancellationToken::new();
         let (client, accepted) = tokio::join!(
             TcpStream::connect(Listener::local_addr(&listener).unwrap()),
             Listener::accept(&mut listener),
         );
         let mut client = client.unwrap();
         let (stream, peer) = accepted.unwrap();
-        let task = tokio::spawn(serve(
+        let session = serve(
             stream,
             SessionContext {
                 session_id: 1,
@@ -601,22 +601,30 @@ async fn rio_session_shutdown_drains_before_final_audit() {
             },
             config,
             audit.clone(),
-            stop,
+            stop.clone(),
             Arc::new(Semaphore::new(1)),
             service.session(),
-        ));
-        assert_eq!(request(&mut client, address).await, 0);
-        let (mut peer, _) = target.accept().await.unwrap();
-        client.write_all(b"active").await.unwrap();
-        client.shutdown().await.unwrap();
-        let mut data = Vec::new();
-        peer.read_to_end(&mut data).await.unwrap();
-        assert_eq!(data, b"active");
-        // The forward direction is fully drained; the reverse receive remains pending.
+        );
+        tokio::pin!(session);
+        let exchange = async {
+            assert_eq!(request(&mut client, address).await, 0);
+            let (mut peer, _) = target.accept().await.unwrap();
+            client.write_all(b"active").await.unwrap();
+            client.shutdown().await.unwrap();
+            let mut data = Vec::new();
+            peer.read_to_end(&mut data).await.unwrap();
+            assert_eq!(data, b"active");
+            peer
+        };
+        let _peer = tokio::select! {
+            () = &mut session => panic!("session ended with the reverse receive pending"),
+            peer = exchange => peer,
+        };
+        // Make both cancellation and worker retirement ready before the session can poll again.
         drop(listener);
-        force.send_replace(true);
+        stop.cancel();
         service.shutdown().await.unwrap();
-        task.await.unwrap();
+        session.await;
         drop(audit);
         writer.await.unwrap().unwrap();
         records.seek(SeekFrom::Start(0)).unwrap();

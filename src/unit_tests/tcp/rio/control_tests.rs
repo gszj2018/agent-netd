@@ -9,7 +9,8 @@ use std::{
     time::Duration,
 };
 
-use tokio::{net::TcpListener, sync::watch, time::timeout};
+use tokio::{net::TcpListener, time::timeout};
+use tokio_util::sync::CancellationToken;
 
 use crate::{
     audit::{AuditLog, SessionContext},
@@ -105,7 +106,7 @@ async fn transfer_distinguishes_a_reset_during_either_write_from_a_relay_reset()
                 panic!("missing transfer command");
             };
             let outcome = TransferResult {
-                result: Err(io::ErrorKind::ConnectionReset.into()),
+                result: Err(TransferError::General(io::ErrorKind::ConnectionReset.into())),
                 stats: TransferStats::default(),
             };
             assert!(result.send(Ok(outcome)).is_ok());
@@ -131,7 +132,7 @@ fn serve(
     stream: RioStream,
     config: Arc<RuntimeConfig>,
     audit: AuditLog,
-    stop: watch::Receiver<bool>,
+    stop: CancellationToken,
     slots: Arc<Semaphore>,
 ) -> impl Future<Output = ()> {
     let tcp = controlled_session(client);
@@ -151,7 +152,7 @@ async fn udp_control_read_observes_a_late_reply_failure_and_releases_the_associa
         let config = session_config(&root);
         let path = root.join("audit.log");
         let (audit, writer) = AuditLog::start(fs::File::create(&path).unwrap());
-        let (_force, stop) = watch::channel(false);
+        let stop = CancellationToken::new();
         let (client, _commands) = controlled_client();
         let (stream, _buffer) = controlled_stream(&client, 1);
         let io = stream.io.clone();
@@ -204,7 +205,7 @@ async fn terminal_reply_hands_off_before_end_and_late_failure_does_not_rewrite_t
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().canonicalize().unwrap();
         let config = session_config(&root);
-        for stopping in [false, true] {
+        for (reply_ready, stopping) in [(true, false), (true, true), (false, true)] {
             let (client, _commands) = controlled_client();
             let (stream, _buffer) = controlled_stream(&client, 1);
             let io = stream.io.clone();
@@ -213,23 +214,26 @@ async fn terminal_reply_hands_off_before_end_and_late_failure_does_not_rewrite_t
             let ticket = scope.ticket().unwrap();
             let path = root.join("audit.log");
             let (audit, writer) = AuditLog::start(fs::File::create(&path).unwrap());
-            let (force, stop) = watch::channel(false);
+            let stop = CancellationToken::new();
             let slots = Arc::new(Semaphore::new(1));
-            let mut session = pin!(serve(client, stream, config.clone(), audit, stop, slots));
+            let mut session = pin!(serve(client, stream, config.clone(), audit, stop.clone(), slots));
             let mut cx = Context::from_waker(Waker::noop());
             assert!(session.as_mut().poll(&mut cx).is_pending());
             assert_eq!(io.take_requests().read, Some(2));
-            let mut input = RegisteredBuffer::new(Api::load().unwrap(), 64).unwrap();
-            input.bytes_mut()[..2].copy_from_slice(&[5, 0]);
-            io.received(Some((input.share(), 0..2)));
+            // After the first poll a ready terminal reply wins even when cancellation is also ready.
+            if reply_ready {
+                let mut input = RegisteredBuffer::new(Api::load().unwrap(), 64).unwrap();
+                input.bytes_mut()[..2].copy_from_slice(&[5, 0]);
+                io.received(Some((input.share(), 0..2)));
+            }
             if stopping {
-                force.send_replace(true);
+                stop.cancel();
             }
             // End must wait for the worker to accept responsibility, not for a send completion.
             assert!(session.as_mut().poll(&mut cx).is_pending());
             assert_eq!(close.get(), CloseRequest::Drain);
             assert!(scope.closing());
-            assert_eq!(io.begin_drain().unwrap(), (!stopping).then_some(2));
+            assert_eq!(io.begin_drain().unwrap(), reply_ready.then_some(2));
             io.fail(io::ErrorKind::BrokenPipe.into());
             drop(ticket);
             session.await;
@@ -238,7 +242,11 @@ async fn terminal_reply_hands_off_before_end_and_late_failure_does_not_rewrite_t
             assert_eq!(record["event"], "end");
             assert_eq!(
                 record["result"],
-                if stopping { "shutdown" } else { "no_acceptable_method" }
+                if reply_ready {
+                    "no_acceptable_method"
+                } else {
+                    "shutdown"
+                }
             );
         }
     })

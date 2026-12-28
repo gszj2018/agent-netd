@@ -150,7 +150,7 @@ impl Session for RioSession {
         let outcome = transfer.wait().await;
         self.active = None;
         *stats = outcome.stats;
-        outcome.result.map_err(TransferError::General)
+        outcome.result
     }
 
     async fn finish(&mut self, stats: &mut TransferStats) -> io::Result<()> {
@@ -160,8 +160,9 @@ impl Session for RioSession {
             let outcome = transfer.wait().await;
             *stats = outcome.stats;
             match outcome.result {
-                Err(error) if relay::is_connection_closed(&error) => Ok(()),
-                result => result,
+                Ok(()) | Err(TransferError::Cancelled) => Ok(()),
+                Err(TransferError::General(error)) if relay::is_connection_closed(&error) => Ok(()),
+                Err(TransferError::Handoff(error) | TransferError::General(error)) => Err(error),
             }
         } else {
             Ok(())

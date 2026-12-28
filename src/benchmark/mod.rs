@@ -5,9 +5,9 @@ use std::{io, net::SocketAddr, num::NonZeroUsize};
 use tokio::{
     net::{TcpListener, TcpStream},
     runtime, signal,
-    sync::watch,
     task::JoinSet,
 };
+use tokio_util::sync::CancellationToken;
 
 use crate::{
     destination::{Destination, Host},
@@ -80,7 +80,8 @@ async fn shutdown() -> io::Result<()> {
 async fn serve(address: SocketAddr, benchmark: Benchmark) -> io::Result<()> {
     let listener = TcpListener::bind(address).await?;
     let mut sessions = JoinSet::<io::Result<()>>::new();
-    let (stop, _) = watch::channel(());
+    let stop = CancellationToken::new();
+    let cancel_sessions = stop.drop_guard_ref();
     let signal = shutdown();
     tokio::pin!(signal);
     eprintln!("Listening on {}", listener.local_addr()?);
@@ -106,13 +107,14 @@ async fn serve(address: SocketAddr, benchmark: Benchmark) -> io::Result<()> {
         };
         eprintln!("Accepted connection from {peer}");
         let benchmark = benchmark.clone();
-        let mut stopped = stop.subscribe();
+        let stop = stop.clone();
         sessions.spawn(async move {
             let shutdown = async {
-                let _ = stopped.changed().await;
+                stop.cancelled().await;
                 Ok(())
             };
-            if let Err(error) = benchmark.transfer(stream, Some(peer), shutdown).await
+            if !stop.is_cancelled()
+                && let Err(error) = benchmark.transfer(stream, Some(peer), shutdown).await
                 && !is_connection_closed(&error)
             {
                 eprintln!("Connection failed: {peer}");
@@ -124,7 +126,7 @@ async fn serve(address: SocketAddr, benchmark: Benchmark) -> io::Result<()> {
     }
     drop(listener);
     // Wake even sessions that have not yet polled their shutdown future.
-    drop(stop);
+    drop(cancel_sessions);
     let mut result = Ok(());
     while let Some(joined) = sessions.join_next().await {
         result = result.and(joined.map_err(io::Error::other).flatten());

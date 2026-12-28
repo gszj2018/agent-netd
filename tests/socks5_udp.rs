@@ -15,10 +15,11 @@ use serde_json::Value;
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream, UdpSocket},
-    sync::{Notify, Semaphore, watch},
+    sync::{Notify, Semaphore},
     task::JoinHandle,
     time::timeout,
 };
+use tokio_util::sync::CancellationToken;
 use yaml_serde::Value as Yaml;
 
 #[cfg(windows)]
@@ -37,7 +38,7 @@ struct Fixture<S: Service> {
     config: Arc<RuntimeConfig>,
     slots: Arc<Semaphore>,
     audit: AuditLog,
-    stop: watch::Sender<bool>,
+    stop: CancellationToken,
     capture: Capture,
     writer: JoinHandle<std::io::Result<()>>,
     next_id: u64,
@@ -117,7 +118,6 @@ impl<S: Service> Fixture<S> {
         let listener = tcp_service.bind(listen.parse().unwrap()).await.unwrap();
         let capture = Capture::default();
         let (audit, writer) = AuditLog::start(capture.clone());
-        let (stop, _) = watch::channel(false);
         Self {
             listener,
             slots: Arc::new(Semaphore::new(
@@ -125,7 +125,7 @@ impl<S: Service> Fixture<S> {
             )),
             config,
             audit,
-            stop,
+            stop: CancellationToken::new(),
             capture,
             writer,
             next_id: 0,
@@ -151,7 +151,7 @@ impl<S: Service> Fixture<S> {
             context,
             self.config.clone(),
             self.audit.for_session(self.config.static_config.logging.access.enabled),
-            self.stop.subscribe(),
+            self.stop.clone(),
             self.slots.clone(),
             self.tcp_service.session(),
         ));
@@ -299,10 +299,11 @@ async fn direct_udp_source_binding_acl_limits_and_cleanup() {
             .unwrap();
         quiet(&target).await;
         direct_round_trip(&first, relay, &target, b"").await;
-        fixture.stop.send_replace(true);
+        fixture.stop.cancel();
         next_task.await.unwrap();
         assert_eq!(fixture.slots.available_permits(), 1);
         let records = fixture.finish().await;
+        assert_eq!(records.last().unwrap()["result"], "shutdown");
         assert!(
             records
                 .iter()

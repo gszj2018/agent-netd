@@ -260,7 +260,7 @@ async fn busy_queue_allows_new_connections_and_cancellation() {
             () = other => {}
         }
         active.cancel();
-        active.wait().await.result.unwrap();
+        assert!(matches!(active.wait().await.result, Err(TransferError::Cancelled)));
         scope.wait().await;
         drop((client, target, listener));
         worker.shutdown().await.unwrap();
@@ -286,7 +286,7 @@ async fn failed_handoff_drains_the_second_streams_protocol_receive() {
         assert_eq!(target.read_u8().await.unwrap(), b'x');
         let mut transfer = service.transfer(downstream, outbound).await.unwrap();
         let outcome = transfer.wait().await;
-        assert_eq!(outcome.result.unwrap_err().kind(), io::ErrorKind::InvalidInput);
+        assert!(matches!(outcome.result, Err(TransferError::General(e)) if e.kind() == io::ErrorKind::InvalidInput));
         scope.wait().await;
         drop((client, target, listener));
         worker.shutdown().await.unwrap();
@@ -306,10 +306,10 @@ async fn a_released_tls_view_cannot_transfer_its_draining_socket() {
         drop(RioBuffers::new(&mut downstream).await.unwrap());
         assert_eq!(client.read(&mut [0]).await.unwrap(), 0);
         let mut transfer = service.transfer(downstream, outbound).await.unwrap();
-        assert_eq!(
-            transfer.wait().await.result.unwrap_err().kind(),
-            io::ErrorKind::InvalidInput
-        );
+        assert!(matches!(
+            transfer.wait().await.result,
+            Err(TransferError::General(e)) if e.kind() == io::ErrorKind::InvalidInput
+        ));
         assert_ne!(state.strong_count(), 0);
         client.shutdown().await.unwrap();
         wait_for_retirement(state).await;
@@ -347,7 +347,7 @@ async fn cancellation_drains_completions_and_releases_session_capacity() {
             // EOF confirms the forward send completion was dequeued before cancellation.
             transfer.cancel();
             let outcome = transfer.wait().await;
-            outcome.result.unwrap();
+            assert!(matches!(outcome.result, Err(TransferError::Cancelled)));
             assert!(
                 pin!(scope.wait())
                     .poll(&mut Context::from_waker(Waker::noop()))
@@ -392,7 +392,10 @@ async fn connection_closure_ends_both_directions() {
             drop(receiver);
             let outcome = transfer.wait().await;
             let error = outcome.result.unwrap_err();
-            assert!(is_connection_closed(&error), "{error:?}");
+            assert!(
+                matches!(&error, TransferError::General(e) if is_connection_closed(e)),
+                "{error:?}"
+            );
             assert!(
                 pin!(scope.wait())
                     .poll(&mut Context::from_waker(Waker::noop()))

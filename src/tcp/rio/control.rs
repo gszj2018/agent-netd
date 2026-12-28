@@ -334,7 +334,7 @@ impl Client {
 }
 
 pub(super) struct TransferResult {
-    pub(super) result: io::Result<()>,
+    pub(super) result: Result<(), TransferError>,
     pub(super) stats: TransferStats,
 }
 
@@ -352,7 +352,7 @@ impl Transfer {
 
     pub(super) async fn wait(&mut self) -> TransferResult {
         self.pending.wait().await.unwrap_or_else(|error| TransferResult {
-            result: Err(error),
+            result: Err(TransferError::General(error)),
             stats: TransferStats::default(),
         })
     }
