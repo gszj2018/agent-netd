@@ -1,7 +1,12 @@
 //! Bounded JSON Lines framing and request/response validation.
 
+use std::io;
+
+use futures_util::SinkExt;
 use serde::{Deserialize, Serialize};
-use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt};
+use tokio_util::codec::{Framed, LinesCodec, LinesCodecError};
+
+use super::Stream;
 
 #[cfg(test)]
 #[path = "../unit_tests/rpc/protocol_tests.rs"]
@@ -9,47 +14,16 @@ mod tests;
 
 const MAX_MESSAGE_BYTES: usize = 8 * 1024;
 
-#[derive(Debug)]
-pub(super) enum Frame {
-    Eof,
-    Invalid,
-    Line(Vec<u8>),
-}
-
-pub(super) async fn read_frame(reader: &mut (impl AsyncBufRead + Unpin)) -> std::io::Result<Frame> {
-    let mut line = Vec::new();
-    loop {
-        let buffer = reader.fill_buf().await?;
-        if buffer.is_empty() {
-            return Ok(if line.is_empty() { Frame::Eof } else { Frame::Invalid });
-        }
-        let newline = buffer.iter().position(|byte| *byte == b'\n');
-        let length = newline.unwrap_or(buffer.len());
-        if length > MAX_MESSAGE_BYTES - line.len() {
-            return Ok(Frame::Invalid);
-        }
-        line.extend_from_slice(&buffer[..length]);
-        reader.consume(length + usize::from(newline.is_some()));
-        if newline.is_some() {
-            if line.last() == Some(&b'\r') {
-                line.pop();
-            }
-            return Ok(Frame::Line(line));
-        }
-    }
+pub(super) fn framed<T>(stream: T) -> Framed<T, LinesCodec> {
+    Framed::new(stream, LinesCodec::new_with_max_length(MAX_MESSAGE_BYTES))
 }
 
 pub(super) async fn write_message(
-    writer: &mut (impl AsyncWrite + Unpin),
+    stream: &mut Framed<impl Stream, LinesCodec>,
     message: &impl Serialize,
-) -> std::io::Result<()> {
-    let mut bytes = serde_json::to_vec(message).map_err(std::io::Error::other)?;
-    if bytes.len() > MAX_MESSAGE_BYTES {
-        return Err(std::io::Error::other("RPC message too large"));
-    }
-    bytes.push(b'\n');
-    writer.write_all(&bytes).await?;
-    writer.flush().await
+) -> Result<(), LinesCodecError> {
+    let line = serde_json::to_string(message).map_err(io::Error::from)?;
+    stream.send(line).await
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -64,11 +38,11 @@ struct RequestId {
     id: u64,
 }
 
-pub(super) fn parse_request(line: &[u8]) -> Result<Request, Option<u64>> {
-    if std::str::from_utf8(line).is_err() || line.iter().find(|b| !b.is_ascii_whitespace()) != Some(&b'{') {
+pub(super) fn parse_request(line: &str) -> Result<Request, Option<u64>> {
+    if !line.trim_start().starts_with('{') {
         return Err(None);
     }
-    serde_json::from_slice(line).map_err(|_| serde_json::from_slice::<RequestId>(line).ok().map(|request| request.id))
+    serde_json::from_str(line).map_err(|_| serde_json::from_str::<RequestId>(line).ok().map(|request| request.id))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
@@ -146,13 +120,12 @@ impl Response {
     }
 }
 
-pub(super) fn parse_response(line: &[u8], id: u64) -> Result<Result<u64, Code>, ()> {
-    std::str::from_utf8(line).map_err(|_| ())?;
-    let value: serde_json::Value = serde_json::from_slice(line).map_err(|_| ())?;
+pub(super) fn parse_response(line: &str, id: u64) -> Result<Result<u64, Code>, ()> {
+    let value: serde_json::Value = serde_json::from_str(line).map_err(|_| ())?;
     if !value.is_object() || !(value["result"].is_object() || value["error"].is_object()) {
         return Err(());
     }
-    match serde_json::from_slice(line).map_err(|_| ())? {
+    match serde_json::from_str(line).map_err(|_| ())? {
         Response::Success(response) if response.id == id && response.result.generation != 0 => {
             Ok(Ok(response.result.generation))
         }

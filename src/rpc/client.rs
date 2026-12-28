@@ -1,12 +1,12 @@
 //! Single-call RPC reload client.
 
-use tokio::io::BufReader;
+use futures_util::StreamExt;
 
 use crate::error::{Error, Result};
 
 use super::{
     RpcEndpoint, Stream,
-    protocol::{Frame, Request, parse_response, read_frame, write_message},
+    protocol::{Request, framed, parse_response, write_message},
     transport,
 };
 
@@ -29,8 +29,9 @@ pub(crate) fn reload(endpoint: RpcEndpoint) -> Result<()> {
     Ok(())
 }
 
-async fn call_reload(mut stream: impl Stream) -> Result<u64> {
+async fn call_reload(stream: impl Stream) -> Result<u64> {
     const ID: u64 = 1;
+    let mut stream = framed(stream);
     // Once sending starts, a failed exchange cannot tell us whether the server
     // committed the transaction. Never retry automatically.
     let unknown = || Error::Rpc("reload result unknown: invalid or incomplete RPC exchange");
@@ -43,7 +44,7 @@ async fn call_reload(mut stream: impl Stream) -> Result<u64> {
     )
     .await
     .map_err(|_| unknown())?;
-    let Frame::Line(line) = read_frame(&mut BufReader::new(stream)).await.map_err(|_| unknown())? else {
+    let Some(Ok(line)) = stream.next().await else {
         return Err(unknown());
     };
     parse_response(&line, ID)

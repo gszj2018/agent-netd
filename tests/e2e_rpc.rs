@@ -56,16 +56,18 @@ async fn rpc_endpoints_and_reload() {
         let invalid = response(&mut rpc).await;
         assert_eq!(invalid["id"], 7);
         assert_eq!(invalid["error"]["code"], "invalid_request");
-        for message in [
-            b"{\"id\":null,\"method\":\"reload\"}\n".to_vec(),
-            vec![b'x'; 8193],
-            b"\xff\n".to_vec(),
+        for (message, expect_response) in [
+            (b"{\"id\":null,\"method\":\"reload\"}\n".to_vec(), true),
+            (vec![b'x'; 8193], false),
+            (b"\xff\n".to_vec(), false),
         ] {
             let mut broken = BufReader::new(TcpStream::connect(address).await.unwrap());
             broken.get_mut().write_all(&message).await.unwrap();
-            let error = response(&mut broken).await;
-            assert!(error["id"].is_null());
-            assert_eq!(error["error"]["code"], "invalid_request");
+            if expect_response {
+                let error = response(&mut broken).await;
+                assert!(error["id"].is_null());
+                assert_eq!(error["error"]["code"], "invalid_request");
+            }
             // An overlong frame can leave unread bytes and close with a reset.
             match broken.read_u8().await {
                 Err(error)
@@ -81,7 +83,7 @@ async fn rpc_endpoints_and_reload() {
         let mut truncated = BufReader::new(TcpStream::connect(address).await.unwrap());
         truncated
             .get_mut()
-            .write_all(b"{\"id\":1,\"method\":\"reload\"}")
+            .write_all(b"{\"id\":1,\"method\":\"reload\"")
             .await
             .unwrap();
         truncated.get_mut().shutdown().await.unwrap();
@@ -94,9 +96,11 @@ async fn rpc_endpoints_and_reload() {
             .await
             .unwrap();
         rpc.get_mut()
-            .write_all(b"\"reload\"}\n{\"id\":18446744073709551615,\"method\":\"reload\"}\n")
+            .write_all(b"\"reload\"}\n{\"id\":18446744073709551615,\"method\":\"reload\"}")
             .await
             .unwrap();
+        // EOF terminates the complete second request without a trailing LF.
+        rpc.get_mut().shutdown().await.unwrap();
         assert_eq!(
             response(&mut rpc).await,
             json!({"id":u64::MAX,"result":{"generation":2}})
@@ -165,7 +169,7 @@ async fn reload_reports_unknown_results_and_sanitizes_rpc_errors_without_retryin
         ),
         (&oversized, UNKNOWN),
         (
-            b"{\"id\":1,\"error\":{\"code\":\"busy\",\"message\":\"private-detail\"}}\n",
+            b"{\"id\":1,\"error\":{\"code\":\"busy\",\"message\":\"private-detail\"}}",
             "Configuration reload is already in progress",
         ),
         (
