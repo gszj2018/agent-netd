@@ -73,6 +73,7 @@ fn cidr_boundaries_and_address_types() {
     assert!(Cidr::parse("::1/0").unwrap().matches("2001:db8::".parse().unwrap()));
     for invalid in [
         "1.2.3.4/33",
+        "1.2.3.4/4294967296",
         "::/129",
         "::/-1",
         "1.2.3.4/",
