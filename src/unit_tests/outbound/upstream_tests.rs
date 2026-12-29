@@ -202,6 +202,7 @@ async fn validates_complete_connect_responses_and_preserves_known_failure_replie
         (vec![4, 0, 0, 1, 0, 0, 0, 0, 0, 0], Reply::GeneralFailure),
         (vec![5, 0, 1, 1, 0, 0, 0, 0, 0, 0], Reply::GeneralFailure),
         (vec![5, 9, 0, 1, 0, 0, 0, 0, 0, 0], Reply::GeneralFailure),
+        (vec![5, 0, 0], Reply::GeneralFailure),
         (vec![5, 0, 0, 9], Reply::GeneralFailure),
         (vec![5, 0, 0, 3, 0, 0, 0], Reply::GeneralFailure),
         (vec![5, 0, 0, 3, 1, 255, 0, 0], Reply::GeneralFailure),

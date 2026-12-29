@@ -89,6 +89,7 @@ fn rejects_wrong_authority_protocol_and_credentials() {
     let (target, provider) = bearer_target(&config);
     for (authority, uri, version) in [
         ("other.example.com", "/", Version::HTTP_11),
+        ("bad host", "/", Version::HTTP_11),
         ("api.example.com:8443", "/", Version::HTTP_11),
         ("user@api.example.com", "/", Version::HTTP_11),
         ("api.example.com:65536", "/", Version::HTTP_11),
@@ -208,6 +209,9 @@ fn rejects_ambiguous_framing_in_both_directions() {
         &[("transfer-encoding", "gzip")],
         &[("transfer-encoding", "gzip, chunked")],
         &[("transfer-encoding", "chunked"), ("transfer-encoding", "chunked")],
+        &[("connection", "keep-alive, bad name")],
+        &[("connection", "keep-alive,")],
+        &[("connection", "caf\u{e9}")],
     ] {
         let mut request = Request::builder().header("host", "api.example.com");
         let mut response = Response::builder();

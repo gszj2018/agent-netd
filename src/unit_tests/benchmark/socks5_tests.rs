@@ -45,8 +45,8 @@ async fn connect_encodes_each_target_and_preserves_payload_after_bound_address()
 #[tokio::test]
 async fn rejects_authentication_failures_and_invalid_or_truncated_replies() {
     timeout(Duration::from_secs(3), async {
-        for method in [[5, 2], [5, 255], [4, 0]] {
-            let (result, request, _) = exchange("test:9000", &method).await;
+        for method in [&[5][..], &[5, 2], &[5, 255], &[4, 0]] {
+            let (result, request, _) = exchange("test:9000", method).await;
             assert!(result.is_err());
             assert_eq!(request, [5, 1, 0]);
         }
@@ -54,7 +54,9 @@ async fn rejects_authentication_failures_and_invalid_or_truncated_replies() {
             &[4, 0, 0, 1, 0, 0, 0, 0, 0, 0][..],
             &[5, 0, 1, 1, 0, 0, 0, 0, 0, 0],
             &[5, 2, 0, 1, 0, 0, 0, 0, 0, 0],
+            &[5, 0, 0],
             &[5, 0, 0, 9],
+            &[5, 0, 0, 3],
             &[5, 0, 0, 3, 1, b'!', 0, 0],
             &[5, 0, 0, 1, 127, 0, 0, 1, 0],
         ] {

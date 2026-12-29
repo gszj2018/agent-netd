@@ -105,6 +105,7 @@ async fn handshake_reads_exact_address_fields_and_gathers_the_reply() {
 async fn negotiation_rejects_invalid_and_incomplete_messages() {
     for (packet, expected) in [
         (vec![4, 1, 0], vec![]),
+        (vec![5], vec![]),
         (vec![5, 0], vec![5, 255]),
         (vec![5, 1, 2], vec![5, 255]),
         (vec![5, 1], vec![]),
@@ -118,6 +119,7 @@ async fn negotiation_rejects_invalid_and_incomplete_messages() {
             vec![5, 1, 0, 5, 1, 0, 3, 0, 0, 80],
             vec![5, 0, 5, 8, 0, 1, 0, 0, 0, 0, 0, 0],
         ),
+        (vec![5, 1, 0, 5, 1, 0, 3], vec![5, 0]),
         (vec![5, 1, 0, 5, 1, 0, 4, 0, 0], vec![5, 0]),
     ] {
         timeout(Duration::from_secs(2), async {

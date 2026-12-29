@@ -202,6 +202,7 @@ fn rejects_malformed_rule_entries() {
         "{ action: allow }",
         "{ domain: api.example.com, cidr: '192.0.2.1', action: allow }",
         "{ domain: api.example.com, action: invalid }",
+        "{ domain: 'example.*.com', action: allow }",
         "{ cidr: '192.0.2.1/33', action: allow }",
     ] {
         let mut invalid = sample.clone();
@@ -212,6 +213,7 @@ fn rejects_malformed_rule_entries() {
         "{}",
         "{ domain: api.example.com, cidr: '192.0.2.1' }",
         "{ domain: api.example.com, action: allow }",
+        "{ domain: 'example.*.com' }",
         "{ cidr: '2001:db8::1/129' }",
     ] {
         let mut invalid = sample.clone();

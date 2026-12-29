@@ -139,6 +139,7 @@ async fn leaf_tls_checks_sni_trust_and_protocol_selection() {
         (&h1, "api.example.com", true, true, true, Some(b"http/1.1".as_slice())),
         (&h2, "api.example.com", true, true, true, Some(b"h2".as_slice())),
         (&h1, "other.example.com", true, true, false, None),
+        (&h1, "bad_name.example.com", true, true, false, None),
         (&h1, "api.example.com", false, true, false, None),
         (&h1, "api.example.com", true, false, false, None),
     ] {
