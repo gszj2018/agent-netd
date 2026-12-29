@@ -13,6 +13,13 @@ fn generated_root_loads_and_rejects_unrelated_keys() {
     ));
     assert!(Authority::load(b"invalid certificate", key.as_bytes(), false).is_err());
     assert!(Authority::load(cert.as_bytes(), b"fictional invalid key", false).is_err());
+    // Invalid Base64 and valid Base64 containing invalid DER, respectively.
+    for body in ["!!!!", "AA=="] {
+        let invalid_cert = format!("-----BEGIN CERTIFICATE-----\n{body}\n-----END CERTIFICATE-----\n");
+        let invalid_key = format!("-----BEGIN PRIVATE KEY-----\n{body}\n-----END PRIVATE KEY-----\n");
+        assert!(Authority::load(invalid_cert.as_bytes(), key.as_bytes(), false).is_err());
+        assert!(Authority::load(cert.as_bytes(), invalid_key.as_bytes(), false).is_err());
+    }
     let combined = format!("{cert}{cert}");
     assert!(Authority::load(combined.as_bytes(), key.as_bytes(), false).is_err());
 }
@@ -72,6 +79,8 @@ fn rejects_restricted_roots_and_invalid_self_signatures() {
     assert!(load(&extended).is_err());
     extended.custom_extensions[0].set_criticality(false);
     load(&extended).unwrap();
+    extended.custom_extensions.push(extended.custom_extensions[0].clone());
+    assert!(matches!(load(&extended), Err(Error::Tls("invalid CA extensions"))));
 
     // Match both the issuer name and the supplied private key, but sign with a different key.
     let other = Issuer::new(params.clone(), KeyPair::generate().unwrap());

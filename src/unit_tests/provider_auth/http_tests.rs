@@ -16,13 +16,18 @@ fn fixture() -> Arc<RuntimeConfig> {
     main["provider_auth"]["ca"]["cert_file"] = root.join("ca.crt").to_str().unwrap().into();
     main["provider_auth"]["ca"]["key_file"] = root.join("ca.key").to_str().unwrap().into();
     let mut policy = sample_policy();
-    policy["provider_auth"]["targets"] = yaml_serde::from_str("api.example.com: {auth: {kind: bearer}, mapping: {placeholder: demo}}\ncustom.example.com: {auth: {kind: header, header: x-api-key}, mapping: {placeholder: demo}}").unwrap();
+    policy["provider_auth"]["targets"] = yaml_serde::from_str(
+        "api.example.com: {auth: {kind: bearer}, mapping: {placeholder: demo, unusable: invalid_bearer}}\n\
+         custom.example.com: {auth: {kind: header, header: x-api-key}, mapping: {placeholder: demo}}",
+    )
+    .unwrap();
     for (name, content) in [
         ("config.yaml", yaml_serde::to_string(&main).unwrap()),
         ("policy.yaml", yaml_serde::to_string(&policy).unwrap()),
         (
             "secrets.yaml",
-            "api_keys: {demo: {value: fictional-key}}\nupstream_auths: {}".into(),
+            "api_keys: {demo: {value: fictional-key}, invalid_bearer: {value: 'fictional key'}}\nupstream_auths: {}"
+                .into(),
         ),
     ] {
         write_config_file(&root.join(name), &content);
@@ -108,7 +113,14 @@ fn rejects_wrong_authority_protocol_and_credentials() {
             Err(StatusCode::BAD_REQUEST)
         );
     }
-    for credential in ["Basic abc", "Bearer", "Bearer unknown", "Bearer placeholder extra"] {
+    for credential in [
+        b"Basic abc".as_slice(),
+        b"Bearer",
+        b"Bearer unknown",
+        b"Bearer placeholder extra",
+        b"Bearer \xff",
+        b"Bearer unusable",
+    ] {
         let mut request = Request::builder()
             .uri("/")
             .header("host", "api.example.com")
@@ -119,6 +131,7 @@ fn rejects_wrong_authority_protocol_and_credentials() {
             prepare_request(&mut request, &target, provider, 65536),
             Err(StatusCode::FORBIDDEN)
         );
+        assert_eq!(request.headers()[header::AUTHORIZATION].as_bytes(), credential);
     }
     let mut duplicate = Request::builder()
         .uri("/")

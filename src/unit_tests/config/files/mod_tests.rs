@@ -38,6 +38,12 @@ fn ca_output_creation_and_overwrite() {
     let key = temp.path().join("ca.key");
     let cert = temp.path().join("ca.crt");
     check_ca_outputs(&cert, &key).unwrap();
+    let missing = temp.path().join("missing/ca.key");
+    assert!(matches!(
+        write_ca_output(&missing, b"fictional private key", Protection::Private, false),
+        Err(Error::File { role: FileRole::CaOutput, path, .. }) if path == missing
+    ));
+    assert!(!missing.parent().unwrap().exists());
     write_ca_output(&key, b"fictional private key", Protection::Private, false).unwrap();
     assert!(matches!(
         write_ca_output(&key, b"another key", Protection::Private, false),

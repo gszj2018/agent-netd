@@ -225,6 +225,15 @@ fn loads_referenced_credentials() {
     fixture.main(&fixture.with_secrets(fixture.config(), "credentials.yaml"));
     fixture.write(
         "credentials.yaml",
+        "upstream_auths:\n  demo:\n    username: fictional-user\n    password: ''",
+        0o600,
+    );
+    assert!(matches!(
+        load_config(&fixture.main),
+        Err(Error::Config("invalid upstream auth"))
+    ));
+    fixture.write(
+        "credentials.yaml",
         "upstream_auths:\n  demo:\n    username: fictional-user\n    password: fictional-password",
         0o600,
     );
@@ -367,6 +376,23 @@ fn readonly_inputs_can_share_a_file() {
     config["provider_auth"]["upstream_ca_file"] = path_value(&cert);
     fixture.main(&config);
     assert!(load_config(&fixture.main).is_ok());
+
+    let upstream = fixture.root.join("upstream.pem");
+    config["provider_auth"]["upstream_ca_file"] = path_value(&upstream);
+    fixture.main(&config);
+    assert!(matches!(
+        load_config(&fixture.main),
+        Err(Error::File { role: FileRole::UpstreamCa, path, .. }) if path == upstream
+    ));
+    fixture.write(
+        "upstream.pem",
+        "-----BEGIN CERTIFICATE-----\n!!!!\n-----END CERTIFICATE-----\n",
+        0o600,
+    );
+    assert!(matches!(
+        load_config(&fixture.main),
+        Err(Error::Tls("invalid certificate PEM"))
+    ));
 }
 
 #[test]
@@ -375,14 +401,31 @@ fn empty_main_path_and_non_utf8_inputs_are_rejected_before_parsing() {
         load_config(Path::new("")),
         Err(Error::Config("empty configuration path"))
     ));
-    for role in [FileRole::MainConfig, FileRole::Policy, FileRole::Credentials] {
+    for role in [
+        FileRole::MainConfig,
+        FileRole::Policy,
+        FileRole::Credentials,
+        FileRole::CaCertificate,
+        FileRole::CaPrivateKey,
+    ] {
         let fixture = Fixture::new();
         let credentials = fixture.write("secrets.yaml", "{}", 0o600);
-        fixture.main(&fixture.with_secrets(fixture.config(), "secrets.yaml"));
+        let mut config = fixture.with_secrets(fixture.config(), "secrets.yaml");
+        let cert = fixture.root.join("ca.crt");
+        let key = fixture.root.join("ca.key");
+        if matches!(role, FileRole::CaCertificate | FileRole::CaPrivateKey) {
+            config["provider_auth"]["ca"]["cert_file"] = path_value(&cert);
+            config["provider_auth"]["ca"]["key_file"] = path_value(&key);
+            fixture.write("ca.crt", "fictional certificate", 0o600);
+            fixture.write("ca.key", "fictional key", 0o600);
+        }
+        fixture.main(&config);
         let input = match role {
             FileRole::MainConfig => &fixture.main,
             FileRole::Policy => &fixture.policy,
             FileRole::Credentials => &credentials,
+            FileRole::CaCertificate => &cert,
+            FileRole::CaPrivateKey => &key,
             _ => unreachable!(),
         };
         fs::write(input, b"fictional-sensitive-content\xff\n").unwrap();
@@ -411,6 +454,11 @@ fn bounded_input_and_redacted_parse_failure() {
             role: FileRole::Credentials,
             ..
         }
+    ));
+    fixture.write("credentials.yaml", &"#".repeat(1024 * 1024 + 1), 0o600);
+    assert!(matches!(
+        load_config(&fixture.main),
+        Err(Error::Config("configuration or credential file exceeds size limit"))
     ));
     let mut invalid = fixture.config();
     invalid["logging"]["error"]["level"] = "invalid-log-level".into();

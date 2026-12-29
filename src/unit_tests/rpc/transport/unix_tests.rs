@@ -20,6 +20,11 @@ async fn unix_listener_owns_only_its_socket() {
 
     let listener = Listener::bind(path.clone()).unwrap();
     fs::remove_file(&path).unwrap();
+    drop(listener);
+    assert!(!path.exists());
+
+    let listener = Listener::bind(path.clone()).unwrap();
+    fs::remove_file(&path).unwrap();
     fs::write(&path, b"replacement").unwrap();
     drop(listener);
     assert_eq!(fs::read(&path).unwrap(), b"replacement");

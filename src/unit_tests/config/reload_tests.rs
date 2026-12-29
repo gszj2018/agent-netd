@@ -124,6 +124,8 @@ fn shutdown_rejects_queued_call() {
     let coordinator = Coordinator::new(initial_config(&temp.path().canonicalize().unwrap()));
     let reply = coordinator.admit().unwrap();
     coordinator.close();
+    #[cfg(unix)]
+    coordinator.signal();
     assert_eq!(reply.blocking_recv().unwrap(), Err(ReloadError::ShuttingDown));
     assert!(matches!(coordinator.admit(), Err(ReloadError::ShuttingDown)));
 }
