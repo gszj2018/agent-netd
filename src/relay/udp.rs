@@ -1,11 +1,6 @@
 //! UDP association lifetime and isolated direct/upstream paths.
 
-use std::{
-    future::pending,
-    io,
-    net::SocketAddr,
-    sync::{Mutex, OnceLock},
-};
+use std::{future::pending, io, net::SocketAddr, sync::OnceLock};
 
 use tokio::{net::UdpSocket, sync::mpsc};
 
@@ -17,8 +12,6 @@ use crate::{
     socks5::udp as framing,
     tcp::{Connector, ProtocolRead, Stream},
 };
-
-use super::TransferStats;
 
 #[cfg(test)]
 #[path = "../unit_tests/relay/udp_tests.rs"]
@@ -71,7 +64,6 @@ impl Association {
         config: &RuntimeConfig,
         context: SessionContext,
         audit: &AuditLog,
-        stats: &mut TransferStats,
     ) -> Outcome {
         let shared = Shared {
             socket: &self.socket,
@@ -79,7 +71,6 @@ impl Association {
             client: OnceLock::new(),
             context,
             audit,
-            stats: Mutex::new(stats),
         };
         let (direct_tx, direct_rx) = mpsc::channel(PATH_QUEUE_CAPACITY);
         let (upstream_tx, upstream_rx) = mpsc::channel(PATH_QUEUE_CAPACITY);
@@ -105,7 +96,6 @@ struct Shared<'a> {
     client: OnceLock<SocketAddr>,
     context: SessionContext,
     audit: &'a AuditLog,
-    stats: Mutex<&'a mut TransferStats>,
 }
 
 impl Shared<'_> {
@@ -148,15 +138,6 @@ impl Shared<'_> {
             .await;
     }
 
-    fn count(&self, direction: UdpDirection, bytes: usize) {
-        let mut stats = self.stats.lock().expect("UDP stats mutex poisoned");
-        let counter = match direction {
-            UdpDirection::Request => &mut stats.client_to_target,
-            UdpDirection::Response => &mut stats.target_to_client,
-        };
-        *counter = counter.saturating_add(bytes as u64);
-    }
-
     async fn respond(&self, target: &Destination, payload: &[u8], route: Route) {
         let &client = self.client.get().expect("UDP response requires a bound client");
         let Some(packet) = framing::encode(target, payload, framing::max_payload(client)) else {
@@ -172,10 +153,7 @@ impl Shared<'_> {
             return;
         };
         let (result, bytes) = match self.socket.send_to(&packet, client).await {
-            Ok(n) if n == packet.len() => {
-                self.count(UdpDirection::Response, payload.len());
-                (Outcome::Completed, payload.len())
-            }
+            Ok(n) if n == packet.len() => (Outcome::Completed, payload.len()),
             Ok(_) => (Outcome::IoError, 0),
             Err(error) => {
                 self.diagnose_io("udp_response", &error);
@@ -487,10 +465,7 @@ async fn send_upstream(
 
 async fn record_send(shared: &Shared<'_>, packet: &Datagram, route: Route, result: io::Result<usize>, expected: usize) {
     let (outcome, bytes) = match result {
-        Ok(n) if n == expected => {
-            shared.count(UdpDirection::Request, packet.payload.len());
-            (Outcome::Completed, packet.payload.len())
-        }
+        Ok(n) if n == expected => (Outcome::Completed, packet.payload.len()),
         Ok(_) => (Outcome::IoError, 0),
         Err(error) => {
             shared.diagnose_io("udp_send", &error);

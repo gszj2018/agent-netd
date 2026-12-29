@@ -457,11 +457,6 @@ async fn truncated_upstream_body_fails_only_its_http2_stream() {
         let events = fixture.records();
         let (end, requests) = events.split_last().unwrap();
         assert_eq!(end["event"], "end");
-        if end["result"] == "completed" {
-            // Include the first data frame of the failed stream as well as the complete healthy response.
-            assert_eq!(end["bytes"]["client_to_target"], 0);
-            assert_eq!(end["bytes"]["target_to_client"], 3);
-        }
         let mut completions: Vec<_> = requests.iter().filter(|event| event["event"] == "http_end").collect();
         completions.sort_by_key(|event| event["request_id"].as_u64().unwrap());
         assert_eq!(completions.len(), 2);

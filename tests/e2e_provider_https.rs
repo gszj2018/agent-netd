@@ -692,12 +692,10 @@ async fn provider_https_service() {
                                 .iter()
                                 .find(|r| r["event"] == "end" && r["client"] == *client)
                                 .expect("missing end for the second HTTP/1.1 session");
-                            if end["result"] == "completed" {
-                                assert_eq!(end["bytes"]["client_to_target"], b"payload".len());
-                                assert_eq!(end["bytes"]["target_to_client"], b"response".len());
-                            } else {
-                                assert_eq!(end["result"], "connection_closed");
-                            }
+                            assert!(matches!(
+                                end["result"].as_str(),
+                                Some("completed" | "connection_closed")
+                            ));
                         }
                         for (index, record) in records.iter().enumerate().filter(|(_, r)| r["event"] == "end") {
                             assert!(

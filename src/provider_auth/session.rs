@@ -25,7 +25,6 @@ use crate::{
     config::runtime::RuntimeConfig,
     destination::{Destination, Host},
     outbound::{Route, SelectedRoute},
-    relay::TransferStats,
     tcp::{TransferError, tls::Backend},
 };
 
@@ -53,8 +52,6 @@ struct State {
     next_id: AtomicU64,
     slots: Arc<Semaphore>,
     completed: mpsc::UnboundedSender<Completion>,
-    sent: Arc<AtomicU64>,
-    received: Arc<AtomicU64>,
 }
 
 impl ProviderSession {
@@ -86,8 +83,6 @@ impl ProviderSession {
                 next_id: AtomicU64::new(0),
                 slots,
                 completed: sender,
-                sent: Arc::new(AtomicU64::new(0)),
-                received: Arc::new(AtomicU64::new(0)),
             }),
         }
     }
@@ -159,7 +154,7 @@ impl ProviderSession {
         }
     }
 
-    pub(crate) async fn finish(mut self, stats: &mut TransferStats, outcome: Outcome) {
+    pub(crate) async fn finish(mut self, outcome: Outcome) {
         self.tasks.shutdown().await;
         let shutdown = matches!(outcome, Outcome::Shutdown);
         if let Some(completion) = self.pending_completion.take() {
@@ -174,8 +169,6 @@ impl ProviderSession {
                 .record(self.state.context, completion.event(shutdown))
                 .await;
         }
-        stats.client_to_target = self.state.sent.load(Ordering::Relaxed);
-        stats.target_to_client = self.state.received.load(Ordering::Relaxed);
     }
 }
 
@@ -241,7 +234,7 @@ impl State {
                 )
                 .await;
         }
-        let request = request.map(|body| ProxyBody::incoming(body, self.sent.clone(), None));
+        let request = request.map(|body| ProxyBody::incoming(body, None));
         let mut response = match self.client.request(request).await {
             Ok(response) => response,
             Err(error) => {
@@ -259,7 +252,7 @@ impl State {
         }
         guard.status = Some(response.status().as_u16());
         self.response_event(&guard, Outcome::Completed).await;
-        response.map(|body| ProxyBody::incoming(body, self.received.clone(), Some(guard)))
+        response.map(|body| ProxyBody::incoming(body, Some(guard)))
     }
 
     async fn response_event(&self, guard: &RequestGuard, result: Outcome) {

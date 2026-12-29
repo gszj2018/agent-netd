@@ -1,5 +1,6 @@
+use std::{collections::VecDeque, sync::Arc};
+
 use super::*;
-use std::collections::VecDeque;
 
 struct Frames(VecDeque<Frame<Bytes>>);
 
@@ -23,7 +24,6 @@ async fn forwards_data_and_discards_trailers_with_completion() {
     let permit = slots.clone().acquire_owned().await.unwrap();
     let mut guard = RequestGuard::new(1, sender, permit);
     guard.status = Some(200);
-    let counter = Arc::new(AtomicU64::new(0));
     let mut trailers = hyper::HeaderMap::new();
     trailers.insert(
         "x-test-trailer",
@@ -35,7 +35,6 @@ async fn forwards_data_and_discards_trailers_with_completion() {
             Frame::trailers(trailers),
         ]))
         .boxed_unsync(),
-        counter: Some(counter.clone()),
         completion: Some(guard),
     };
     assert_eq!(
@@ -44,7 +43,6 @@ async fn forwards_data_and_discards_trailers_with_completion() {
     );
     assert!(receiver.try_recv().is_err());
     assert!(proxy.frame().await.is_none());
-    assert_eq!(counter.load(Ordering::Relaxed), 4);
     let completion = receiver.try_recv().unwrap();
     assert!(matches!(
         completion.event(false),

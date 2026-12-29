@@ -78,7 +78,7 @@ fn mixed_routes(upstream: SocketAddr) -> Arc<RuntimeConfig> {
     load_config(&root.join("config.yaml")).unwrap().into_config()
 }
 
-fn shared<'a>(socket: &'a UdpSocket, audit: &'a AuditLog, stats: &'a mut TransferStats) -> Shared<'a> {
+fn shared<'a>(socket: &'a UdpSocket, audit: &'a AuditLog) -> Shared<'a> {
     let client = socket.local_addr().unwrap();
     Shared {
         socket,
@@ -90,7 +90,6 @@ fn shared<'a>(socket: &'a UdpSocket, audit: &'a AuditLog, stats: &'a mut Transfe
             client,
         },
         audit,
-        stats: Mutex::new(stats),
     }
 }
 
@@ -111,12 +110,11 @@ async fn allowed_datagram_claims_source_even_when_audit_prevents_dispatch() {
         let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let peer = client.local_addr().unwrap();
         let (audit, writer) = AuditLog::start(io::Cursor::new([]));
-        close_writer(&shared(&relay, &audit, &mut TransferStats::default()), writer).await;
+        close_writer(&shared(&relay, &audit), writer).await;
         for enabled in [true, false] {
             let session = audit.for_session(enabled);
             for (endpoint, route) in [("127.0.0.1:53", Route::Direct), ("example.test:53", Route::Upstream)] {
-                let mut stats = TransferStats::default();
-                let state = shared(&relay, &session, &mut stats);
+                let state = shared(&relay, &session);
                 let (direct, mut direct_rx) = mpsc::channel(PATH_QUEUE_CAPACITY);
                 let (upstream, mut upstream_rx) = mpsc::channel(PATH_QUEUE_CAPACITY);
                 let target = Destination::parse_endpoint(endpoint).unwrap();
@@ -168,8 +166,7 @@ fn direct_udp_rechecks_audit_after_resolution() {
                 payload: b"probe".to_vec(),
             };
             let (audit, writer) = AuditLog::start(io::Cursor::new([]));
-            let mut stats = TransferStats::default();
-            let state = shared(&target, &audit, &mut stats);
+            let state = shared(&target, &audit);
             let (mut ipv4, mut ipv6) = (None, None);
             tokio::join!(
                 biased;
@@ -180,7 +177,6 @@ fn direct_udp_rechecks_audit_after_resolution() {
                 ipv4.is_some() || ipv6.is_some(),
                 "resolution did not reach socket preparation"
             );
-            assert_eq!(stats.client_to_target, 0);
             assert!(
                 timeout(Duration::from_millis(100), target.recv_from(&mut [0; 32]))
                     .await
@@ -212,8 +208,7 @@ async fn oversized_direct_response_is_dropped_without_retiring_the_path() {
         let peer = client.local_addr().unwrap();
         let file = tempfile::tempfile().unwrap();
         let (audit, writer) = AuditLog::start(file.try_clone().unwrap());
-        let mut stats = TransferStats::default();
-        let state = shared(&relay, &audit, &mut stats);
+        let state = shared(&relay, &audit);
         state.client.set(peer).unwrap();
         // A legal IPv4 payload exceeds the downstream limit by one byte after adding the ten-byte header.
         let source = "127.0.0.1:53".parse().unwrap();
@@ -226,7 +221,6 @@ async fn oversized_direct_response_is_dropped_without_retiring_the_path() {
         let (target, payload) = framing::decode(&bytes[..n]).unwrap();
         assert_eq!(target, Destination::parse_endpoint("127.0.0.1:53").unwrap());
         assert_eq!(payload, b"ok");
-        assert_eq!(stats.target_to_client, 2);
         drop(audit);
         let records = drain_audit(file, writer).await;
         assert_eq!(records.len(), 2);
@@ -261,10 +255,8 @@ async fn upstream_control_eof_preempts_send_and_retires_the_path() {
         };
         let file = tempfile::tempfile().unwrap();
         let (audit, writer) = AuditLog::start(file.try_clone().unwrap());
-        let mut stats = TransferStats::default();
-        let state = shared(&remote, &audit, &mut stats);
+        let state = shared(&remote, &audit);
         assert!(!send_upstream(&state, &packet, &mut path).await);
-        assert_eq!(stats.client_to_target, 0);
         drop(audit);
         let records = drain_audit(file, writer).await;
         assert_eq!(records.len(), 1);
@@ -316,8 +308,7 @@ async fn audit_failure_stops_queued_and_established_udp_paths() {
             payload: b"probe".to_vec(),
         };
         let (audit, writer) = AuditLog::start(io::Cursor::new([]));
-        let mut stats = TransferStats::default();
-        let state = shared(&target, &audit, &mut stats);
+        let state = shared(&target, &audit);
         let (tx, rx) = mpsc::channel(PATH_QUEUE_CAPACITY);
         tx.try_send(Datagram {
             id: 2,
@@ -335,8 +326,7 @@ async fn audit_failure_stops_queued_and_established_udp_paths() {
 
         // The same sockets must work for an exempt session but not for an audited one.
         let disabled = audit.for_session(false);
-        let mut exempt_stats = TransferStats::default();
-        let exempt = shared(&target, &disabled, &mut exempt_stats);
+        let exempt = shared(&target, &disabled);
         let mut buffer = [0; 512];
         send_direct(&exempt, &packet, &mut ipv4, &mut ipv6).await;
         let n = target.recv_from(&mut buffer).await.unwrap().0;
@@ -354,8 +344,6 @@ async fn audit_failure_stops_queued_and_established_udp_paths() {
                 .await
                 .is_err()
         );
-        assert_eq!(stats.client_to_target, 0);
-        assert_eq!(exempt_stats.client_to_target, 2 * packet.payload.len() as u64);
     })
     .await
     .unwrap();

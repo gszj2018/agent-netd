@@ -324,8 +324,6 @@ async fn direct_udp_source_binding_acl_limits_and_cleanup() {
             .find(|r| r["event"] == "end" && r["session_id"] == 2)
             .unwrap();
         assert_eq!(end["result"], "completed");
-        assert_eq!(end["bytes"]["client_to_target"], b"private UDP payload".len());
-        assert_eq!(end["bytes"]["target_to_client"], b"responsealternate".len());
         assert!(!serde_json::to_string(&records).unwrap().contains("private UDP payload"));
     })
     .await
@@ -482,8 +480,6 @@ async fn stalled_upstream_drops_only_the_overflow_and_drains_without_replay() {
         let end = records.last().unwrap();
         assert_eq!(end["event"], "end");
         assert_eq!(end["result"], "completed");
-        assert_eq!(end["bytes"]["client_to_target"], 10 + b"direct".len());
-        assert_eq!(end["bytes"]["target_to_client"], 1 + b"response".len());
     })
     .await
     .expect("stalled upstream deadline");

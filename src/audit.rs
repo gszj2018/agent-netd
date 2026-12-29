@@ -127,7 +127,7 @@ pub enum Event {
         target: Option<Target>,
         result: Outcome,
         duration_ms: u128,
-        bytes: TransferStats,
+        bytes: Option<TransferStats>,
     },
 }
 

@@ -50,6 +50,7 @@ pub async fn serve<S: tcp::Session>(
         config,
         command: None,
         target: None,
+        mode: None,
         stats: TransferStats::default(),
         provider: None,
         tcp,
@@ -59,7 +60,7 @@ pub async fn serve<S: tcp::Session>(
         .await
         .unwrap_or(Outcome::Shutdown);
     if let Some(provider) = session.provider.take() {
-        provider.finish(&mut session.stats, outcome).await;
+        provider.finish(outcome).await;
     }
     if let Err(error) = session.tcp.finish(&mut session.stats).await {
         session.diagnose_io("TCP cleanup", &error);
@@ -72,7 +73,7 @@ pub async fn serve<S: tcp::Session>(
                 target: session.target,
                 result: outcome,
                 duration_ms: start.elapsed().as_millis(),
-                bytes: session.stats,
+                bytes: matches!(session.mode, Some(RelayMode::TransparentTcp)).then_some(session.stats),
             },
         )
         .await;
@@ -83,6 +84,7 @@ struct Session<S: tcp::Session> {
     config: Arc<RuntimeConfig>,
     command: Option<Command>,
     target: Option<Target>,
+    mode: Option<RelayMode>,
     stats: TransferStats,
     provider: Option<ProviderSession>,
     tcp: S,
@@ -126,6 +128,11 @@ impl<S: tcp::Session> Session<S> {
             Host::Domain(domain) if acl.allowed && self.config.provider_auth.target(domain).is_some() => Some(domain),
             _ => None,
         };
+        self.mode = acl.allowed.then_some(if provider_domain.is_some() {
+            RelayMode::ProviderHttps
+        } else {
+            RelayMode::TransparentTcp
+        });
         let route = acl
             .allowed
             .then(|| outbound::select_route(&self.config.upstream, &target.host));
@@ -136,11 +143,7 @@ impl<S: tcp::Session> Session<S> {
                     command: request.command,
                     target: Target::new(&target.host, target.port.get()),
                     acl,
-                    mode: acl.allowed.then_some(if provider_domain.is_some() {
-                        RelayMode::ProviderHttps
-                    } else {
-                        RelayMode::TransparentTcp
-                    }),
+                    mode: self.mode,
                     route: route.as_ref().map(SelectedRoute::kind),
                 },
             )
@@ -257,14 +260,7 @@ impl<S: tcp::Session> Session<S> {
             return self.with_diagnose_io("udp_reply", &error, Outcome::IoError);
         }
         association
-            .run(
-                client,
-                self.tcp.connector(),
-                &self.config,
-                self.context,
-                audit,
-                &mut self.stats,
-            )
+            .run(client, self.tcp.connector(), &self.config, self.context, audit)
             .await
     }
 

@@ -2,10 +2,6 @@
 
 use std::{
     pin::Pin,
-    sync::{
-        Arc,
-        atomic::{AtomicU64, Ordering},
-    },
     task::{Context, Poll},
     time::Instant,
 };
@@ -85,15 +81,13 @@ impl Drop for RequestGuard {
 
 pub(super) struct ProxyBody {
     inner: UnsyncBoxBody<Bytes, hyper::Error>,
-    counter: Option<Arc<AtomicU64>>,
     completion: Option<RequestGuard>,
 }
 
 impl ProxyBody {
-    pub(super) fn incoming(body: Incoming, counter: Arc<AtomicU64>, completion: Option<RequestGuard>) -> Self {
+    pub(super) fn incoming(body: Incoming, completion: Option<RequestGuard>) -> Self {
         let mut body = Self {
             inner: body.boxed_unsync(),
-            counter: Some(counter),
             completion,
         };
         if body.inner.is_end_stream() {
@@ -105,7 +99,6 @@ impl ProxyBody {
     pub(super) fn empty() -> Self {
         Self {
             inner: Empty::<Bytes>::new().map_err(|never| match never {}).boxed_unsync(),
-            counter: None,
             completion: None,
         }
     }
@@ -133,11 +126,6 @@ impl Body for ProxyBody {
         loop {
             return match Pin::new(&mut self.inner).poll_frame(cx) {
                 Poll::Ready(Some(Ok(frame))) if frame.is_data() => {
-                    if let Some(counter) = &self.counter {
-                        let length = frame.data_ref().map_or(0, Bytes::len) as u64;
-                        let _ = counter
-                            .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| Some(n.saturating_add(length)));
-                    }
                     if self.inner.is_end_stream() {
                         self.finish(Outcome::Completed);
                     }

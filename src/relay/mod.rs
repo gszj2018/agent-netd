@@ -17,8 +17,8 @@ pub enum RelayMode {
     ProviderHttps,
 }
 
-/// Exact directional payload totals for completed sessions within the `u64` range, not proof of peer delivery.
-/// Count transparent TCP writes, payloads of successfully sent UDP datagrams, or body data handed to HTTP.
+/// Transparent TCP writes per direction, not proof of peer delivery.
+/// Totals are exact for completed sessions within the `u64` range.
 /// Other outcomes are best effort: either total may be incomplete or zero.
 #[derive(Default, Debug, serde::Serialize)]
 pub struct TransferStats {

@@ -21,7 +21,6 @@ use agent_netd::{
     config::{load_config, runtime::IoOptimizeConfig},
     destination::{Destination, Host},
     outbound,
-    relay::TransferStats,
     socks5::serve,
     tcp::{self, Listener, Service, Session},
 };
@@ -395,7 +394,7 @@ async fn check_audit_failure<S: Service>() {
                         target: None,
                         result: Outcome::Completed,
                         duration_ms: 0,
-                        bytes: TransferStats::default()
+                        bytes: None,
                     }
                 )
                 .await

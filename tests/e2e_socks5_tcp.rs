@@ -276,6 +276,8 @@ async fn verify_upstream() {
         let failed = server
             .wait_for_end(client.local_addr().unwrap(), "connect_failed")
             .await;
+        assert!(failed["bytes"]["client_to_target"].is_u64());
+        assert!(failed["bytes"]["target_to_client"].is_u64());
         assert!(timeout(Duration::from_millis(100), direct.accept()).await.is_err());
 
         // An IP request matches the exclusion and uses the direct connector.

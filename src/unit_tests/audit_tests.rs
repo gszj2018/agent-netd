@@ -41,7 +41,7 @@ fn end() -> Event {
         target: None,
         result: Outcome::Completed,
         duration_ms: 5,
-        bytes: TransferStats::default(),
+        bytes: Some(TransferStats::default()),
     }
 }
 
