@@ -229,8 +229,9 @@ fn rejects_ambiguous_framing_in_both_directions() {
         let mut request = Request::builder().header("host", "api.example.com");
         let mut response = Response::builder();
         for &(name, value) in fields {
-            request = request.header(name, value);
-            response = response.header(name, value);
+            // Preserve non-ASCII field bytes for the proxy's own validation.
+            request = request.header(name, value.as_bytes());
+            response = response.header(name, value.as_bytes());
         }
         assert_eq!(
             prepare_request(&mut request.body(()).unwrap(), &target, provider, 65536),
