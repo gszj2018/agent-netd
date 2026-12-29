@@ -214,6 +214,8 @@ async fn oversized_direct_response_is_dropped_without_retiring_the_path() {
         let source = "127.0.0.1:53".parse().unwrap();
         let large = vec![0; 65_498];
         assert!(direct_response(&state, Ok((large.len(), source)), &large).await);
+        let invalid_source = SocketAddr::new(source.ip(), 0);
+        assert!(direct_response(&state, Ok((2, invalid_source)), b"no").await);
         assert!(direct_response(&state, Ok((2, source)), b"ok").await);
         let mut bytes = [0; 32];
         let (n, sender) = client.recv_from(&mut bytes).await.unwrap();
@@ -221,15 +223,24 @@ async fn oversized_direct_response_is_dropped_without_retiring_the_path() {
         let (target, payload) = framing::decode(&bytes[..n]).unwrap();
         assert_eq!(target, Destination::parse_endpoint("127.0.0.1:53").unwrap());
         assert_eq!(payload, b"ok");
+        assert!(!direct_response(&state, Err(io::ErrorKind::ConnectionReset.into()), &[]).await);
         drop(audit);
         let records = drain_audit(file, writer).await;
-        assert_eq!(records.len(), 2);
-        assert_eq!(records[0]["direction"], "response");
-        assert_eq!(records[0]["route"], "direct");
-        assert_eq!(records[0]["result"], "invalid_request");
-        assert_eq!(records[0]["bytes"], 0);
-        assert_eq!(records[1]["result"], "completed");
-        assert_eq!(records[1]["bytes"], 2);
+        let expected = [
+            ("invalid_request", 0),
+            ("invalid_request", 0),
+            ("completed", 2),
+            ("io_error", 0),
+        ];
+        assert_eq!(records.len(), expected.len());
+        for (record, (result, bytes)) in records.iter().zip(expected) {
+            assert_eq!(record["direction"], "response");
+            assert_eq!(record["route"], "direct");
+            assert_eq!(record["result"], result);
+            assert_eq!(record["bytes"], bytes);
+        }
+        assert!(records[0]["target"].is_object());
+        assert!(records[1]["target"].is_null());
     })
     .await
     .expect("UDP response deadline");
@@ -248,6 +259,12 @@ async fn upstream_control_eof_preempts_send_and_retires_the_path() {
             socket,
             relay,
         };
+        // With the ten-byte header this fits an IPv6 datagram but exceeds the IPv4 relay limit by one byte.
+        let oversized = Datagram {
+            id: 6,
+            target: Destination::parse_endpoint("192.0.2.1:53").unwrap(),
+            payload: vec![0; 65_498],
+        };
         let packet = Datagram {
             id: 7,
             target: Destination::parse_endpoint("example.test:53").unwrap(),
@@ -256,14 +273,19 @@ async fn upstream_control_eof_preempts_send_and_retires_the_path() {
         let file = tempfile::tempfile().unwrap();
         let (audit, writer) = AuditLog::start(file.try_clone().unwrap());
         let state = shared(&remote, &audit);
+        assert!(send_upstream(&state, &oversized, &mut path).await);
         assert!(!send_upstream(&state, &packet, &mut path).await);
         drop(audit);
         let records = drain_audit(file, writer).await;
-        assert_eq!(records.len(), 1);
-        assert_eq!(records[0]["request_id"], 7);
-        assert_eq!(records[0]["route"], "upstream");
-        assert_eq!(records[0]["result"], "connect_failed");
-        assert_eq!(records[0]["bytes"], 0);
+        let expected = [(oversized.id, "invalid_request"), (packet.id, "connect_failed")];
+        assert_eq!(records.len(), expected.len());
+        for (record, (id, result)) in records.iter().zip(expected) {
+            assert_eq!(record["request_id"], id);
+            assert_eq!(record["direction"], "request");
+            assert_eq!(record["route"], "upstream");
+            assert_eq!(record["result"], result);
+            assert_eq!(record["bytes"], 0);
+        }
         assert!(
             timeout(Duration::from_millis(100), remote.recv_from(&mut [0; 64]))
                 .await

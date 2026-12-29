@@ -49,6 +49,9 @@ fn check_is_read_only() {
     // UDP is now supported; check still validates configuration without binding sockets.
     assert_eq!(run(&["check", "--config", config_arg]), Some(0));
     assert_eq!(fs::read_to_string(&policy).unwrap(), yaml_text(&udp_policy));
+    let output = run_cli(&root, &["serve", "--config", config_arg]);
+    assert_eq!(output.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("bind SOCKS5 listener"));
 
     // A configured upstream is accepted by static checks without connecting to it.
     let mut with_upstream = initial_policy.clone();
