@@ -62,21 +62,33 @@ async fn errors_and_truncation_do_not_decode_a_partial_field() {
 async fn short_segment_writes_advance_across_empty_slices_and_retry_interruptions() {
     let mut stream = ProtocolIo::new(b"", 3);
     stream.write_error = Some(ErrorKind::Interrupted);
+    let mut calls = 0;
     stream
-        .send_segments(&mut [
-            IoSlice::new(b""),
-            IoSlice::new(b"ab"),
-            IoSlice::new(b""),
-            IoSlice::new(b"cdef"),
-            IoSlice::new(b"g"),
-            IoSlice::new(b""),
-        ])
+        .send_encoded(9, |out| {
+            calls += 1;
+            out.put_slice(&[]);
+            out.put_u8(b'a');
+            out.put_slice(b"bc");
+            out.put_slice(&[]);
+            out.put_u16(0x6465);
+            out.put_slice(b"fg");
+            out.put_array(*b"hi");
+        })
         .await
         .unwrap();
-    assert_eq!(stream.output, b"abcdefg");
+    assert_eq!(calls, 1);
+    assert_eq!(stream.output, b"abcdefghi");
     let mut stalled = ProtocolIo::new(b"", 0);
-    stalled.send_segments(&mut [IoSlice::new(b"")]).await.unwrap();
-    let error = stalled.send_segments(&mut [IoSlice::new(b"data")]).await.unwrap_err();
+    stalled.send_encoded(0, |_| panic!("unexpected encode")).await.unwrap();
+    let error = stalled
+        .send_encoded(514, |_| panic!("unexpected encode"))
+        .await
+        .unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::InvalidInput);
+    let error = stalled
+        .send_encoded(4, |out| out.put_array(*b"data"))
+        .await
+        .unwrap_err();
     assert_eq!(error.kind(), ErrorKind::WriteZero);
 }
 
@@ -84,10 +96,10 @@ async fn short_segment_writes_advance_across_empty_slices_and_retry_interruption
 async fn single_segment_retries_interruptions_and_propagates_write_errors() {
     let mut stream = ProtocolIo::new(b"", 1);
     stream.write_error = Some(ErrorKind::Interrupted);
-    stream.send_segments(&mut [IoSlice::new(b"data")]).await.unwrap();
+    stream.send_encoded(4, |out| out.put_array(*b"data")).await.unwrap();
     assert_eq!(stream.output, b"data");
     stream.write_error = Some(ErrorKind::BrokenPipe);
-    let error = stream.send_segments(&mut [IoSlice::new(b"next")]).await.unwrap_err();
+    let error = stream.send_encoded(4, |out| out.put_array(*b"next")).await.unwrap_err();
     assert_eq!(error.kind(), ErrorKind::BrokenPipe);
     assert_eq!(stream.output, b"data");
 }

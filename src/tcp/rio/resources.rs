@@ -584,10 +584,6 @@ impl BufferSlot {
         f(&mut loan.bytes)
     }
 
-    pub(super) fn with_bytes_mut<T>(&self, f: impl FnOnce(&mut [u8]) -> T) -> T {
-        f(self.lock().as_mut().expect("RIO buffer is not available"))
-    }
-
     pub(super) fn with_bytes<T>(&self, f: impl FnOnce(&[u8]) -> T) -> T {
         f(self.lock().as_ref().expect("RIO buffer is not available"))
     }

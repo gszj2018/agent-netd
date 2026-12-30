@@ -3,7 +3,6 @@ use super::*;
 use std::{
     fs,
     future::poll_fn,
-    io::IoSlice,
     pin::pin,
     task::{Context, Poll, Waker},
     time::Duration,
@@ -65,9 +64,8 @@ async fn transfer_distinguishes_a_reset_during_either_write_from_a_relay_reset()
         let closed = [left.lease.close.clone(), right.lease.close.clone()];
         let mut cx = Context::from_waker(Waker::noop());
         for stream in [&mut left, &mut right] {
-            let mut slices = [IoSlice::new(b"reply")];
             assert!(matches!(
-                pin!(stream.send_segments(&mut slices)).poll(&mut cx),
+                pin!(stream.send_encoded(5, |out| out.put_array(*b"reply"))).poll(&mut cx),
                 Poll::Ready(Ok(()))
             ));
         }

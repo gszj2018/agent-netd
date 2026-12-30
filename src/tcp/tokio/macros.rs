@@ -2,9 +2,11 @@
 macro_rules! tokio_protocol {
     ($stream:ty) => {
         const _: () = {
-            use ::std::io::{self, IoSlice};
-            use ::tokio_util::io::write_all_vectored;
-            use $crate::tcp::{ProtocolRead, ProtocolWrite, tokio::receive_exact};
+            use ::std::io;
+            use $crate::tcp::{
+                ProtocolEncoder, ProtocolRead, ProtocolWrite,
+                tokio::{receive_exact, send_encoded},
+            };
 
             impl ProtocolRead for $stream {
                 async fn receive_exact<T: Send>(
@@ -17,8 +19,12 @@ macro_rules! tokio_protocol {
             }
 
             impl ProtocolWrite for $stream {
-                async fn send_segments(&mut self, segments: &mut [IoSlice<'_>]) -> io::Result<()> {
-                    write_all_vectored(self, segments).await
+                async fn send_encoded<'data>(
+                    &'data mut self,
+                    length: usize,
+                    encode: impl FnOnce(&mut ProtocolEncoder<'_, 'data>) + Send,
+                ) -> io::Result<()> {
+                    send_encoded(self, length, encode).await
                 }
             }
         };

@@ -90,11 +90,10 @@ async fn textual_bound_ip_preserves_the_upstream_address_family() {
 
 #[tokio::test]
 async fn authenticated_handshake_gathers_each_message_and_handles_short_operations() {
-    for limit in [1, 2, 3, 1024] {
+    async fn check(auth: &UpstreamAuth, auth_packet: &[u8], limit: usize) {
         let mut stream = ProtocolIo::new(b"\x05\x02\x01\x00\x05\x00\x00\x03\x0bbound.local\x00\x00payload", limit);
         let target = Destination::parse_endpoint("example.net:443").unwrap();
-        let auth = credentials();
-        let bound = connect(&mut stream, &target, Some(&auth)).await.unwrap();
+        let bound = connect(&mut stream, &target, Some(auth)).await.unwrap();
         assert_eq!(
             bound,
             Endpoint {
@@ -106,7 +105,7 @@ async fn authenticated_handshake_gathers_each_message_and_handles_short_operatio
 
         let expected = [
             b"\x05\x01\x02".as_slice(),
-            b"\x01\x09mock-user\x0dmock-password",
+            auth_packet,
             b"\x05\x01\x00\x03\x0bexample.net\x01\xbb",
         ];
         assert_eq!(stream.output, expected.concat());
@@ -116,12 +115,35 @@ async fn authenticated_handshake_gathers_each_message_and_handles_short_operatio
         assert_eq!(written[..2], [greeting; 2]);
         assert_eq!(written[2..4], [authenticated; 2]);
         assert!(written[4..].iter().all(|&n| n == stream.output.len()));
-        if limit >= stream.output.len() {
+        if expected.iter().all(|packet| packet.len() <= limit) {
             // RFC 1929 gathers the two length prefixes and the two borrowed credential fields.
-            assert!(stream.gathered.contains(&(greeting..authenticated, 4)));
+            let (_, fields) = stream
+                .gathered
+                .iter()
+                .find(|(range, _)| *range == (greeting..authenticated))
+                .unwrap();
+            assert_eq!(fields.len(), 4);
+            assert_eq!(fields[1], auth.username.as_ptr().addr());
+            assert_eq!(fields[3], auth.password.expose_secret().as_ptr().addr());
             let command = authenticated..stream.output.len();
-            assert!(stream.gathered.iter().any(|(range, _)| *range == command));
+            let Host::Domain(name) = &target.host else {
+                unreachable!()
+            };
+            let (_, fields) = stream.gathered.iter().find(|(range, _)| *range == command).unwrap();
+            assert!(fields.contains(&name.as_str().as_ptr().addr()));
         }
+    }
+
+    let auth = credentials();
+    for limit in [1, 2, 3, 1024] {
+        check(&auth, b"\x01\x09mock-user\x0dmock-password", limit).await;
+    }
+
+    let maximum =
+        serde_json::from_value(serde_json::json!({"username": "u".repeat(255), "password": "p".repeat(255)})).unwrap();
+    let packet = [b"\x01\xff".as_slice(), &[b'u'; 255], &[255], &[b'p'; 255]].concat();
+    for limit in [31, packet.len()] {
+        check(&maximum, &packet, limit).await;
     }
 }
 

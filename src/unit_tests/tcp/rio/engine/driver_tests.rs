@@ -1,6 +1,5 @@
 use super::*;
 use std::{
-    io::IoSlice,
     pin::pin,
     task::{Context, Poll, Waker},
     time::Duration,
@@ -68,7 +67,7 @@ async fn expiry_and_stop_retire_pending_writes_and_reads_only_after_completion()
                 let (mut engine, mut stream, mut peer) = connected().await;
                 let id = stream.lease.id;
                 let scope = stream.scope();
-                stream.send_segments(&mut [IoSlice::new(b"tail")]).await.unwrap();
+                stream.send_encoded(4, |out| out.put_array(*b"tail")).await.unwrap();
                 if stop {
                     engine.process_control().unwrap(); // Handoff with a native write already in flight.
                 }

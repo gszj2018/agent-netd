@@ -2,7 +2,6 @@ use super::*;
 
 use std::{
     future::poll_fn,
-    io::IoSlice,
     pin::pin,
     task::{Context, Waker},
     time::Duration,
@@ -16,7 +15,7 @@ use tokio::{
 
 use crate::{
     relay::is_connection_closed,
-    tcp::{ProtocolRead, ProtocolWrite, Stream, TransferError, tls::unbuffered::TlsTransport},
+    tcp::{ProtocolRead, ProtocolWrite, Stream, TransferError, protocol::MAX_MESSAGE, tls::unbuffered::TlsTransport},
     unit_test_kit::support::{expect_protocol_bytes, rio_settings},
 };
 
@@ -113,10 +112,16 @@ async fn rio_transfers_after_protocol_io_and_preserves_half_close() {
         let request: Vec<u8> = (0..512 * 1024).map(|i| (i % 251) as u8).collect();
         let response: Vec<u8> = (0..256 * 1024).map(|i| (i % 239) as u8).collect();
         downstream
-            .send_segments(&mut [IoSlice::new(b"re"), IoSlice::new(b"ady")])
+            .send_encoded(5, |out| {
+                out.put_array(*b"re");
+                out.put_slice(b"ady");
+            })
             .await
             .unwrap();
-        outbound.send_segments(&mut [IoSlice::new(b"upstream")]).await.unwrap();
+        outbound
+            .send_encoded(8, |out| out.put_array(*b"upstream"))
+            .await
+            .unwrap();
         let mut transfer = service.transfer(downstream, outbound).await.unwrap();
         let exchange_client = async {
             let mut ready = [0; 5];
@@ -282,7 +287,7 @@ async fn failed_handoff_drains_the_second_streams_protocol_receive() {
             result = outbound.receive_byte() => panic!("unexpected input: {result:?}"),
             () = std::future::ready(()) => {}
         }
-        outbound.send_segments(&mut [IoSlice::new(b"x")]).await.unwrap();
+        outbound.send_encoded(1, |out| out.put_u8(b'x')).await.unwrap();
         assert_eq!(target.read_u8().await.unwrap(), b'x');
         let mut transfer = service.transfer(downstream, outbound).await.unwrap();
         let outcome = transfer.wait().await;
@@ -419,14 +424,14 @@ async fn protocol_fields_span_tiny_buffers_and_switch_to_ciphertext_slots() {
             let mut peer = peer.unwrap();
             let (mut stream, _) = accepted.unwrap();
             let scope = stream.scope();
-            stream.send_segments(&mut [IoSlice::new(b"head")]).await.unwrap();
+            stream.send_encoded(4, |out| out.put_array(*b"head")).await.unwrap();
             stream
-                .send_segments(&mut [
-                    IoSlice::new(b"a"),
-                    IoSlice::new(b"bc"),
-                    IoSlice::new(b"d"),
-                    IoSlice::new(b"ef"),
-                ])
+                .send_encoded(6, |out| {
+                    out.put_u8(b'a');
+                    out.put_slice(b"bc");
+                    out.put_u8(b'd');
+                    out.put_slice(b"ef");
+                })
                 .await
                 .unwrap();
             let mut message = [0; 10];
@@ -521,9 +526,9 @@ async fn tls_preparation_reserves_the_last_pair_and_drains_before_and_after_acti
                 peer.write_all(b"!\x01\x02\x03\x04\x05").await.unwrap();
                 assert_eq!(stream.receive_byte().await.unwrap(), b'!');
             }
-            stream.send_segments(&mut [IoSlice::new(b"method")]).await.unwrap();
+            stream.send_encoded(6, |out| out.put_array(*b"method")).await.unwrap();
             stream.io.prepare_tls(&stream.lease).await.unwrap();
-            stream.send_segments(&mut [IoSlice::new(b"ok")]).await.unwrap();
+            stream.send_encoded(2, |out| out.put_array(*b"ok")).await.unwrap();
             let mut view = RioBuffers::new(&mut stream).await.unwrap();
             let mut reply = [0; 8];
             peer.read_exact(&mut reply).await.unwrap();
@@ -625,7 +630,10 @@ async fn drop_completes_segmented_writes_without_waiting_for_a_silent_read() {
                     .is_pending()
             );
             stream
-                .send_segments(&mut [IoSlice::new(b"last"), IoSlice::new(b" reply")])
+                .send_encoded(10, |out| {
+                    out.put_array(*b"last");
+                    out.put_slice(b" reply");
+                })
                 .await
                 .unwrap();
             let state = Arc::downgrade(&stream.io);
@@ -690,7 +698,7 @@ async fn draining_connections_keep_their_buffers_until_eof_or_service_stop() {
 #[tokio::test]
 async fn ordinary_io_reuses_fixed_buffers_across_different_operation_sizes() {
     timeout(Duration::from_secs(10), async {
-        let worker = Worker::start(1, rio_settings(BUFFER_SIZE)).await.unwrap();
+        let worker = Worker::start(1, rio_settings(255)).await.unwrap();
         let service = worker.client();
         let scope = service.scope();
         let target = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -699,18 +707,18 @@ async fn ordinary_io_reuses_fixed_buffers_across_different_operation_sizes() {
         let mut peer = peer.unwrap().0;
         let payload: Vec<u8> = (0..2 * BUFFER_SIZE as usize + 3).map(|i| (i % 251) as u8).collect();
         let exchange_stream = async {
-            stream.send_segments(&mut [IoSlice::new(b"first")]).await.unwrap();
-            let (first, rest) = payload.split_at(3);
-            stream
-                .send_segments(&mut [IoSlice::new(first), IoSlice::new(rest)])
-                .await
-                .unwrap();
-            stream.send_segments(&mut [IoSlice::new(b"last")]).await.unwrap();
+            stream.send_encoded(5, |out| out.put_array(*b"first")).await.unwrap();
+            for message in payload.chunks(MAX_MESSAGE) {
+                stream
+                    .send_encoded(message.len(), |out| out.put_slice(message))
+                    .await
+                    .unwrap();
+            }
+            stream.send_encoded(4, |out| out.put_array(*b"last")).await.unwrap();
             poll_fn(|cx| stream.io.poll_shutdown(cx, &stream.lease.control))
                 .await
                 .unwrap();
-            expect_protocol_bytes(&mut stream, first).await;
-            expect_protocol_bytes(&mut stream, rest).await;
+            expect_protocol_bytes(&mut stream, &payload).await;
             assert_eq!(
                 stream.receive_byte().await.unwrap_err().kind(),
                 io::ErrorKind::UnexpectedEof
@@ -797,7 +805,12 @@ async fn ordinary_streams_share_queue_and_recover_scope_resources() {
             // EOF on read leaves the opposite direction usable, even with several RQs.
             let payload = vec![42; 2 * BUFFER_SIZE as usize + 3];
             let send = async {
-                stream.send_segments(&mut [IoSlice::new(&payload)]).await.unwrap();
+                for message in payload.chunks(MAX_MESSAGE) {
+                    stream
+                        .send_encoded(message.len(), |out| out.put_slice(message))
+                        .await
+                        .unwrap();
+                }
                 poll_fn(|cx| stream.io.poll_shutdown(cx, &stream.lease.control))
                     .await
                     .unwrap();

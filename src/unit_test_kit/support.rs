@@ -85,7 +85,7 @@ pub(crate) fn write_config_file(path: &Path, text: &str) {
 pub(crate) struct ProtocolIo<'a> {
     pub(crate) input: &'a [u8],
     pub(crate) output: Vec<u8>,
-    pub(crate) gathered: Vec<(Range<usize>, usize)>,
+    pub(crate) gathered: Vec<(Range<usize>, Vec<usize>)>,
     pub(crate) written_before_byte: Vec<usize>,
     pub(crate) reads: Vec<Range<usize>>,
     pub(crate) read_error: Option<io::ErrorKind>,
@@ -158,10 +158,15 @@ impl AsyncWrite for ProtocolIo<'_> {
         }
         let mut bytes = vec![0; self.limit];
         let count = bytes.as_mut_slice().write_vectored(bufs)?;
-        let segments = bufs.iter().filter(|buf| !buf.is_empty()).count();
-        if segments > 1 && count == bufs.iter().map(|buf| buf.len()).sum::<usize>() {
+        if bufs.len() > 1 && count == bufs.iter().map(|buf| buf.len()).sum::<usize>() {
             let start = self.output.len();
-            self.gathered.push((start..start + count, segments));
+            // Record addresses, not references, so callers can check that live credential fields were borrowed.
+            let addresses = bufs
+                .iter()
+                .filter(|buf| !buf.is_empty())
+                .map(|buf| buf.as_ptr().addr())
+                .collect();
+            self.gathered.push((start..start + count, addresses));
         }
         self.output.extend_from_slice(&bytes[..count]);
         Poll::Ready(Ok(count))

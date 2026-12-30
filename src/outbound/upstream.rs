@@ -1,6 +1,6 @@
 //! Upstream SOCKS5 client state machine (RFC 1928 and RFC 1929).
 
-use std::io::IoSlice;
+use std::io;
 
 use secrecy::ExposeSecret;
 
@@ -69,8 +69,7 @@ async fn negotiate(
 ) -> Result<(), ConnectError> {
     // Only offer the configured method; never downgrade authenticated connections.
     let method = if auth.is_some() { 2 } else { 0 };
-    let greeting = [5, 1, method];
-    stream.send_segments(&mut [IoSlice::new(&greeting)]).await?;
+    send_greeting(stream, method).await?;
     let (version, selected) = stream.receive_exact(2, |bytes| (bytes[0], bytes[1])).await?;
     if version != 5 {
         return Err(ConnectError::Protocol("invalid upstream method response"));
@@ -81,17 +80,7 @@ async fn negotiate(
         ));
     }
     if let Some(auth) = auth {
-        let username = auth.username.as_bytes();
-        let password = auth.password.expose_secret().as_bytes();
-        // Configuration loading guarantees both credential lengths are in 1..=255.
-        stream
-            .send_segments(&mut [
-                IoSlice::new(&[1, username.len() as u8]),
-                IoSlice::new(username),
-                IoSlice::new(&[password.len() as u8]),
-                IoSlice::new(password),
-            ])
-            .await?;
+        send_credentials(stream, auth).await?;
         let (version, status) = stream.receive_exact(2, |bytes| (bytes[0], bytes[1])).await?;
         if version != 1 {
             return Err(ConnectError::Protocol("invalid upstream authentication response"));
@@ -101,4 +90,23 @@ async fn negotiate(
         }
     }
     Ok(())
+}
+
+fn send_greeting(stream: &mut impl ProtocolWrite, method: u8) -> impl Future<Output = io::Result<()>> + Send {
+    stream.send_encoded(3, move |out| out.put_array([5, 1, method]))
+}
+
+fn send_credentials<'a>(
+    stream: &'a mut impl ProtocolWrite,
+    auth: &'a UpstreamAuth,
+) -> impl Future<Output = io::Result<()>> + Send {
+    let username = auth.username.as_bytes();
+    let password = auth.password.expose_secret().as_bytes();
+    // Configuration loading guarantees both credential lengths are in 1..=255.
+    stream.send_encoded(3 + username.len() + password.len(), move |out| {
+        out.put_array([1, username.len() as u8]);
+        out.put_slice(username);
+        out.put_u8(password.len() as u8);
+        out.put_slice(password);
+    })
 }

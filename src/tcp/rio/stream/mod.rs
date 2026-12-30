@@ -1,13 +1,8 @@
 //! Cancellation-safe async listener and stream facades. Native registrations and sockets stay worker-local.
 
-use std::{
-    fmt,
-    io::{self, IoSlice},
-    net::SocketAddr,
-    sync::Arc,
-};
+use std::{fmt, io, net::SocketAddr, sync::Arc};
 
-use crate::tcp::{ProtocolRead, ProtocolWrite};
+use crate::tcp::{ProtocolEncoder, ProtocolRead, ProtocolWrite};
 
 use super::control::{Client, CloseRequest, Command, Lease, Pending, Scope};
 
@@ -114,8 +109,12 @@ impl ProtocolRead for RioStream {
 }
 
 impl ProtocolWrite for RioStream {
-    async fn send_segments(&mut self, segments: &mut [IoSlice<'_>]) -> io::Result<()> {
-        self.io.send_segments(segments, &self.lease.control).await
+    async fn send_encoded<'data>(
+        &'data mut self,
+        length: usize,
+        encode: impl FnOnce(&mut ProtocolEncoder<'_, 'data>) + Send,
+    ) -> io::Result<()> {
+        self.io.send_encoded(length, &self.lease.control, encode).await
     }
 }
 

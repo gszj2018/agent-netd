@@ -18,7 +18,7 @@ mod tests;
 
 pub(crate) use self::tokio::TokioConnector;
 pub use self::tokio::TokioService;
-pub use protocol::{ProtocolRead, ProtocolWrite};
+pub use protocol::{ProtocolEncoder, ProtocolRead, ProtocolWrite};
 #[cfg(windows)]
 pub use rio::RioService;
 

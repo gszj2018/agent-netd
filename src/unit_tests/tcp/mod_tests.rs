@@ -7,10 +7,7 @@ use super::{
     TokioService,
 };
 
-use std::{
-    io::{self, IoSlice},
-    time::Duration,
-};
+use std::{io, time::Duration};
 
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
@@ -81,9 +78,9 @@ async fn tcp_creation_preserves_connection_and_stream_semantics() {
         let (mut peer, source) = peer.unwrap();
         assert_eq!(source, client.local_addr().unwrap());
         assert_eq!(peer.local_addr().unwrap(), address);
-        client.send_segments(&mut [IoSlice::new(b"request")]).await.unwrap();
+        client.send_encoded(7, |out| out.put_array(*b"request")).await.unwrap();
         expect_protocol_bytes(&mut peer, b"request").await;
-        peer.send_segments(&mut [IoSlice::new(b"reply")]).await.unwrap();
+        peer.send_encoded(5, |out| out.put_array(*b"reply")).await.unwrap();
         drop(peer);
         expect_protocol_bytes(&mut client, b"reply").await;
         assert_eq!(
@@ -167,7 +164,7 @@ async fn read_and_write_preserve_data_and_eof_after_cancelled_accept() {
         let mut client = client.unwrap();
         let (mut stream, _) = accepted.unwrap();
         let send = async {
-            stream.send_segments(&mut [IoSlice::new(b"request")]).await.unwrap();
+            stream.send_encoded(7, |out| out.put_array(*b"request")).await.unwrap();
             expect_protocol_bytes(&mut stream, b"response").await;
             assert_eq!(
                 stream.receive_byte().await.unwrap_err().kind(),
@@ -207,13 +204,19 @@ async fn segmented_protocol_io_preserves_data_and_eof_across_backends() {
         let mut peer = peer.unwrap();
         let (mut stream, _) = accepted.unwrap();
         let payload: Vec<u8> = (0..32 * 1024 + 3).map(|index| (index % 251) as u8).collect();
-        let (first, second) = payload.split_at(10 * 1024);
         let exchange_stream = async {
-            stream.send_segments(&mut [IoSlice::new(b"request")]).await.unwrap();
-            stream
-                .send_segments(&mut [IoSlice::new(first), IoSlice::new(b""), IoSlice::new(second)])
-                .await
-                .unwrap();
+            stream.send_encoded(7, |out| out.put_array(*b"request")).await.unwrap();
+            for message in payload.chunks(super::protocol::MAX_MESSAGE) {
+                let (first, second) = message.split_at(message.len() / 2);
+                stream
+                    .send_encoded(message.len(), |out| {
+                        out.put_slice(first);
+                        out.put_slice(&[]);
+                        out.put_slice(second);
+                    })
+                    .await
+                    .unwrap();
+            }
 
             stream
                 .receive_exact(5, |bytes| assert_eq!(bytes, b"reply"))

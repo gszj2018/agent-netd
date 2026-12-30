@@ -2,8 +2,7 @@
 
 use std::{
     future::poll_fn,
-    io::{self, IoSlice},
-    mem,
+    io, mem,
     ops::Range,
     sync::{Arc, Mutex, MutexGuard},
     task::{Context, Poll, Waker, ready},
@@ -11,7 +10,7 @@ use std::{
 
 use tokio::sync::oneshot;
 
-use crate::tcp::{TransferError, protocol};
+use crate::tcp::{ProtocolEncoder, TransferError, protocol};
 
 use super::super::{
     clone_error,
@@ -66,13 +65,20 @@ struct State {
 }
 
 impl State {
-    fn check_idle(&self) -> io::Result<()> {
+    fn write_slot(&self) -> io::Result<&Arc<BufferSlot>> {
         if let Some(error) = &self.failure {
             return Err(clone_error(error));
         }
-        if self.shutdown != Shutdown::Open || self.write_buffer.is_none() {
+        if self.shutdown != Shutdown::Open {
             return Err(io::ErrorKind::BrokenPipe.into());
         }
+        self.write_buffer
+            .as_ref()
+            .ok_or_else(|| io::ErrorKind::BrokenPipe.into())
+    }
+
+    fn check_idle(&self) -> io::Result<()> {
+        self.write_slot()?;
         if !matches!(self.write, WriteState::Idle) {
             return Err(io::ErrorKind::WouldBlock.into());
         }
@@ -148,18 +154,6 @@ impl IoState {
 
     fn lock(&self) -> MutexGuard<'_, State> {
         self.state.lock().expect("RIO I/O state mutex poisoned")
-    }
-
-    fn bounded_len(&self, lengths: impl Iterator<Item = usize>) -> usize {
-        let limit = self.buffer_size as usize;
-        let mut remaining = limit;
-        for length in lengths {
-            remaining = remaining.saturating_sub(length);
-            if remaining == 0 {
-                break;
-            }
-        }
-        limit - remaining
     }
 
     async fn request_tls<T>(
@@ -272,58 +266,53 @@ impl IoState {
         Poll::Pending
     }
 
-    fn poll_write_vectored(
-        &self,
-        cx: &mut Context<'_>,
-        bufs: &[IoSlice<'_>],
-        control: &Control,
-    ) -> Poll<io::Result<usize>> {
-        let count = self.bounded_len(bufs.iter().map(|buf| buf.len()));
-        if count == 0 {
-            return Poll::Ready(Ok(0));
-        }
+    fn poll_writable(&self, cx: &mut Context<'_>) -> Poll<io::Result<Arc<BufferSlot>>> {
         let mut state = self.lock();
-        ready!(Self::poll_writable(&mut state, cx))?;
-        state.write_buffer.as_ref().unwrap().with_bytes_mut(|bytes| {
-            let mut target = &mut bytes[..count];
-            for buf in bufs {
-                let length = buf.len().min(target.len());
-                let (head, tail) = target.split_at_mut(length);
-                head.copy_from_slice(&buf[..length]);
-                target = tail;
-                if target.is_empty() {
-                    break;
-                }
-            }
-        });
-        state.write = WriteState::Requested(count as u32);
-        drop(state);
-        control.wake();
-        Poll::Ready(Ok(count))
-    }
-
-    fn poll_writable(state: &mut State, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        if let Some(error) = &state.failure {
-            return Poll::Ready(Err(clone_error(error)));
-        }
-        if state.shutdown != Shutdown::Open || state.write_buffer.is_none() {
-            return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
-        }
+        let slot = state.write_slot()?;
         if !matches!(state.write, WriteState::Idle) {
             state.write_waker = Some(cx.waker().clone());
             return Poll::Pending;
         }
-        Poll::Ready(Ok(()))
+        Poll::Ready(Ok(slot.clone()))
     }
 
-    pub(super) async fn send_segments(&self, mut segments: &mut [IoSlice<'_>], control: &Control) -> io::Result<()> {
-        while let Some(first) = segments.iter().position(|buf| !buf.is_empty()) {
-            segments = &mut segments[first..];
-            let count = poll_fn(|cx| self.poll_write_vectored(cx, segments, control)).await?;
-            if count == 0 {
-                return Err(io::ErrorKind::WriteZero.into());
-            }
-            IoSlice::advance_slices(&mut segments, count);
+    async fn write_chunk(&self, length: usize, control: &Control, fill: impl FnOnce(&mut [u8])) -> io::Result<()> {
+        let slot = poll_fn(|cx| self.poll_writable(cx)).await?;
+        slot.access(|bytes| fill(&mut bytes[..length]));
+
+        // The exclusive stream writer cannot race another write, but the worker may have closed the connection.
+        let mut state = self.lock();
+        assert!(Arc::ptr_eq(state.write_slot()?, &slot));
+        assert!(matches!(state.write, WriteState::Idle));
+        state.write = WriteState::Requested(length as u32);
+        drop(state);
+        control.wake();
+        Ok(())
+    }
+
+    pub(super) async fn send_encoded<'data>(
+        &self,
+        length: usize,
+        control: &Control,
+        encode: impl FnOnce(&mut ProtocolEncoder<'_, 'data>),
+    ) -> io::Result<()> {
+        protocol::check_message_length(length)?;
+        if length == 0 {
+            return Ok(());
+        }
+        let capacity = self.buffer_size as usize;
+        if length <= capacity {
+            return self
+                .write_chunk(length, control, |bytes| ProtocolEncoder::contiguous(bytes, encode))
+                .await;
+        }
+
+        // Only undersized slots need scratch storage. Like registered memory, it is not securely erased.
+        let mut message = vec![0; length];
+        ProtocolEncoder::contiguous(&mut message, encode);
+        for chunk in message.chunks(capacity) {
+            self.write_chunk(chunk.len(), control, |bytes| bytes.copy_from_slice(chunk))
+                .await?;
         }
         Ok(())
     }

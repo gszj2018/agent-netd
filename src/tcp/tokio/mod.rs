@@ -1,11 +1,17 @@
 //! Tokio TCP transport with optional Linux splice forwarding.
 
-use std::{future::pending, io, net::SocketAddr};
+use std::{
+    future::pending,
+    io::{self, IoSlice},
+    net::SocketAddr,
+};
 
 use ::tokio::{
-    io::{AsyncRead, AsyncReadExt},
+    io::{AsyncRead, AsyncReadExt, AsyncWrite},
     net::{TcpListener, TcpStream, ToSocketAddrs},
 };
+
+use tokio_util::io::write_all_vectored;
 
 use crate::{
     config::{platform, runtime::IoOptimizeConfig},
@@ -101,6 +107,40 @@ async fn receive_exact<T>(
         filled += count;
     }
     Ok(decode(&field[..filled]))
+}
+
+async fn send_encoded<'data>(
+    writer: &mut (impl AsyncWrite + Unpin),
+    length: usize,
+    encode: impl FnOnce(&mut protocol::ProtocolEncoder<'_, 'data>),
+) -> io::Result<()> {
+    protocol::check_message_length(length)?;
+    if length == 0 {
+        return Ok(());
+    }
+
+    let mut inline = [0; protocol::MAX_INLINE];
+    let mut insertions = [(0, &[][..]); protocol::MAX_BORROWED];
+    let (fixed, borrowed) = protocol::ProtocolEncoder::encode(length, &mut inline, Some(&mut insertions), encode);
+
+    // Borrow the fixed fields only after encoding, interleaving the original external slices.
+    let mut segments = [IoSlice::new(&[]); 2 * protocol::MAX_BORROWED + 1];
+    let mut count = 0;
+    let mut start = 0;
+    for &(offset, data) in &insertions[..borrowed] {
+        if start < offset {
+            segments[count] = IoSlice::new(&inline[start..offset]);
+            count += 1;
+        }
+        segments[count] = IoSlice::new(data);
+        count += 1;
+        start = offset;
+    }
+    if start < fixed {
+        segments[count] = IoSlice::new(&inline[start..fixed]);
+        count += 1;
+    }
+    write_all_vectored(writer, &mut segments[..count]).await
 }
 
 tokio_protocol!(TcpStream);

@@ -1,13 +1,13 @@
 //! Shared SOCKS5 address framing for the downstream and upstream roles.
 
 use std::{
-    io::{self, IoSlice},
+    io,
     net::{IpAddr, Ipv4Addr, Ipv6Addr},
 };
 
 use crate::{
     destination::{DomainName, Endpoint, Host},
-    tcp::{ProtocolRead, ProtocolWrite},
+    tcp::{ProtocolEncoder, ProtocolRead, ProtocolWrite},
 };
 
 pub(crate) const MAX_ADDRESS_LEN: usize = 259;
@@ -73,64 +73,51 @@ pub(crate) fn decode_address(bytes: &[u8]) -> Option<(Endpoint, usize)> {
     Some((decode_endpoint(atyp, length, bytes.get(start..end + 2)?)?, end + 2))
 }
 
-enum EncodedHost<'a> {
-    V4([u8; 4]),
-    V6([u8; 16]),
-    Domain { header: [u8; 2], name: &'a [u8] },
+fn address_len(host: &Host) -> usize {
+    let length = match host {
+        Host::Ip(IpAddr::V4(_)) => 4,
+        Host::Ip(IpAddr::V6(_)) => 16,
+        Host::Domain(domain) => 1 + domain.as_str().len(),
+    };
+    1 + length + 2
 }
 
-impl<'a> EncodedHost<'a> {
-    fn new(host: &'a Host) -> Self {
-        match host {
-            Host::Ip(IpAddr::V4(ip)) => Self::V4(ip.octets()),
-            Host::Ip(IpAddr::V6(ip)) => Self::V6(ip.octets()),
-            Host::Domain(domain) => {
-                let name = domain.as_str().as_bytes();
-                Self::Domain {
-                    header: [3, name.len() as u8],
-                    name,
-                }
-            }
+fn put_address<'a>(out: &mut ProtocolEncoder<'_, 'a>, host: &'a Host, port: u16) {
+    match host {
+        Host::Ip(IpAddr::V4(ip)) => {
+            out.put_u8(1);
+            out.put_array(ip.octets());
+        }
+        Host::Ip(IpAddr::V6(ip)) => {
+            out.put_u8(4);
+            out.put_array(ip.octets());
+        }
+        Host::Domain(domain) => {
+            let name = domain.as_str().as_bytes();
+            out.put_u8(3);
+            out.put_u8(name.len() as u8);
+            out.put_slice(name);
         }
     }
-
-    fn parts(&self) -> [&[u8]; 2] {
-        match self {
-            Self::V4(bytes) => [&[1], bytes],
-            Self::V6(bytes) => [&[4], bytes],
-            Self::Domain { header, name } => [header, name],
-        }
-    }
+    out.put_u16(port);
 }
 
-/// Write a complete SOCKS5 request or reply without assembling a contiguous packet.
-pub(crate) async fn write_addressed_message(
-    stream: &mut impl ProtocolWrite,
+/// Write a complete SOCKS5 request or reply.
+pub(crate) fn write_addressed_message<'a>(
+    stream: &'a mut impl ProtocolWrite,
     header: [u8; 3],
-    host: &Host,
+    host: &'a Host,
     port: u16,
-) -> io::Result<()> {
-    let encoded = EncodedHost::new(host);
-    let [address_header, address] = encoded.parts();
-    let port = port.to_be_bytes();
-    stream
-        .send_segments(&mut [
-            IoSlice::new(&header),
-            IoSlice::new(address_header),
-            IoSlice::new(address),
-            IoSlice::new(&port),
-        ])
-        .await
+) -> impl Future<Output = io::Result<()>> + Send {
+    stream.send_encoded(header.len() + address_len(host), move |out| {
+        out.put_array(header);
+        put_address(out, host, port);
+    })
 }
 
 /// Encode ATYP, address and port into a buffer of at least MAX_ADDRESS_LEN bytes.
 pub(crate) fn encode_address(host: &Host, port: u16, bytes: &mut [u8]) -> usize {
-    let encoded = EncodedHost::new(host);
-    let [header, address] = encoded.parts();
-    let mut end = 0;
-    for part in [header, address, &port.to_be_bytes()] {
-        bytes[end..end + part.len()].copy_from_slice(part);
-        end += part.len();
-    }
-    end
+    let length = address_len(host);
+    ProtocolEncoder::contiguous(&mut bytes[..length], |out| put_address(out, host, port));
+    length
 }
