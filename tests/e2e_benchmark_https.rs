@@ -65,7 +65,7 @@ async fn connect(
     client: &TlsConnector,
     domain: &'static str,
 ) -> std::io::Result<TlsStream<TcpStream>> {
-    let tcp = TcpStream::connect(address).await.unwrap();
+    let tcp = TcpStream::connect(address).await?;
     client.connect(ServerName::try_from(domain).unwrap(), tcp).await
 }
 

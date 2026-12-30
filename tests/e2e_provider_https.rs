@@ -62,7 +62,7 @@ async fn connect(
     port: u16,
     root: &Path,
     h2: bool,
-) -> TlsStream<tokio::net::TcpStream> {
+) -> TlsStream<TcpStream> {
     connect_tls(server.connect().await, domain, port, root, h2).await
 }
 
