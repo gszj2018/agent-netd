@@ -7,7 +7,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::{
     audit::{AuditLog, SessionContext},
-    config::{ConfigCandidate, reload::Coordinator, runtime::RuntimeConfig},
+    config::{reload::Coordinator, runtime::RuntimeConfig},
     error::{Error, Result},
     rpc::{
         self,
@@ -21,7 +21,7 @@ use self::accept::{ACCEPT_BACKOFF, AcceptErrorAction, classify_accept_error, wai
 
 mod accept;
 
-pub(super) fn serve(candidate: ConfigCandidate, endpoint: Option<PreparedEndpoint>) -> Result<()> {
+pub(super) fn serve(config: Arc<RuntimeConfig>, endpoint: Option<PreparedEndpoint>) -> Result<()> {
     let runtime = runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
@@ -35,10 +35,10 @@ pub(super) fn serve(candidate: ConfigCandidate, endpoint: Option<PreparedEndpoin
             source,
         })?;
         #[cfg(windows)]
-        if candidate.config().static_config.optimize.io.enabled {
-            return serve_with::<tcp::RioService>(candidate, endpoint, signals).await;
+        if config.static_config.optimize.io.enabled {
+            return serve_with::<tcp::RioService>(config, endpoint, signals).await;
         }
-        serve_with::<tcp::TokioService>(candidate, endpoint, signals).await
+        serve_with::<tcp::TokioService>(config, endpoint, signals).await
     });
     // All network sessions and the audit writer have been joined. A system DNS call
     // belonging to a cancelled session may still be running; do not wait on it at process exit.
@@ -47,11 +47,11 @@ pub(super) fn serve(candidate: ConfigCandidate, endpoint: Option<PreparedEndpoin
 }
 
 async fn serve_with<S: Service>(
-    candidate: ConfigCandidate,
+    config: Arc<RuntimeConfig>,
     endpoint: Option<PreparedEndpoint>,
     signals: ShutdownSignals,
 ) -> Result<()> {
-    let static_config = &candidate.config().static_config;
+    let static_config = &config.static_config;
     let tcp_service = S::start(&static_config.optimize.io, static_config.limits.max_connections)
         .await
         .map_err(|source| Error::Service {
@@ -59,11 +59,14 @@ async fn serve_with<S: Service>(
             source,
         })?;
     let listeners = async {
-        let listener = tcp_service.bind(static_config.listen).await.map_err(|source| Error::Service {
-            operation: "bind SOCKS5 listener",
-            source,
-        })?;
-        tracing::info!(listen = %static_config.listen, generation = candidate.config().generation, "SOCKS5 listener ready");
+        let listener = tcp_service
+            .bind(static_config.listen)
+            .await
+            .map_err(|source| Error::Service {
+                operation: "bind SOCKS5 listener",
+                source,
+            })?;
+        tracing::info!(listen = %static_config.listen, generation = config.generation, "SOCKS5 listener ready");
         let rpc_listener = match endpoint {
             Some(endpoint) => {
                 let listener = RpcListener::bind(endpoint).await.map_err(|source| Error::Service {
@@ -76,7 +79,8 @@ async fn serve_with<S: Service>(
             None => None,
         };
         Ok::<_, Error>((listener, rpc_listener))
-    }.await;
+    }
+    .await;
     let (listener, rpc_listener) = match listeners {
         Ok(listeners) => listeners,
         Err(error) => {
@@ -86,7 +90,6 @@ async fn serve_with<S: Service>(
             return Err(error);
         }
     };
-    let config = candidate.into_config();
     let (audit, writer) = AuditLog::start(io::stdout());
     let result = run(listener, rpc_listener, config, audit, signals, tcp_service).await;
     let log_result = writer

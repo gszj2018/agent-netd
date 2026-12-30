@@ -1,13 +1,11 @@
-use std::sync::Arc;
-
 use crate::{
-    config::{load_config, runtime::RuntimeConfig},
+    config::{ConfigCandidate, load_config},
     unit_test_kit::support::{sample_config, sample_policy, write_config_file},
 };
 
 use super::*;
 
-fn fixture() -> Arc<RuntimeConfig> {
+fn fixture() -> ConfigCandidate {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().canonicalize().unwrap();
     let mut main = sample_config();
@@ -32,18 +30,18 @@ fn fixture() -> Arc<RuntimeConfig> {
     ] {
         write_config_file(&root.join(name), &content);
     }
-    load_config(&root.join("config.yaml")).unwrap().into_config()
+    load_config(&root.join("config.yaml")).unwrap()
 }
 
-fn bearer_target(config: &RuntimeConfig) -> (Destination, &ProviderTarget) {
+fn bearer_target(candidate: &ConfigCandidate) -> (Destination, &ProviderTarget) {
     let domain = DomainName::parse("api.example.com").unwrap();
-    let provider = config.provider_auth.target(&domain).unwrap();
+    let provider = candidate.config().provider_auth.target(&domain).unwrap();
     (Destination::new(Host::Domain(domain), 443).unwrap(), provider)
 }
 
 #[test]
 fn binds_target_and_maps_only_configured_credential() {
-    let config = fixture();
+    let candidate = fixture();
     for (domain, header, placeholder, expected) in [
         (
             "api.example.com",
@@ -54,7 +52,8 @@ fn binds_target_and_maps_only_configured_credential() {
         ("custom.example.com", "x-api-key", "placeholder", "fictional-key"),
     ] {
         let target = Destination::parse_endpoint(&format!("{domain}:8443")).unwrap();
-        let provider = config
+        let provider = candidate
+            .config()
             .provider_auth
             .target(&DomainName::parse(domain).unwrap())
             .unwrap();
@@ -90,8 +89,8 @@ fn binds_target_and_maps_only_configured_credential() {
 
 #[test]
 fn rejects_wrong_authority_protocol_and_credentials() {
-    let config = fixture();
-    let (target, provider) = bearer_target(&config);
+    let candidate = fixture();
+    let (target, provider) = bearer_target(&candidate);
     for (authority, uri, version) in [
         ("other.example.com", "/", Version::HTTP_11),
         ("bad host", "/", Version::HTTP_11),
@@ -166,9 +165,9 @@ fn rejects_wrong_authority_protocol_and_credentials() {
 
 #[test]
 fn rejects_tunnels_and_connection_nominated_fields_before_injection() {
-    let config = fixture();
+    let candidate = fixture();
     let domain = "api.example.com";
-    let (target, provider) = bearer_target(&config);
+    let (target, provider) = bearer_target(&candidate);
     for builder in [
         Request::builder().method(Method::CONNECT),
         Request::builder().header("upgrade", "websocket"),
@@ -193,7 +192,8 @@ fn rejects_tunnels_and_connection_nominated_fields_before_injection() {
         ("custom.example.com", "X-Api-Key", "placeholder"),
     ] {
         let target = Destination::parse_endpoint(&format!("{domain}:443")).unwrap();
-        let provider = config
+        let provider = candidate
+            .config()
             .provider_auth
             .target(&DomainName::parse(domain).unwrap())
             .unwrap();
@@ -214,8 +214,8 @@ fn rejects_tunnels_and_connection_nominated_fields_before_injection() {
 
 #[test]
 fn rejects_ambiguous_framing_in_both_directions() {
-    let config = fixture();
-    let (target, provider) = bearer_target(&config);
+    let candidate = fixture();
+    let (target, provider) = bearer_target(&candidate);
     for fields in [
         &[("content-length", "3"), ("transfer-encoding", "chunked")][..],
         &[("content-length", "3"), ("content-length", "3")],
@@ -248,8 +248,8 @@ fn rejects_ambiguous_framing_in_both_directions() {
 
 #[test]
 fn request_and_response_header_limits_are_inclusive() {
-    let config = fixture();
-    let (target, provider) = bearer_target(&config);
+    let candidate = fixture();
+    let (target, provider) = bearer_target(&candidate);
     let mut request = Request::get("/").header("host", "api.example.com").body(()).unwrap();
     let limit = ("GET".len() + "/".len() + "host: api.example.com\r\n".len()) as u32;
     assert_eq!(
@@ -270,8 +270,8 @@ fn request_and_response_header_limits_are_inclusive() {
 
 #[test]
 fn strips_hop_by_hop_fields_but_preserves_end_to_end_metadata() {
-    let config = fixture();
-    let (target, provider) = bearer_target(&config);
+    let candidate = fixture();
+    let (target, provider) = bearer_target(&candidate);
     let mut request = Request::builder().header("host", "api.example.com").body(()).unwrap();
     let mut response = Response::builder().status(201).body(()).unwrap();
     for headers in [request.headers_mut(), response.headers_mut()] {

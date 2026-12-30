@@ -45,7 +45,7 @@ fn check_absolute_path(path: &Path) -> Result<()> {
 /// A configuration candidate awaiting stage-specific resource checks.
 #[derive(Debug)]
 pub struct ConfigCandidate {
-    config: Arc<RuntimeConfig>,
+    config: RuntimeConfig,
 }
 
 impl ConfigCandidate {
@@ -53,12 +53,14 @@ impl ConfigCandidate {
         &self.config
     }
 
-    pub fn into_config(self) -> Arc<RuntimeConfig> {
-        self.config
-    }
-
-    pub(crate) fn check_ca_required(&self) -> Result<()> {
-        check_ca_required(&self.config)
+    /// Require the TLS resources needed by the policy before sharing a runnable snapshot.
+    pub fn into_config(self) -> Result<Arc<RuntimeConfig>> {
+        if self.config.provider_auth.has_targets() && self.config.static_config.provider_tls.authority.is_none() {
+            return Err(Error::Config(
+                "provider credential injection requires an existing CA; run agent-netd ca --config PATH first",
+            ));
+        }
+        Ok(Arc::new(self.config))
     }
 
     pub(crate) fn check_ca_creation(&self) -> Result<()> {
@@ -109,8 +111,7 @@ pub fn load_config(path: &Path) -> Result<ConfigCandidate> {
         };
         tls.upstream_client = Some(provider_auth::upstream_config(roots)?);
     }
-    let config = build_runtime_config(Arc::new(static_config), policy, credentials, 1)?;
-    Ok(ConfigCandidate { config })
+    build_candidate(Arc::new(static_config), policy, credentials, 1)
 }
 
 fn read_policy_files(policy_path: &Path, secrets_path: Option<&Path>) -> Result<(PolicyFile, Credentials)> {
@@ -126,15 +127,6 @@ fn read_policy_files(policy_path: &Path, secrets_path: Option<&Path>) -> Result<
     Ok((policy, credentials))
 }
 
-fn check_ca_required(config: &RuntimeConfig) -> Result<()> {
-    if config.provider_auth.has_targets() && config.static_config.provider_tls.authority.is_none() {
-        return Err(Error::Config(
-            "provider credential injection requires an existing CA; run agent-netd ca --config PATH first",
-        ));
-    }
-    Ok(())
-}
-
 fn prepare_reload(current: &RuntimeConfig) -> Result<Arc<RuntimeConfig>> {
     let generation = current
         .generation
@@ -142,9 +134,7 @@ fn prepare_reload(current: &RuntimeConfig) -> Result<Arc<RuntimeConfig>> {
         .ok_or(Error::Config("configuration generation exhausted"))?;
     let static_config = current.static_config.clone();
     let (policy, credentials) = read_policy_files(&static_config.policy_file, static_config.secrets_file.as_deref())?;
-    let candidate = build_runtime_config(static_config, policy, credentials, generation)?;
-    check_ca_required(&candidate)?;
-    Ok(candidate)
+    build_candidate(static_config, policy, credentials, generation)?.into_config()
 }
 
 fn resolve_provider_target(
@@ -204,12 +194,12 @@ fn build_static_config(raw: ConfigFile) -> Result<StaticConfig> {
     })
 }
 
-fn build_runtime_config(
+fn build_candidate(
     static_config: Arc<StaticConfig>,
     policy: PolicyFile,
     credentials: Credentials,
     generation: u64,
-) -> Result<Arc<RuntimeConfig>> {
+) -> Result<ConfigCandidate> {
     if static_config.provider_tls.ca.is_none() && !policy.provider_auth.targets.is_empty() {
         return Err(Error::Config(
             "provider_auth.ca is required for provider credential injection",
@@ -270,12 +260,13 @@ fn build_runtime_config(
             return Err(Error::Config("duplicate provider target domain"));
         }
     }
-    Ok(Arc::new(RuntimeConfig {
+    let config = RuntimeConfig {
         generation,
         static_config,
         acl,
         udp_enabled: policy.udp.enabled,
         upstream,
         provider_auth: ProviderAuthConfig { targets },
-    }))
+    };
+    Ok(ConfigCandidate { config })
 }

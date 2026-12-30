@@ -32,16 +32,25 @@ async fn reload_transaction_and_busy_admission() {
     let credentials = |value: &str| format!("api_keys: {{demo: {{value: {value}}}}}\n");
     write(&policy_path, &yaml_serde::to_string(&policy).unwrap());
     write(&secrets_path, &credentials("fixture-one"));
-    let without_ca = load_config(&main_path).unwrap().into_config();
+    let without_ca = load_config(&main_path).unwrap().into_config().unwrap();
     load_config(&main_path).unwrap().create_ca().unwrap();
-    let original = load_config(&main_path).unwrap().into_config();
+    let original = load_config(&main_path).unwrap().into_config().unwrap();
     policy["acl"]["default"] = "allow".into();
     policy["udp"]["enabled"] = true.into();
     policy["provider_auth"]["targets"]["api.example.com"] =
         yaml_serde::from_str("auth: {kind: bearer}\nmapping: {placeholder: demo}").unwrap();
     write(&policy_path, &yaml_serde::to_string(&policy).unwrap());
     // Even an on-disk CA created after startup cannot enable targets.
-    assert!(prepare_reload(&without_ca).is_err());
+    let unprepared = Coordinator::new(without_ca.clone());
+    tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::join!(unprepared.run(), async {
+            assert_eq!(unprepared.request().await, Err(ReloadError::Failed));
+            assert!(Arc::ptr_eq(&without_ca, &unprepared.snapshot()));
+            unprepared.close();
+        });
+    })
+    .await
+    .unwrap();
     // The running service must not reread static files.
     write(&main_path, "invalid main configuration");
     write(&cert_path, "invalid CA certificate");
@@ -115,7 +124,7 @@ fn initial_config(root: &std::path::Path) -> Arc<RuntimeConfig> {
     main["policy"]["file"] = policy_path.to_str().unwrap().into();
     write(&main_path, &yaml_serde::to_string(&main).unwrap());
     write(&policy_path, &yaml_serde::to_string(&sample_policy()).unwrap());
-    load_config(&main_path).unwrap().into_config()
+    load_config(&main_path).unwrap().into_config().unwrap()
 }
 
 #[test]

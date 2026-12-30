@@ -89,7 +89,10 @@ fn check_is_read_only() {
 
     let cert = project.join("ca.crt");
     let key = project.join("ca.key");
+    let reservation = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let mut with_ca = main;
+    with_ca["server"]["listen"] = reservation.local_addr().unwrap().to_string().into();
+    with_ca["logging"]["error"]["format"] = "json".into();
     with_ca["provider_auth"]["ca"]["cert_file"] = path_value(&cert);
     with_ca["provider_auth"]["ca"]["key_file"] = path_value(&key);
     let with_ca = yaml_text(&with_ca);
@@ -100,7 +103,18 @@ fn check_is_read_only() {
         yaml_serde::from_str("auth: { kind: bearer }\nmapping: {}").unwrap();
     let with_target = yaml_text(&with_target);
     fs::write(&policy, &with_target).unwrap();
-    assert_eq!(run(&["check", "--config", config_arg]), Some(1));
+    let check = run_cli(&root, &["check", "--config", config_arg]);
+    assert_eq!(check.status.code(), Some(1));
+    let message = String::from_utf8(check.stderr).unwrap();
+    assert!(message.contains("requires an existing CA"));
+    // The CA error must use the configured diagnostics and take precedence over the occupied listen address.
+    let serve = run_cli(&root, &["serve", "--config", config_arg]);
+    assert_eq!(serve.status.code(), Some(1));
+    assert!(serve.stdout.is_empty());
+    let event: serde_json::Value = serde_json::from_slice(&serve.stderr).unwrap();
+    assert_eq!(event["level"], "ERROR");
+    assert_eq!(event["fields"]["error"], message.trim());
+    drop(reservation);
     assert!(!cert.exists());
     assert!(!key.exists());
 

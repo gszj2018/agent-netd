@@ -88,7 +88,7 @@ impl Fixture {
         }
         write_file(&root, "config.yaml", &yaml_text(&main));
         write_file(&root, "policy.yaml", &yaml_text(&policy));
-        let config = load_config(&root.join("config.yaml")).unwrap().into_config();
+        let config = load_config(&root.join("config.yaml")).unwrap().into_config().unwrap();
         let upstream = tls_endpoint("localhost", &upstream, &[b"http/1.1"]);
         Self {
             temp,

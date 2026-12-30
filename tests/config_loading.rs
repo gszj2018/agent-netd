@@ -88,7 +88,7 @@ fn read_only_configuration_and_absolute_paths() {
     policy["acl"]["rules"] = yaml_serde::from_str("[{ domain: '.Example.com', action: allow }]").unwrap();
     fixture.policy(&policy);
     let candidate = load_config(&fixture.main).unwrap();
-    let config = candidate.into_config();
+    let config = candidate.into_config().unwrap();
     assert!(
         config
             .acl
@@ -163,7 +163,7 @@ fn loads_access_log_switch() {
         let mut config = fixture.config();
         config["logging"]["access"]["enabled"] = enabled.into();
         fixture.main(&config);
-        let config = load_config(&fixture.main).unwrap().into_config();
+        let config = load_config(&fixture.main).unwrap().into_config().unwrap();
         assert_eq!(config.static_config.logging.access.enabled, enabled);
     }
     assert_eq!(fs::read_dir(&fixture.root).unwrap().count(), 2);
@@ -337,7 +337,7 @@ fn ca_configuration_is_optional_with_required_paths() {
     }
     fixture.main(&fixture.with_ca(fixture.config()));
     let candidate = load_config(&fixture.main).unwrap();
-    let config = candidate.config();
+    let config = candidate.into_config().unwrap();
     let ca = config.static_config.provider_tls.ca.as_ref().unwrap();
     assert_eq!(ca.cert_file, cert);
     assert_eq!(ca.key_file, key);

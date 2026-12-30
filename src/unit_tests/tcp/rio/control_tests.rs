@@ -113,7 +113,7 @@ fn session_config(root: &std::path::Path) -> Arc<RuntimeConfig> {
     policy["udp"]["enabled"] = true.into();
     write_config_file(&root.join("config.yaml"), &yaml_serde::to_string(&main).unwrap());
     write_config_file(&root.join("policy.yaml"), &yaml_serde::to_string(&policy).unwrap());
-    load_config(&root.join("config.yaml")).unwrap().into_config()
+    load_config(&root.join("config.yaml")).unwrap().into_config().unwrap()
 }
 
 fn serve(

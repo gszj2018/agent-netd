@@ -175,8 +175,7 @@ impl Cli {
                 options,
             } => benchmark::run(Mode::Client { target, socks5 }, options.send),
             Command::Check { config } => {
-                let candidate = load_config(&config)?;
-                candidate.check_ca_required()?;
+                load_config(&config)?.into_config()?;
                 println!("Configuration passed static checks; network resources are not checked.");
                 Ok(())
             }
@@ -188,8 +187,7 @@ impl Cli {
                 let endpoint = rpc::transport::prepare(rpc.endpoint(rpc_systemd)?)?;
                 let candidate = load_config(&config)?;
                 diagnostics::init(&candidate.config().static_config.logging.error)?;
-                candidate.check_ca_required()?;
-                app::serve(candidate, endpoint)
+                app::serve(candidate.into_config()?, endpoint)
             }
             Command::Ca { config } => {
                 let candidate = load_config(&config)?;

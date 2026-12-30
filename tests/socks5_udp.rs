@@ -26,7 +26,10 @@ use yaml_serde::Value as Yaml;
 use agent_netd::tcp::RioService as TestService;
 #[cfg(not(windows))]
 use agent_netd::tcp::TokioService as TestService;
-use support::config::{path_value, sample_config, sample_policy, set_io_optimizations, yaml_text};
+use support::{
+    config::{path_value, sample_config, sample_policy, set_io_optimizations, yaml_text},
+    provider::{root_ca, write_file},
+};
 
 mod support;
 
@@ -108,7 +111,7 @@ impl<S: Service> Fixture<S> {
                 fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap();
             }
         }
-        let config = load_config(&config_file).unwrap().into_config();
+        let config = load_config(&config_file).unwrap().into_config().unwrap();
         let tcp_service = S::start(
             &config.static_config.optimize.io,
             config.static_config.limits.max_connections,
@@ -600,14 +603,14 @@ async fn udp_provider_target_rejected_and_disabled_audit_is_noop() {
     timeout(WAIT, async {
         let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let target = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let ca = root_ca("UDP Provider Test Root");
+        write_file(&root, "ca.crt", &ca.pem());
+        write_file(&root, "ca.key", &ca.key().serialize_pem());
         let mut fixture = Fixture::<TestService>::new("127.0.0.1:0", |main, policy| {
-            // No CA files are loaded for this in-process UDP-only snapshot test.
-            let path = std::path::Path::new(main["policy"]["file"].as_str().unwrap())
-                .parent()
-                .unwrap()
-                .to_path_buf();
-            main["provider_auth"]["ca"]["cert_file"] = path_value(&path.join("ca.crt"));
-            main["provider_auth"]["ca"]["key_file"] = path_value(&path.join("ca.key"));
+            main["provider_auth"]["ca"]["cert_file"] = path_value(&root.join("ca.crt"));
+            main["provider_auth"]["ca"]["key_file"] = path_value(&root.join("ca.key"));
             main["logging"]["access"]["enabled"] = false.into();
             policy["acl"]["rules"]
                 .as_sequence_mut()

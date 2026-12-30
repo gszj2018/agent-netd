@@ -13,14 +13,14 @@ use super::{
 
 const EMPTY_CREDENTIALS: &str = "api_keys: {}\nupstream_auths: {}\n";
 
-fn compile_config(main: &Value, policy: &Value, secrets: &str) -> Result<Arc<RuntimeConfig>> {
+fn compile_config(main: &Value, policy: &Value, secrets: &str) -> Result<ConfigCandidate> {
     let raw: ConfigFile = parse(&yaml_serde::to_string(main).unwrap(), FileRole::MainConfig)?;
     raw.check_paths()?;
     let policy: PolicyFile = parse(&yaml_serde::to_string(policy).unwrap(), FileRole::Policy)?;
     let credentials = parse_credentials(secrets)?;
     credentials.validate()?;
     let static_config = build_static_config(raw)?;
-    build_runtime_config(Arc::new(static_config), policy, credentials, 1)
+    build_candidate(Arc::new(static_config), policy, credentials, 1)
 }
 
 #[test]
@@ -38,7 +38,10 @@ fn empty_config_sections_use_acl_default() {
         let credentials = include_str!("../../../configs/secrets.yaml");
         for (default, allowed) in [("deny", false), ("allow", true)] {
             policy["acl"]["default"] = default.into();
-            let config = compile_config(&main, &policy, credentials).unwrap();
+            let config = compile_config(&main, &policy, credentials)
+                .unwrap()
+                .into_config()
+                .unwrap();
             assert_eq!(config.acl.decide(&host).allowed, allowed);
             assert!(!config.udp_enabled);
             assert!(config.upstream.socks.is_none());
@@ -49,8 +52,6 @@ fn empty_config_sections_use_acl_default() {
             assert!(config.static_config.provider_tls.ca.is_none());
             assert!(config.static_config.provider_tls.upstream_ca_file.is_none());
             assert_eq!(config.static_config.listen, "127.0.0.1:1080".parse().unwrap());
-            let candidate = ConfigCandidate { config };
-            assert!(candidate.check_ca_required().is_ok());
         }
     }
 }
@@ -123,8 +124,12 @@ fn io_optimizations_are_selected_for_the_current_platform() {
         } else {
             io.as_mapping_mut().unwrap().remove("enabled");
         }
-        let config = compile_config(&main, &sample_policy(), EMPTY_CREDENTIALS).unwrap();
-        assert_eq!(config.static_config.optimize.io.enabled, expected, "{features:?}");
+        let candidate = compile_config(&main, &sample_policy(), EMPTY_CREDENTIALS).unwrap();
+        assert_eq!(
+            candidate.config().static_config.optimize.io.enabled,
+            expected,
+            "{features:?}"
+        );
     }
 }
 
@@ -135,8 +140,8 @@ fn optimization_configuration_validates_and_preserves_buffer_size() {
         main["optimize"]["io"]["enabled"] = yaml_serde::from_str(features).unwrap();
         for buffer_size in [1u32, 65536, i32::MAX as u32] {
             main["optimize"]["io"]["buffer_size"] = buffer_size.into();
-            let config = compile_config(&main, &sample_policy(), EMPTY_CREDENTIALS).unwrap();
-            assert_eq!(config.static_config.optimize.io.buffer_size, buffer_size);
+            let candidate = compile_config(&main, &sample_policy(), EMPTY_CREDENTIALS).unwrap();
+            assert_eq!(candidate.config().static_config.optimize.io.buffer_size, buffer_size);
         }
         for buffer_size in [0u32, i32::MAX as u32 + 1] {
             main["optimize"]["io"]["buffer_size"] = buffer_size.into();
@@ -175,7 +180,8 @@ fn ordered_acl_and_exclusion_rules_are_compiled() {
     sample["upstream"]["exclude"] =
         yaml_serde::from_str("- { domain: api.example.com }\n- { cidr: '192.0.2.1' }\n- { cidr: '2001:db8::1' }")
             .unwrap();
-    let config = compile_config(&sample_config(), &sample, EMPTY_CREDENTIALS).unwrap();
+    let candidate = compile_config(&sample_config(), &sample, EMPTY_CREDENTIALS).unwrap();
+    let config = candidate.config();
     for (host, allowed, excluded) in [
         (Host::Domain(DomainName::parse("api.example.com").unwrap()), true, true),
         (
@@ -226,12 +232,13 @@ fn rejects_malformed_rule_entries() {
 fn upstream_socks_endpoint_is_optional() {
     let main = sample_config();
     let sample = sample_policy();
-    let config = compile_config(&main, &sample, EMPTY_CREDENTIALS).unwrap();
-    assert!(config.upstream.socks.is_none());
+    let candidate = compile_config(&main, &sample, EMPTY_CREDENTIALS).unwrap();
+    assert!(candidate.config().upstream.socks.is_none());
     for endpoint in ["127.0.0.1:1081", "[::1]:1081", "proxy.example.com:1081"] {
         let mut policy = sample.clone();
         policy["upstream"]["socks"] = endpoint.into();
-        let config = compile_config(&main, &policy, EMPTY_CREDENTIALS).unwrap();
+        let candidate = compile_config(&main, &policy, EMPTY_CREDENTIALS).unwrap();
+        let config = candidate.config();
         assert_eq!(
             config.upstream.socks,
             Some(Destination::parse_endpoint(endpoint).unwrap())
@@ -257,8 +264,8 @@ fn logging_configuration_accepts_supported_levels_and_formats() {
                 main["logging"]["error"]["level"] = level.into();
                 main["logging"]["error"]["format"] = format.into();
                 main["logging"]["error"]["filter_source"] = filter_source.into();
-                let config = compile_config(&main, &sample_policy(), EMPTY_CREDENTIALS).unwrap();
-                let error = &config.static_config.logging.error;
+                let candidate = compile_config(&main, &sample_policy(), EMPTY_CREDENTIALS).unwrap();
+                let error = &candidate.config().static_config.logging.error;
                 assert_eq!(tracing::Level::from(error.level), expected);
                 assert_eq!(error.format, expected_format);
                 assert_eq!(error.filter_source, filter_source);
@@ -279,7 +286,8 @@ fn references_and_target_normalization() {
     let mut configured = sample.clone();
     configured["provider_auth"]["targets"]["API.Example.COM."] =
         yaml_serde::from_str("auth: { kind: bearer }\nmapping: { fictional-placeholder: demo }").unwrap();
-    let config = compile_config(&with_ca, &configured, credentials).unwrap();
+    let candidate = compile_config(&with_ca, &configured, credentials).unwrap();
+    let config = candidate.config();
     let resolved = config
         .provider_auth
         .target(&DomainName::parse("api.example.com").unwrap())
@@ -296,9 +304,8 @@ fn references_and_target_normalization() {
     );
     let debug = format!("{config:?}");
     assert!(!debug.contains("fictional-api-key"));
-    let candidate = ConfigCandidate { config };
     assert!(matches!(
-        candidate.check_ca_required(),
+        candidate.into_config(),
         Err(Error::Config(
             "provider credential injection requires an existing CA; run agent-netd ca --config PATH first"
         ))
@@ -376,12 +383,13 @@ fn provider_targets_share_api_keys() {
     main["provider_auth"]["ca"]["key_file"] = format!("{root}/ca.key").into();
     let mut configured = sample_policy();
     configured["provider_auth"]["targets"] = yaml_serde::from_str("api.example.com:\n  auth: { kind: bearer }\n  mapping: { fictional-placeholder: demo, another-placeholder: demo, other-key-placeholder: other }\napi.example.net:\n  auth: { kind: header, header: X-API-Key }\n  mapping: { fictional-placeholder: demo }").unwrap();
-    let config = compile_config(
+    let candidate = compile_config(
         &main,
         &configured,
         "api_keys:\n  demo:\n    value: fictional-key\n  other:\n    value: fictional-other-key\nupstream_auths: {}",
     )
     .unwrap();
+    let config = candidate.config();
     let bearer = config
         .provider_auth
         .target(&DomainName::parse("api.example.com").unwrap())
@@ -461,11 +469,8 @@ fn provider_mapping_validates_each_placeholder_and_reference() {
 #[test]
 fn ca_creation_rechecks_outputs_after_candidate_preparation() {
     let temp = tempfile::tempdir().unwrap();
-    let mut candidate = ConfigCandidate {
-        config: compile_config(&sample_config(), &sample_policy(), EMPTY_CREDENTIALS).unwrap(),
-    };
-    let config = Arc::get_mut(&mut candidate.config).unwrap();
-    let provider_tls = &mut Arc::get_mut(&mut config.static_config).unwrap().provider_tls;
+    let mut candidate = compile_config(&sample_config(), &sample_policy(), EMPTY_CREDENTIALS).unwrap();
+    let provider_tls = &mut Arc::get_mut(&mut candidate.config.static_config).unwrap().provider_tls;
     let cert = temp.path().join("certs/root.pem");
     let key = temp.path().join("keys/root.key");
     provider_tls.ca = Some(CaConfig {

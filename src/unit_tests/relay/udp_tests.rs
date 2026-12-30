@@ -75,7 +75,7 @@ fn mixed_routes(upstream: SocketAddr) -> Arc<RuntimeConfig> {
     policy["upstream"]["exclude"] = yaml_serde::from_str("[{cidr: 127.0.0.1}]").unwrap();
     write_config_file(&root.join("config.yaml"), &yaml_serde::to_string(&main).unwrap());
     write_config_file(&root.join("policy.yaml"), &yaml_serde::to_string(&policy).unwrap());
-    load_config(&root.join("config.yaml")).unwrap().into_config()
+    load_config(&root.join("config.yaml")).unwrap().into_config().unwrap()
 }
 
 fn shared<'a>(socket: &'a UdpSocket, audit: &'a AuditLog) -> Shared<'a> {

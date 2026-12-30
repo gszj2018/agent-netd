@@ -176,7 +176,7 @@ fn load_policy(policy: yaml_serde::Value, optimize_io: bool) -> Arc<agent_netd::
             fs::set_permissions(file, fs::Permissions::from_mode(0o600)).unwrap();
         }
     }
-    load_config(&config_file).unwrap().into_config()
+    load_config(&config_file).unwrap().into_config().unwrap()
 }
 
 #[tokio::test]
