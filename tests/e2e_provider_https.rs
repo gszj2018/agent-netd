@@ -56,13 +56,7 @@ fn full(value: &'static str) -> TestBody {
     Full::new(Bytes::from_static(value.as_bytes())).boxed_unsync()
 }
 
-async fn connect(
-    server: &Server,
-    domain: &'static str,
-    port: u16,
-    root: &Path,
-    h2: bool,
-) -> TlsStream<TcpStream> {
+async fn connect(server: &Server, domain: &'static str, port: u16, root: &Path, h2: bool) -> TlsStream<TcpStream> {
     connect_tls(server.connect().await, domain, port, root, h2).await
 }
 
