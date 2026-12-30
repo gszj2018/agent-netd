@@ -1,6 +1,7 @@
 use std::{
     fs,
     io::{self, IoSlice, Write},
+    ops::Range,
     path::Path,
     pin::Pin,
     task::{Context, Poll},
@@ -26,8 +27,18 @@ pub(crate) fn config_root() -> &'static str {
 
 pub(crate) fn sample_config() -> Value {
     let mut config: Value = yaml_serde::from_str(include_str!("../../configs/config.yaml")).unwrap();
+    // Tests opting into credentials or TLS supply their own paths.
+    let fields = config.as_mapping_mut().unwrap();
+    fields.remove("secrets");
+    fields.remove("provider_auth");
+    config["server"]["listen"] = "127.0.0.1:1080".into();
     config["policy"]["file"] = format!("{}/policy.yaml", config_root()).into();
-    config["optimize"]["io"]["rio"]["queue_size"] = 10_000.into();
+    let io = &mut config["optimize"]["io"];
+    io["enabled"] = yaml_serde::from_str("[splice]").unwrap();
+    io["rio"] = yaml_serde::from_str(
+        "{queue_size: 10000, max_buffers: 128, low_watermark: 0, depth: 1, batch_size: 64, completion_budget: 256}",
+    )
+    .unwrap();
     config
 }
 
@@ -52,7 +63,13 @@ pub(crate) fn rio_settings(buffer_size: u32) -> crate::config::platform::RioSett
 }
 
 pub(crate) fn sample_policy() -> Value {
-    yaml_serde::from_str(include_str!("../../configs/policy.yaml")).unwrap()
+    let mut policy: Value = yaml_serde::from_str(include_str!("../../configs/policy.yaml")).unwrap();
+    let fields = policy.as_mapping_mut().unwrap();
+    fields.remove("upstream");
+    fields.remove("provider_auth");
+    policy["acl"] = yaml_serde::from_str("{default: deny}").unwrap();
+    policy["udp"]["enabled"] = false.into();
+    policy
 }
 
 pub(crate) fn write_config_file(path: &Path, text: &str) {
@@ -68,9 +85,9 @@ pub(crate) fn write_config_file(path: &Path, text: &str) {
 pub(crate) struct ProtocolIo<'a> {
     pub(crate) input: &'a [u8],
     pub(crate) output: Vec<u8>,
-    pub(crate) writes: Vec<usize>,
-    pub(crate) written_before_read: Vec<usize>,
-    pub(crate) reads: Vec<usize>,
+    pub(crate) gathered: Vec<(Range<usize>, usize)>,
+    pub(crate) written_before_byte: Vec<usize>,
+    pub(crate) reads: Vec<Range<usize>>,
     pub(crate) read_error: Option<io::ErrorKind>,
     pub(crate) write_error: Option<io::ErrorKind>,
     limit: usize,
@@ -81,8 +98,8 @@ impl<'a> ProtocolIo<'a> {
         Self {
             input,
             output: Vec::new(),
-            writes: Vec::new(),
-            written_before_read: Vec::new(),
+            gathered: Vec::new(),
+            written_before_byte: Vec::new(),
             reads: Vec::new(),
             read_error: None,
             write_error: None,
@@ -101,13 +118,15 @@ impl crate::tcp::Stream for ProtocolIo<'static> {
 
 impl AsyncRead for ProtocolIo<'_> {
     fn poll_read(mut self: Pin<&mut Self>, _cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
-        let written = self.output.len();
-        self.written_before_read.push(written);
-        self.reads.push(buf.remaining());
+        let start = self.written_before_byte.len();
+        self.reads.push(start..start + buf.remaining());
         if let Some(error) = self.read_error.take() {
             return Poll::Ready(Err(error.into()));
         }
         let count = self.input.len().min(self.limit).min(buf.remaining());
+        // Track protocol dependencies by byte offset, independent of short reads and retries.
+        let written = self.output.len();
+        self.written_before_byte.extend(std::iter::repeat_n(written, count));
         buf.put_slice(&self.input[..count]);
         self.input = &self.input[count..];
         Poll::Ready(Ok(()))
@@ -118,7 +137,6 @@ impl AsyncWrite for ProtocolIo<'_> {
     fn poll_write(mut self: Pin<&mut Self>, _cx: &mut Context<'_>, bytes: &[u8]) -> Poll<io::Result<usize>> {
         let count = bytes.len().min(self.limit);
         self.output.extend_from_slice(&bytes[..count]);
-        self.writes.push(1);
         Poll::Ready(Ok(count))
     }
 
@@ -140,8 +158,12 @@ impl AsyncWrite for ProtocolIo<'_> {
         }
         let mut bytes = vec![0; self.limit];
         let count = bytes.as_mut_slice().write_vectored(bufs)?;
+        let segments = bufs.iter().filter(|buf| !buf.is_empty()).count();
+        if segments > 1 && count == bufs.iter().map(|buf| buf.len()).sum::<usize>() {
+            let start = self.output.len();
+            self.gathered.push((start..start + count, segments));
+        }
         self.output.extend_from_slice(&bytes[..count]);
-        self.writes.push(bufs.len());
         Poll::Ready(Ok(count))
     }
 

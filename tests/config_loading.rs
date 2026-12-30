@@ -39,7 +39,7 @@ impl Fixture {
         let root = temp.path().canonicalize().unwrap();
         let main = root.join("config.yaml");
         let policy = root.join("policy.yaml");
-        fs::write(&policy, include_str!("../configs/policy.yaml")).unwrap();
+        fs::write(&policy, yaml_text(&sample_policy())).unwrap();
         set_mode(&policy, 0o600);
         Self {
             _temp: temp,

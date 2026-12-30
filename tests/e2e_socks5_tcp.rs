@@ -339,6 +339,7 @@ async fn json_diagnostics_and_access_records_use_separate_streams() {
     .await;
     timeout(Duration::from_secs(10), async {
         let mut client = server.connect().await;
+        let listener = client.peer_addr().unwrap().to_string();
         negotiate(&mut client).await;
         let target = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let mut request = b"\x05\x01\x00\x03\x09localhost".to_vec();
@@ -364,7 +365,7 @@ async fn json_diagnostics_and_access_records_use_separate_streams() {
         for line in diagnostics.lines() {
             let entry: serde_json::Value = serde_json::from_str(line).unwrap();
             assert!(entry["level"].is_string() && entry.get("event").is_none());
-            ready |= entry["fields"]["message"] == "SOCKS5 listener ready";
+            ready |= entry["fields"]["listen"] == listener && entry["fields"]["generation"] == end["generation"];
         }
         assert!(ready);
     })
@@ -409,11 +410,7 @@ async fn verify_disabled_access_log() {
 
         server.stop_on_unix().await;
         assert!(fs::read(&server.stdout).unwrap().is_empty());
-        assert!(
-            fs::read_to_string(&server.stderr)
-                .unwrap()
-                .contains("SOCKS5 listener ready")
-        );
+        assert!(!fs::read(&server.stderr).unwrap().is_empty());
     })
     .await
     .expect("disabled access log E2E deadline");

@@ -13,7 +13,7 @@ use std::{
 use support::{
     config::{sample_config, sample_policy, yaml_text},
     e2e::{run_cli, run_command},
-    socks5::Server,
+    socks5::{SOCKS5_READY, Server},
 };
 
 mod support;
@@ -48,7 +48,7 @@ fn assert_rejected(root: &Path, address: std::net::SocketAddr, mut command: Comm
     let stderr = String::from_utf8_lossy(&result.stderr);
     assert!(!result.status.success(), "unexpected activation success: {stderr}");
     assert!(stderr.contains(message), "unexpected activation error: {stderr}");
-    assert!(!stderr.contains("SOCKS5 listener ready"));
+    assert!(!stderr.contains(SOCKS5_READY));
     assert!(TcpListener::bind(address).is_ok());
 }
 

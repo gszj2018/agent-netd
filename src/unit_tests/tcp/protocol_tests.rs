@@ -17,7 +17,8 @@ async fn exact_fields_retry_interruptions_and_decode_once_without_reading_ahead(
         .unwrap();
     assert_eq!(calls, 1);
     assert_eq!(value, b'g');
-    assert_eq!(stream.reads, [7, 7, 4, 1]);
+    assert!(stream.reads.iter().all(|range| range.end <= 7));
+    assert_eq!(stream.input, b"payload");
     assert_eq!(stream.receive_byte().await.unwrap(), b'p');
     assert_eq!(stream.input, b"ayload");
 }

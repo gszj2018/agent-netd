@@ -16,8 +16,9 @@ async fn relay_uses_configured_buffer_size_in_both_directions() {
         let mut target = join(ProtocolIo::new(b"response", usize::MAX), sink());
         let mut stats = TransferStats::default();
         transfer(&mut client, &mut target, &mut stats, size).await.unwrap();
-        assert_eq!(client.reader().reads.iter().max(), Some(&size));
-        assert_eq!(target.reader().reads.iter().max(), Some(&size));
+        for reader in [client.reader(), target.reader()] {
+            assert_eq!(reader.reads.iter().map(|range| range.len()).max(), Some(size));
+        }
         assert_eq!(stats.client_to_target, 7);
         assert_eq!(stats.target_to_client, 8);
     }

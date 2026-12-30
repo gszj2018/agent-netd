@@ -724,9 +724,7 @@ async fn provider_https_service() {
                 server.wait_for_end(address, "shutdown").await;
                 server
             };
-            let backend = if cfg!(windows) && optimize { "RIO" } else { "Tokio" };
-            let diagnostics = fs::read_to_string(&server.stderr).unwrap();
-            assert!(diagnostics.contains(&format!("TLS established over {backend}")));
+            server.assert_tls_backend(optimize);
             for path in [&server.stdout, &server.stderr] {
                 let text = fs::read_to_string(path).unwrap();
                 assert!(!text.contains("fictional-api-key"));

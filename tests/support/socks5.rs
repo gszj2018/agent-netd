@@ -15,6 +15,9 @@ use yaml_serde::Value as YamlValue;
 
 use super::config::{sample_config, sample_policy, yaml_text};
 
+// A probe connection would consume a session slot and generate additional audit records.
+pub(crate) const SOCKS5_READY: &str = "SOCKS5 listener ready";
+
 // The production CLI requires a nonzero listen port. Obtain a candidate from the OS,
 // then release it immediately before starting our child. A bind race must fail the test.
 pub(crate) struct Server {
@@ -92,7 +95,7 @@ impl Server {
                     server.child.try_wait().unwrap().is_none(),
                     "server exited before readiness: {text}"
                 );
-                if text.contains("SOCKS5 listener ready") && (!rpc_enabled || text.contains("RPC listener ready")) {
+                if text.contains(SOCKS5_READY) && (!rpc_enabled || text.contains("RPC listener ready")) {
                     break;
                 }
                 sleep(Duration::from_millis(10)).await;
@@ -105,6 +108,13 @@ impl Server {
 
     pub(crate) async fn connect(&self) -> TcpStream {
         TcpStream::connect(self.address).await.unwrap()
+    }
+
+    pub(crate) fn assert_tls_backend(&self, optimize: bool) {
+        // A successful HTTPS exchange alone cannot distinguish the two downstream transports.
+        let backend = if cfg!(windows) && optimize { "RIO" } else { "Tokio" };
+        let diagnostics = fs::read_to_string(&self.stderr).unwrap();
+        assert!(diagnostics.contains(&format!("TLS established over {backend}")));
     }
 
     pub(crate) fn records(&self) -> Vec<Value> {
@@ -134,6 +144,7 @@ impl Server {
         .unwrap_or_else(|_| panic!("missing end event {result} for {client}: {:?}", self.records()))
     }
 
+    /// Wait for a new generation using the service's JSON diagnostics.
     #[cfg(unix)]
     pub(crate) async fn hangup(&mut self, generation: u64) {
         assert!(self.child.try_wait().unwrap().is_none());
@@ -145,9 +156,10 @@ impl Server {
                 let text = fs::read_to_string(&self.stderr).unwrap();
                 assert!(self.child.try_wait().unwrap().is_none(), "service exited: {text}");
                 if text.lines().any(|line| {
-                    line.contains("Configuration reload committed")
-                        && line.contains("source=\"sighup\"")
-                        && line.contains(&format!("generation={generation}"))
+                    serde_json::from_str::<Value>(line).is_ok_and(|entry| {
+                        let fields = &entry["fields"];
+                        fields["source"] == "sighup" && fields["generation"] == generation
+                    })
                 }) {
                     break;
                 }

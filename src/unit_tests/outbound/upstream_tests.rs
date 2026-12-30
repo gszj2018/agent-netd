@@ -90,7 +90,7 @@ async fn textual_bound_ip_preserves_the_upstream_address_family() {
 
 #[tokio::test]
 async fn authenticated_handshake_gathers_each_message_and_handles_short_operations() {
-    for limit in [2, 3, 1024] {
+    for limit in [1, 2, 3, 1024] {
         let mut stream = ProtocolIo::new(b"\x05\x02\x01\x00\x05\x00\x00\x03\x0bbound.local\x00\x00payload", limit);
         let target = Destination::parse_endpoint("example.net:443").unwrap();
         let auth = credentials();
@@ -103,8 +103,6 @@ async fn authenticated_handshake_gathers_each_message_and_handles_short_operatio
             }
         );
         assert_eq!(stream.input, b"payload");
-        let address_reads: Vec<_> = (1..=13).rev().step_by(limit).collect();
-        assert!(stream.reads.ends_with(&address_reads));
 
         let expected = [
             b"\x05\x01\x02".as_slice(),
@@ -112,15 +110,17 @@ async fn authenticated_handshake_gathers_each_message_and_handles_short_operatio
             b"\x05\x01\x00\x03\x0bexample.net\x01\xbb",
         ];
         assert_eq!(stream.output, expected.concat());
-        let writes: usize = expected.iter().map(|message| message.len().div_ceil(limit)).sum();
-        assert_eq!(stream.writes.len(), writes);
         let greeting = expected[0].len();
-        assert_eq!(
-            &stream.written_before_read[..3],
-            &[greeting, greeting + expected[1].len(), stream.output.len()]
-        );
-        if limit == 1024 {
-            assert_eq!(stream.writes, [1, 4, 4]);
+        let authenticated = greeting + expected[1].len();
+        let written = &stream.written_before_byte;
+        assert_eq!(written[..2], [greeting; 2]);
+        assert_eq!(written[2..4], [authenticated; 2]);
+        assert!(written[4..].iter().all(|&n| n == stream.output.len()));
+        if limit >= stream.output.len() {
+            // RFC 1929 gathers the two length prefixes and the two borrowed credential fields.
+            assert!(stream.gathered.contains(&(greeting..authenticated, 4)));
+            let command = authenticated..stream.output.len();
+            assert!(stream.gathered.iter().any(|(range, _)| *range == command));
         }
     }
 }

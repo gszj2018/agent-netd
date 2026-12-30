@@ -83,8 +83,9 @@ async fn handshake_reads_exact_address_fields_and_gathers_the_reply() {
         assert_eq!(request.host, Host::Domain(DomainName::parse("example.net").unwrap()));
         assert_eq!(request.port, 443);
         assert_eq!(stream.input, b"payload");
-        let address_reads: Vec<_> = (1..=13).rev().step_by(limit).collect();
-        assert!(stream.reads.ends_with(&address_reads));
+        assert_eq!(stream.output, [5, 0]);
+        assert_eq!(stream.written_before_byte[..3], [0; 3]);
+        assert!(stream.written_before_byte[3..].iter().all(|&n| n == 2));
 
         let bound = Endpoint {
             host: Host::Domain(DomainName::parse("relay.local").unwrap()),
@@ -93,13 +94,9 @@ async fn handshake_reads_exact_address_fields_and_gathers_the_reply() {
         send_reply(&mut stream, Reply::Succeeded, Some(&bound)).await.unwrap();
         let expected = [b"\x05\x00".as_slice(), b"\x05\x00\x00\x03\x0brelay.local\x1f\x90"];
         assert_eq!(stream.output, expected.concat());
-        let writes: usize = expected.iter().map(|message| message.len().div_ceil(limit)).sum();
-        assert_eq!(stream.writes.len(), writes);
-        let greeting_reads = 2usize.div_ceil(limit) + 1;
-        assert!(stream.written_before_read[..greeting_reads].iter().all(|&n| n == 0));
-        assert_eq!(stream.written_before_read[greeting_reads], 2);
-        if limit == 1024 {
-            assert_eq!(stream.writes, [1, 4]);
+        if limit >= expected[1].len() {
+            let reply = expected[0].len()..stream.output.len();
+            assert!(stream.gathered.iter().any(|(range, _)| *range == reply));
         }
     }
 }

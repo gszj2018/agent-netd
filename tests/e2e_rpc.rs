@@ -136,7 +136,10 @@ async fn rpc_endpoints_and_reload() {
         {
             let temp = tempfile::tempdir().unwrap();
             let root = temp.path().canonicalize().unwrap();
-            let mut server = Server::start(&root, |_, _| {}).await;
+            let mut server = Server::start(&root, |main, _| {
+                main["logging"]["error"]["format"] = "json".into();
+            })
+            .await;
             deny_policy(&root);
             server.hangup(2).await;
             let denied = connect(&server, target.local_addr().unwrap(), 2).await;

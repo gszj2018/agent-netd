@@ -35,10 +35,9 @@ fn empty_config_sections_use_acl_default() {
             policy["upstream"] = yaml_serde::from_str("exclude: []").unwrap();
             policy["provider_auth"]["targets"] = yaml_serde::from_str("{}").unwrap();
         }
-        let credentials = include_str!("../../../configs/secrets.yaml");
         for (default, allowed) in [("deny", false), ("allow", true)] {
             policy["acl"]["default"] = default.into();
-            let config = compile_config(&main, &policy, credentials)
+            let config = compile_config(&main, &policy, EMPTY_CREDENTIALS)
                 .unwrap()
                 .into_config()
                 .unwrap();
@@ -58,6 +57,12 @@ fn empty_config_sections_use_acl_default() {
 
 #[test]
 fn strict_schema_and_bounds() {
+    // Compile the deployment examples in memory, adapting only the platform-specific path.
+    let mut example: Value = yaml_serde::from_str(include_str!("../../../configs/config.yaml")).unwrap();
+    example["policy"]["file"] = format!("{}/policy.yaml", config_root()).into();
+    let policy = yaml_serde::from_str(include_str!("../../../configs/policy.yaml")).unwrap();
+    compile_config(&example, &policy, include_str!("../../../configs/secrets.yaml")).unwrap();
+
     let main = sample_config();
     let policy = sample_policy();
     for (section, field, value) in [
