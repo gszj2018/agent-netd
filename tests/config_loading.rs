@@ -232,11 +232,14 @@ fn loads_referenced_credentials() {
         load_config(&fixture.main),
         Err(Error::Config("invalid upstream auth"))
     ));
+    let valid = "upstream_auths:\n  demo: {username: fictional-user, password: fictional-password}";
     fixture.write(
         "credentials.yaml",
-        "upstream_auths:\n  demo:\n    username: fictional-user\n    password: fictional-password",
+        &format!("{valid}\n  unused: {{username: fictional-other, password: ''}}"),
         0o600,
     );
+    assert!(matches!(load_config(&fixture.main), Err(Error::Config(_))));
+    fixture.write("credentials.yaml", valid, 0o600);
     let candidate = load_config(&fixture.main).unwrap();
     assert_eq!(
         candidate.config().static_config.secrets_file.as_deref(),

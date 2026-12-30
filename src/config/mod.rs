@@ -143,12 +143,9 @@ fn resolve_provider_target(
 ) -> Result<ProviderTarget> {
     let auth = match target.auth {
         schema::ProviderAuthMethod::Bearer {} => ProviderAuth::Bearer,
-        schema::ProviderAuthMethod::Header { mut header } => {
-            if !validation::valid_header_name(&header) {
-                return Err(Error::Config("invalid API key header name"));
-            }
-            header.make_ascii_lowercase();
-            if validation::forbidden_header(&header) {
+        schema::ProviderAuthMethod::Header { header } => {
+            let header = validation::header_name(&header).ok_or(Error::Config("invalid API key header name"))?;
+            if validation::forbidden_header(header.as_str()) {
                 return Err(Error::Config("reserved API key header name"));
             }
             ProviderAuth::Header { header }
@@ -197,7 +194,7 @@ fn build_static_config(raw: ConfigFile) -> Result<StaticConfig> {
 fn build_candidate(
     static_config: Arc<StaticConfig>,
     policy: PolicyFile,
-    credentials: Credentials,
+    mut credentials: Credentials,
     generation: u64,
 ) -> Result<ConfigCandidate> {
     if static_config.provider_tls.ca.is_none() && !policy.provider_auth.targets.is_empty() {
@@ -220,21 +217,18 @@ fn build_candidate(
         .as_deref()
         .map(Destination::parse_endpoint)
         .transpose()?;
-    let mut auths: HashMap<_, _> = credentials
-        .upstream_auths
-        .into_iter()
-        .map(|(name, auth)| (name, Arc::new(auth)))
-        .collect();
     let auth = policy
         .upstream
         .auth
         .as_ref()
         .map(|name| {
-            auths
+            credentials
+                .upstream_auths
                 .remove(name)
                 .ok_or(Error::Config("unknown upstream auth reference"))
         })
-        .transpose()?;
+        .transpose()?
+        .map(Arc::new);
     let upstream = UpstreamConfig {
         socks,
         auth,
@@ -256,7 +250,7 @@ fn build_candidate(
     for (domain, target) in policy.provider_auth.targets {
         let domain = DomainName::parse(&domain)?;
         let target = resolve_provider_target(target, &keys)?;
-        if targets.insert(domain, target).is_some() {
+        if targets.insert(domain, Arc::new(target)).is_some() {
             return Err(Error::Config("duplicate provider target domain"));
         }
     }

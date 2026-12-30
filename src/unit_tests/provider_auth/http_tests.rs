@@ -16,7 +16,7 @@ fn fixture() -> ConfigCandidate {
     let mut policy = sample_policy();
     policy["provider_auth"]["targets"] = yaml_serde::from_str(
         "api.example.com: {auth: {kind: bearer}, mapping: {placeholder: demo, unusable: invalid_bearer}}\n\
-         custom.example.com: {auth: {kind: header, header: x-api-key}, mapping: {placeholder: demo}}",
+         custom.example.com: {auth: {kind: header, header: X-API-Key}, mapping: {placeholder: demo}}",
     )
     .unwrap();
     for (name, content) in [

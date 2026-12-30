@@ -1,3 +1,5 @@
+use hyper::header::HeaderName;
+
 #[cfg(test)]
 #[path = "../unit_tests/config/validation_tests.rs"]
 mod tests;
@@ -19,12 +21,11 @@ pub(super) fn valid_header_value(value: &str) -> bool {
         && !value.chars().any(char::is_control)
 }
 
-pub(super) fn valid_header_name(name: &str) -> bool {
-    !name.is_empty()
-        && name.len() <= 256
-        && name
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b))
+pub(super) fn header_name(name: &str) -> Option<HeaderName> {
+    if name.len() > 256 {
+        return None;
+    }
+    HeaderName::from_bytes(name.as_bytes()).ok()
 }
 
 pub(super) fn forbidden_header(name: &str) -> bool {

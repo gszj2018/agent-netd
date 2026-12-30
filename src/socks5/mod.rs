@@ -123,11 +123,13 @@ impl<S: tcp::Session> Session<S> {
                 .await;
         };
         let acl = self.config.acl.decide(&target.host);
-        let provider_domain = match &target.host {
-            Host::Domain(domain) if acl.allowed && self.config.provider_auth.target(domain).is_some() => Some(domain),
+        let provider = match &target.host {
+            Host::Domain(domain) if acl.allowed => {
+                self.config.provider_auth.target(domain).map(|entry| (domain, entry))
+            }
             _ => None,
         };
-        self.mode = acl.allowed.then_some(if provider_domain.is_some() {
+        self.mode = acl.allowed.then_some(if provider.is_some() {
             RelayMode::ProviderHttps
         } else {
             RelayMode::TransparentTcp
@@ -156,7 +158,7 @@ impl<S: tcp::Session> Session<S> {
                 .await;
         }
 
-        if let Some(domain) = provider_domain {
+        if let Some((domain, entry)) = provider {
             let tls = &self.config.static_config.provider_tls;
             let (Some(authority), Some(_)) = (&tls.authority, &tls.upstream_client) else {
                 return self.reject(&mut client, Reply::GeneralFailure, Outcome::TlsError).await;
@@ -184,7 +186,8 @@ impl<S: tcp::Session> Session<S> {
                 return self.with_diagnose_io("reply", &error, Outcome::IoError);
             }
             let provider = self.provider.insert(ProviderSession::new(
-                self.config.clone(),
+                &self.config.static_config,
+                entry.clone(),
                 target,
                 route,
                 self.context,

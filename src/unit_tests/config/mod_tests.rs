@@ -329,8 +329,9 @@ fn references_and_target_normalization() {
     targets.insert("*.example.com".into(), target);
     assert!(compile_config(&with_ca, &wildcard, credentials).is_err());
     let mut wrong_upstream = sample;
-    wrong_upstream["upstream"]["socks"] = "proxy.example.com:1081".into();
     wrong_upstream["upstream"]["auth"] = "demo".into();
+    assert!(compile_config(&main, &wrong_upstream, credentials).is_err());
+    wrong_upstream["upstream"]["socks"] = "proxy.example.com:1081".into();
     assert!(compile_config(&main, &wrong_upstream, credentials).is_err());
 }
 
@@ -353,6 +354,10 @@ fn provider_authentication_header_validation() {
         "X-Forwarded-Host",
         "bad name",
         ":authority",
+        "",
+        "x-\"key",
+        "x-é",
+        &"x".repeat(257),
     ] {
         let mut target: Value =
             yaml_serde::from_str("auth: { kind: header }\nmapping: { fictional-placeholder: demo }").unwrap();
@@ -361,6 +366,14 @@ fn provider_authentication_header_validation() {
             parse::<schema::ProviderTarget>(&yaml_serde::to_string(&target).unwrap(), FileRole::Policy).unwrap();
         assert!(resolve_provider_target(target, &keys).is_err(), "{header}");
     }
+    let longest = schema::ProviderTarget {
+        auth: schema::ProviderAuthMethod::Header {
+            header: "X".repeat(256),
+        },
+        mapping: HashMap::new(),
+    };
+    let longest = resolve_provider_target(longest, &keys).unwrap();
+    assert_eq!(longest.auth().header_name().as_str(), "x".repeat(256));
     let target = parse::<schema::ProviderTarget>(
         "auth:\n  kind: header\n  header: X-API-Key\nmapping:\n  fictional-placeholder: demo",
         FileRole::Policy,

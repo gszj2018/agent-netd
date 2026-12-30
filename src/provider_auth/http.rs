@@ -87,12 +87,12 @@ pub(super) fn prepare_request<B>(
     }) {
         return Err(StatusCode::UNSUPPORTED_MEDIA_TYPE);
     }
-    let credential = HeaderName::from_bytes(provider.auth().header_name().as_bytes()).map_err(|_| bad)?;
+    let credential = provider.auth().header_name();
     let headers = request.headers_mut();
-    sanitize_headers(headers, Some(&credential))?;
-    if let Some(value) = mapped_credential(headers, provider, &credential)? {
+    sanitize_headers(headers, Some(credential))?;
+    if let Some(value) = mapped_credential(headers, provider, credential)? {
         *headers
-            .get_mut(&credential)
+            .get_mut(credential)
             .expect("validated credential header must exist") = value;
     }
     headers.remove(header::HOST);

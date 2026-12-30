@@ -16,7 +16,7 @@ use tokio::net::TcpStream;
 use tower_service::Service;
 
 use crate::{
-    config::runtime::RuntimeConfig,
+    config::runtime::StaticConfig,
     destination::Destination,
     outbound::{self, SelectedRoute},
     tcp::TokioConnector,
@@ -64,12 +64,12 @@ impl Service<Uri> for TargetConnector {
 }
 
 pub(super) fn client(
-    config: &RuntimeConfig,
+    config: &StaticConfig,
     target: Destination,
     route: SelectedRoute,
     executor: SessionExecutor,
 ) -> HttpsClient {
-    let provider_tls = &config.static_config.provider_tls;
+    let provider_tls = &config.provider_tls;
     let tls = provider_tls
         .upstream_client
         .as_deref()
@@ -85,7 +85,7 @@ pub(super) fn client(
     } else {
         builder.wrap_connector(target)
     };
-    let limits = &config.static_config.limits;
+    let limits = &config.limits;
     Client::builder(executor)
         .pool_timer(TokioTimer::new())
         .retry_canceled_requests(false)

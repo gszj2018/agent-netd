@@ -22,8 +22,8 @@ use tokio::sync::{Semaphore, mpsc};
 
 use crate::{
     audit::{AuditLog, Event, Outcome, SessionContext, Target},
-    config::runtime::RuntimeConfig,
-    destination::{Destination, Host},
+    config::runtime::{Limits, ProviderTarget, StaticConfig},
+    destination::Destination,
     outbound::{Route, SelectedRoute},
     tcp::{TransferError, tls::Backend},
 };
@@ -44,7 +44,8 @@ pub(crate) struct ProviderSession {
 
 struct State {
     context: SessionContext,
-    config: Arc<RuntimeConfig>,
+    limits: Limits,
+    provider: Arc<ProviderTarget>,
     target: Destination,
     route: Route,
     audit: AuditLog,
@@ -56,7 +57,8 @@ struct State {
 
 impl ProviderSession {
     pub(crate) fn new(
-        config: Arc<RuntimeConfig>,
+        config: &StaticConfig,
+        provider: Arc<ProviderTarget>,
         target: Destination,
         route: SelectedRoute,
         context: SessionContext,
@@ -64,10 +66,8 @@ impl ProviderSession {
     ) -> Self {
         let tasks = Tasks::new();
         let route_kind = route.kind();
-        let client = connector::client(&config, target.clone(), route, tasks.executor());
-        let slots = Arc::new(Semaphore::new(
-            config.static_config.limits.max_http_streams_per_connection as usize,
-        ));
+        let client = connector::client(config, target.clone(), route, tasks.executor());
+        let slots = Arc::new(Semaphore::new(config.limits.max_http_streams_per_connection as usize));
         let (sender, completed) = mpsc::unbounded_channel();
         Self {
             tasks,
@@ -75,7 +75,8 @@ impl ProviderSession {
             pending_completion: None,
             state: Arc::new(State {
                 context,
-                config,
+                limits: config.limits.clone(),
+                provider,
                 target,
                 route: route_kind,
                 audit,
@@ -114,7 +115,7 @@ impl ProviderSession {
             let state = state.clone();
             async move { Ok::<_, Infallible>(state.handle(request).await) }
         });
-        let limits = &self.state.config.static_config.limits;
+        let limits = &self.state.limits;
         let connection = async {
             if h2 {
                 http2::Builder::new(self.tasks.executor())
@@ -190,16 +191,8 @@ impl State {
             return error_response(StatusCode::SERVICE_UNAVAILABLE, version);
         };
         let mut guard = RequestGuard::new(previous + 1, self.completed.clone(), permit);
-        let Host::Domain(domain) = &self.target.host else {
-            unreachable!()
-        };
-        let provider = self
-            .config
-            .provider_auth
-            .target(domain)
-            .expect("authorized Provider destination");
-        let max_header_bytes = self.config.static_config.limits.max_http_header_bytes;
-        let validation = prepare_request(&mut request, &self.target, provider, max_header_bytes);
+        let max_header_bytes = self.limits.max_http_header_bytes;
+        let validation = prepare_request(&mut request, &self.target, &self.provider, max_header_bytes);
         let rejection = validation.err().map(|status| {
             let outcome = if status == StatusCode::FORBIDDEN {
                 Outcome::Denied

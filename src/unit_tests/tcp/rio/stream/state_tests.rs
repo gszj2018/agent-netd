@@ -402,7 +402,9 @@ fn control_reads_progress_while_a_write_is_queued_or_in_flight() {
             stream.fail(io::ErrorKind::BrokenPipe.into());
             assert!(matches!(read.poll(&mut cx), Poll::Ready(Err(e)) if e.kind() == io::ErrorKind::UnexpectedEof));
             let handoff = pin!(stream.prepare_handoff()).poll(&mut cx);
-            assert!(matches!(handoff, Poll::Ready(Err(HandoffFailure(e))) if e.kind() == io::ErrorKind::BrokenPipe));
+            assert!(
+                matches!(handoff, Poll::Ready(Err(TransferError::Handoff(e))) if e.kind() == io::ErrorKind::BrokenPipe)
+            );
         } else {
             stream.sent();
             assert!(read.as_mut().poll(&mut cx).is_pending());

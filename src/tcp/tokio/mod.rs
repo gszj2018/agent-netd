@@ -110,16 +110,11 @@ impl Stream for TcpStream {
         TcpStream::local_addr(self)
     }
 
-    fn peer_addr(&self) -> io::Result<SocketAddr> {
-        TcpStream::peer_addr(self)
-    }
-
     fn abort(self) {
         drop(self);
     }
 }
 
-#[derive(Clone)]
 pub struct TokioConnector;
 
 impl Connector for TokioConnector {

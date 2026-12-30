@@ -296,7 +296,6 @@ async fn upstream_control_eof_preempts_send_and_retires_the_path() {
     .expect("UDP control deadline");
 }
 
-#[derive(Clone)]
 struct NoConnect;
 
 impl Connector for NoConnect {

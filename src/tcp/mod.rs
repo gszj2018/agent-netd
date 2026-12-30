@@ -1,6 +1,6 @@
 //! Business TCP transport contracts. Provider HTTPS always uses Tokio for outbound connections.
 
-use std::{fmt::Debug, future::Future, io, net::SocketAddr};
+use std::{future::Future, io, net::SocketAddr};
 
 use ::tokio::net::ToSocketAddrs;
 
@@ -47,9 +47,8 @@ pub trait Listener: Send + 'static {
 }
 
 /// Drop ends ordinary use. The backend may finish accepted writes and drain reads in the background.
-pub trait Stream: ProtocolRead + ProtocolWrite + Send + Sync + Debug + 'static {
+pub trait Stream: ProtocolRead + ProtocolWrite + Send + Sync + 'static {
     fn local_addr(&self) -> io::Result<SocketAddr>;
-    fn peer_addr(&self) -> io::Result<SocketAddr>;
 
     /// Release without waiting for or scheduling a graceful drain. This does not guarantee a TCP reset.
     fn abort(self);
@@ -71,7 +70,7 @@ pub enum TransferError {
     General(#[from] io::Error),
 }
 
-pub trait Connector: Clone + Send + Sync + 'static {
+pub trait Connector: Send + Sync + 'static {
     type Stream: Stream;
 
     fn connect<A: ToSocketAddrs + Send>(&self, address: A) -> impl Future<Output = io::Result<Self::Stream>> + Send;

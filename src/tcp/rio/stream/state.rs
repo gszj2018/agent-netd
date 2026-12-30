@@ -14,7 +14,7 @@ use tokio::sync::oneshot;
 use crate::tcp::{TransferError, protocol};
 
 use super::super::{
-    HandoffFailure, clone_error,
+    clone_error,
     control::{CloseRequest, Control, Lease, Reply, stopped_error},
     resources::BufferSlot,
     tls::traffic::Traffic,
@@ -328,8 +328,8 @@ impl IoState {
         Ok(())
     }
 
-    pub(in crate::tcp::rio) async fn prepare_handoff(&self) -> Result<(), HandoffFailure> {
-        self.drain_writes().await.map_err(HandoffFailure)
+    pub(in crate::tcp::rio) async fn prepare_handoff(&self) -> Result<(), TransferError> {
+        self.drain_writes().await.map_err(TransferError::Handoff)
     }
 
     pub(in crate::tcp::rio) async fn drain_writes(&self) -> io::Result<()> {

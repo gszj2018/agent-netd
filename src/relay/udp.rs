@@ -219,7 +219,7 @@ async fn dispatch(
         target.host = target.host.into_canonical();
         let acl = config.acl.decide(&target.host);
         let provider = matches!(&target.host, Host::Domain(name) if config.provider_auth.target(name).is_some());
-        let route = (acl.allowed && !provider).then(|| outbound::select_route(&config.upstream, &target.host).kind());
+        let route = (acl.allowed && !provider).then(|| outbound::udp_route(&config.upstream, &target.host));
         let logged = shared
             .audit
             .record(

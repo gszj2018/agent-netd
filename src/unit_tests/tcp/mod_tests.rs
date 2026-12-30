@@ -80,8 +80,7 @@ async fn tcp_creation_preserves_connection_and_stream_semantics() {
         let mut client = client.unwrap();
         let (mut peer, source) = peer.unwrap();
         assert_eq!(source, client.local_addr().unwrap());
-        assert_eq!(client.peer_addr().unwrap(), address);
-        assert_eq!(peer.peer_addr().unwrap(), source);
+        assert_eq!(peer.local_addr().unwrap(), address);
         client.send_segments(&mut [IoSlice::new(b"request")]).await.unwrap();
         expect_protocol_bytes(&mut peer, b"request").await;
         peer.send_segments(&mut [IoSlice::new(b"reply")]).await.unwrap();
@@ -114,8 +113,8 @@ async fn tcp_creation_preserves_connection_and_stream_semantics() {
 #[tokio::test]
 async fn connect_rejects_empty_address_candidates() {
     async fn check(connector: impl Connector) {
-        let error = connector.connect(&[] as &[SocketAddr]).await.unwrap_err();
-        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+        let result = connector.connect(&[] as &[SocketAddr]).await;
+        assert!(matches!(result, Err(error) if error.kind() == io::ErrorKind::InvalidInput));
     }
     timeout(Duration::from_secs(20), async {
         check(TokioConnector).await;
@@ -133,8 +132,8 @@ async fn connect_rejects_empty_address_candidates() {
 #[tokio::test]
 async fn connect_fails_when_all_candidates_are_unreachable() {
     async fn check(connector: impl Connector, candidates: &[SocketAddr]) {
-        let error = connector.connect(candidates).await.unwrap_err();
-        assert_eq!(error.kind(), io::ErrorKind::ConnectionRefused);
+        let result = connector.connect(candidates).await;
+        assert!(matches!(result, Err(error) if error.kind() == io::ErrorKind::ConnectionRefused));
     }
     timeout(Duration::from_secs(20), async {
         // Reserve the client ports with established connections. On macOS, bound-only sockets silently drop SYNs.

@@ -33,12 +33,14 @@ fn selects_route_using_the_original_host_type_and_exclude_rules() {
     for (target, _) in cases {
         let target = Destination::parse_endpoint(target).unwrap();
         assert_eq!(select_route(&config, &target.host).kind(), Route::Direct);
+        assert_eq!(udp_route(&config, &target.host), Route::Direct);
     }
     config.socks = Some(Destination::parse_endpoint("127.0.0.1:1081").unwrap());
     for (target, expected) in cases {
         let target = Destination::parse_endpoint(target).unwrap();
         let route = select_route(&config, &target.host);
         assert_eq!(route.kind(), expected);
+        assert_eq!(udp_route(&config, &target.host), expected);
         if let SelectedRoute::Upstream { server, auth } = route {
             assert_eq!(Some(&server), config.socks.as_ref());
             assert!(auth.is_none());

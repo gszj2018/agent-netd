@@ -27,16 +27,6 @@ mod tls;
 #[path = "../../unit_tests/tcp/rio/mod_tests.rs"]
 mod tests;
 
-#[derive(Debug, thiserror::Error)]
-#[error(transparent)]
-struct HandoffFailure(io::Error);
-
-impl From<HandoffFailure> for TransferError {
-    fn from(error: HandoffFailure) -> Self {
-        Self::Handoff(error.0)
-    }
-}
-
 fn clone_error(error: &io::Error) -> io::Error {
     match error.raw_os_error() {
         Some(code) => io::Error::from_raw_os_error(code),
@@ -91,16 +81,11 @@ impl Stream for RioStream {
         Ok(RioStream::local_addr(self))
     }
 
-    fn peer_addr(&self) -> io::Result<SocketAddr> {
-        Ok(RioStream::peer_addr(self))
-    }
-
     fn abort(self) {
         self.lease.request_close(control::CloseRequest::Abort);
     }
 }
 
-#[derive(Clone)]
 pub struct RioConnector {
     client: Client,
     scope: Scope,

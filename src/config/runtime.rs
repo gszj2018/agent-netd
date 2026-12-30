@@ -2,6 +2,7 @@
 
 use std::{collections::HashMap, net::SocketAddr, path::PathBuf, sync::Arc};
 
+use hyper::header::{self, HeaderName};
 use serde::Deserialize;
 
 use crate::{
@@ -52,7 +53,7 @@ pub struct ProviderTlsConfig {
 
 #[derive(Debug)]
 pub struct ProviderAuthConfig {
-    pub(super) targets: HashMap<DomainName, ProviderTarget>,
+    pub(super) targets: HashMap<DomainName, Arc<ProviderTarget>>,
 }
 
 impl ProviderAuthConfig {
@@ -60,7 +61,7 @@ impl ProviderAuthConfig {
         !self.targets.is_empty()
     }
 
-    pub fn target(&self, domain: &DomainName) -> Option<&ProviderTarget> {
+    pub fn target(&self, domain: &DomainName) -> Option<&Arc<ProviderTarget>> {
         self.targets.get(domain)
     }
 }
@@ -84,13 +85,13 @@ impl ProviderTarget {
 #[derive(Debug)]
 pub enum ProviderAuth {
     Bearer,
-    Header { header: String },
+    Header { header: HeaderName },
 }
 
 impl ProviderAuth {
-    pub fn header_name(&self) -> &str {
+    pub fn header_name(&self) -> &HeaderName {
         match self {
-            Self::Bearer => "authorization",
+            Self::Bearer => &header::AUTHORIZATION,
             Self::Header { header } => header,
         }
     }

@@ -43,7 +43,6 @@ impl Completion {
 pub(super) struct RequestGuard {
     pub(super) id: u64,
     pub(super) status: Option<u16>,
-    result: Outcome,
     start: Instant,
     completion: Option<(mpsc::UnboundedSender<Completion>, OwnedSemaphorePermit)>,
 }
@@ -53,14 +52,12 @@ impl RequestGuard {
         Self {
             id,
             status: None,
-            result: Outcome::Cancelled,
             start: Instant::now(),
             completion: Some((sender, permit)),
         }
     }
 
     pub(super) fn finish(&mut self, result: Outcome) {
-        self.result = result;
         if let Some((sender, permit)) = self.completion.take() {
             let _ = sender.send(Completion {
                 request_id: self.id,
@@ -75,7 +72,7 @@ impl RequestGuard {
 
 impl Drop for RequestGuard {
     fn drop(&mut self) {
-        self.finish(self.result);
+        self.finish(Outcome::Cancelled);
     }
 }
 
