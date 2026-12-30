@@ -21,10 +21,10 @@ fn control() -> Control {
     }
 }
 
-fn state_with_buffer(capacity: u32) -> (IoState, RegisteredBuffer, Arc<BufferSlot>) {
-    let mut buffer = RegisteredBuffer::new(Api::load().unwrap(), capacity).unwrap();
+fn state_with_buffer() -> (IoState, RegisteredBuffer, Arc<BufferSlot>) {
+    let mut buffer = RegisteredBuffer::new(Api::load().unwrap(), 1024).unwrap();
     let slot = buffer.share();
-    (IoState::new(capacity, slot.clone()), buffer, slot)
+    (IoState::new(buffer.capacity(), slot.clone()), buffer, slot)
 }
 
 #[test]
@@ -32,7 +32,7 @@ fn tls_preparation_distinguishes_a_delayed_write_error_from_reservation_exhausti
     for write_fails in [true, false] {
         let control = Arc::new(control());
         let lease = Lease::new(1, control.clone());
-        let (stream, _buffer, _) = state_with_buffer(64);
+        let (stream, _buffer, _) = state_with_buffer();
         let mut cx = Context::from_waker(Waker::noop());
         let write = stream.send_encoded(2, &control, |out| out.put_array(*b"ok"));
         assert!(matches!(pin!(write).poll(&mut cx), Poll::Ready(Ok(()))));
@@ -65,7 +65,7 @@ fn tls_preparation_distinguishes_a_delayed_write_error_from_reservation_exhausti
 fn tls_requests_wait_for_protocol_completion_before_reserving_or_detaching() {
     let control = Arc::new(control());
     let lease = Lease::new(1, control.clone());
-    let (stream, _buffer, slot) = state_with_buffer(64);
+    let (stream, _buffer, slot) = state_with_buffer();
     let mut cx = Context::from_waker(Waker::noop());
     let write = |cx: &mut Context<'_>| {
         let write = stream.send_encoded(2, &control, |out| out.put_array(*b"ok"));
@@ -102,7 +102,7 @@ fn tls_requests_wait_for_protocol_completion_before_reserving_or_detaching() {
 fn cancelled_preparation_closes_the_lease_even_after_the_worker_replied() {
     let control = Arc::new(control());
     let lease = Lease::new(1, control.clone());
-    let (stream, _buffer, _) = state_with_buffer(64);
+    let (stream, _buffer, _) = state_with_buffer();
     {
         let mut prepare = pin!(stream.prepare_tls(&lease));
         assert!(
@@ -126,7 +126,7 @@ fn cancelled_preparation_closes_the_lease_even_after_the_worker_replied() {
 fn cancelled_tls_switch_revokes_the_ordinary_slot_and_drops_the_reply() {
     let control = Arc::new(control());
     let lease = Lease::new(1, control.clone());
-    let (stream, _buffer, slot) = state_with_buffer(64);
+    let (stream, _buffer, slot) = state_with_buffer();
     let mut cx = Context::from_waker(Waker::noop());
     assert!(pin!(stream.activate_tls(&lease)).poll(&mut cx).is_pending());
     let Some(TlsRequest::Activate { write, result, .. }) = stream.take_requests().tls else {
@@ -146,8 +146,8 @@ fn cancelled_tls_switch_revokes_the_ordinary_slot_and_drops_the_reply() {
 fn drain_claims_only_unsubmitted_writes_and_releases_unconsumed_input() {
     let control = control();
     for submitted in [false, true] {
-        let (state, _write, _) = state_with_buffer(8);
-        let mut read = RegisteredBuffer::new(Api::load().unwrap(), 8).unwrap();
+        let (state, _write, _) = state_with_buffer();
+        let mut read = RegisteredBuffer::new(Api::load().unwrap(), state.buffer_size).unwrap();
         let mut cx = Context::from_waker(Waker::noop());
         assert!(state.poll_chunk(&mut cx, 4, &control).is_pending());
         assert_eq!(state.take_requests().read, Some(4));
@@ -168,24 +168,21 @@ fn drain_claims_only_unsubmitted_writes_and_releases_unconsumed_input() {
 }
 
 #[test]
-fn cancellation_preserves_only_the_accepted_prefix_and_releases_the_waiter() {
+fn cancelling_a_waiting_write_preserves_the_pending_message_and_allows_reuse() {
     let control = control();
-    let (stream, _buffer, slot) = state_with_buffer(4);
+    let (stream, _buffer, slot) = state_with_buffer();
     let mut cx = Context::from_waker(Waker::noop());
     assert!(matches!(stream.poll_flush(&mut cx), Poll::Ready(Ok(()))));
-    // Cancel after the first chunk was published, then cancel another write waiting for the same slot.
-    assert!(
-        pin!(stream.send_encoded(11, &control, |out| out.put_slice(b"first chunk")))
-            .poll(&mut cx)
-            .is_pending()
-    );
+    let first = stream.send_encoded(5, &control, |out| out.put_array(*b"first"));
+    assert!(matches!(pin!(first).poll(&mut cx), Poll::Ready(Ok(()))));
     let waiting = stream.send_encoded(3, &control, |_| panic!("slot is still busy"));
     assert!(pin!(waiting).poll(&mut cx).is_pending());
     assert!(stream.poll_flush(&mut cx).is_pending());
-    assert_eq!(stream.take_requests().write, Some(4));
-    slot.with_bytes(|bytes| assert_eq!(bytes, b"firs"));
+    assert_eq!(stream.take_requests().write, Some(5));
+    slot.with_bytes(|bytes| assert_eq!(&bytes[..5], b"first"));
     assert!(stream.poll_flush(&mut cx).is_pending());
     stream.sent();
+    assert!(stream.take_requests().write.is_none());
     assert!(matches!(
         pin!(stream.send_encoded(3, &control, |out| out.put_array(*b"new"))).poll(&mut cx),
         Poll::Ready(Ok(()))
@@ -203,33 +200,20 @@ fn cancellation_preserves_only_the_accepted_prefix_and_releases_the_waiter() {
 }
 
 #[test]
-fn split_message_encodes_once_and_waits_for_each_slot_before_accepting_more() {
+fn message_length_checks_allow_one_full_message_in_the_minimum_slot() {
     let control = control();
-    let (stream, _buffer, slot) = state_with_buffer(4);
+    let (stream, _buffer, slot) = state_with_buffer();
     let mut cx = Context::from_waker(Waker::noop());
     let empty = stream.send_encoded(0, &control, |_| panic!("empty message"));
     assert!(matches!(pin!(empty).poll(&mut cx), Poll::Ready(Ok(()))));
     let oversized = stream.send_encoded(514, &control, |_| panic!("oversized message"));
     assert!(matches!(pin!(oversized).poll(&mut cx), Poll::Ready(Err(e)) if e.kind() == io::ErrorKind::InvalidInput));
     assert!(stream.take_requests().write.is_none());
-    let mut calls = 0;
-    {
-        let mut send = pin!(stream.send_encoded(6, &control, |out| {
-            calls += 1;
-            out.put_array(*b"ab");
-            out.put_slice(b"cdef");
-        }));
-        assert!(send.as_mut().poll(&mut cx).is_pending());
-        assert_eq!(stream.take_requests().write, Some(4));
-        assert!(send.as_mut().poll(&mut cx).is_pending());
-        assert!(stream.take_requests().write.is_none());
-        slot.with_bytes(|bytes| assert_eq!(bytes, b"abcd"));
-        stream.sent();
-        assert!(matches!(send.poll(&mut cx), Poll::Ready(Ok(()))));
-    }
-    assert_eq!(calls, 1);
-    assert_eq!(stream.take_requests().write, Some(2));
-    slot.with_bytes(|bytes| assert_eq!(&bytes[..2], b"ef"));
+    let message = [0x5a; 513];
+    let send = stream.send_encoded(message.len(), &control, |out| out.put_slice(&message));
+    assert!(matches!(pin!(send).poll(&mut cx), Poll::Ready(Ok(()))));
+    assert_eq!(stream.take_requests().write, Some(513));
+    slot.with_bytes(|bytes| assert_eq!(&bytes[..message.len()], &message));
     assert!(stream.poll_flush(&mut cx).is_pending());
     stream.sent();
     assert!(matches!(stream.poll_flush(&mut cx), Poll::Ready(Ok(()))));
@@ -238,7 +222,7 @@ fn split_message_encodes_once_and_waits_for_each_slot_before_accepting_more() {
 #[test]
 fn encoder_unwind_returns_the_direct_slot_without_publishing_partial_bytes() {
     let control = control();
-    let (stream, mut buffer, slot) = state_with_buffer(4);
+    let (stream, mut buffer, slot) = state_with_buffer();
     let result = std::panic::catch_unwind(|| {
         let write = stream.send_encoded(4, &control, |out| {
             out.put_array(*b"ab");
@@ -265,7 +249,7 @@ fn encoder_unwind_returns_the_direct_slot_without_publishing_partial_bytes() {
 #[test]
 fn close_during_encoding_revokes_publication_but_keeps_the_loan_alive() {
     let control = control();
-    let (stream, mut buffer, _) = state_with_buffer(4);
+    let (stream, mut buffer, _) = state_with_buffer();
     let write = stream.send_encoded(4, &control, |out| {
         assert!(stream.state.try_lock().is_ok());
         stream.fail(io::ErrorKind::ConnectionReset.into());
@@ -279,14 +263,14 @@ fn close_during_encoding_revokes_publication_but_keeps_the_loan_alive() {
 }
 
 #[test]
-fn exact_read_limits_each_request_to_capacity_and_the_remaining_field() {
+fn exact_read_requests_only_the_remaining_field_after_a_short_read() {
     let control = control();
-    let (stream, _write, _) = state_with_buffer(4);
-    let mut buffer = RegisteredBuffer::new(Api::load().unwrap(), 4).unwrap();
+    let (stream, _write, _) = state_with_buffer();
+    let mut buffer = RegisteredBuffer::new(Api::load().unwrap(), stream.buffer_size).unwrap();
     let slot = buffer.share();
     let mut cx = Context::from_waker(Waker::noop());
     let mut read = pin!(stream.receive_exact(5, &control, |bytes| assert_eq!(bytes, b"abcde")));
-    for (limit, data) in [(4, &b"abc"[..]), (2, &b"de"[..])] {
+    for (limit, data) in [(5, &b"abc"[..]), (2, &b"de"[..])] {
         assert!(read.as_mut().poll(&mut cx).is_pending());
         assert_eq!(stream.take_requests().read, Some(limit));
         slot.access(|bytes| bytes[..data.len()].copy_from_slice(data));
@@ -298,7 +282,7 @@ fn exact_read_limits_each_request_to_capacity_and_the_remaining_field() {
 #[test]
 fn cancelled_read_preserves_unconsumed_result_for_transfer() {
     let control = control();
-    let (stream, _write_buffer, _) = state_with_buffer(8);
+    let (stream, _write_buffer, _) = state_with_buffer();
     let mut cx = Context::from_waker(Waker::noop());
     assert!(
         pin!(stream.receive_exact(8, &control, |_| ()))
@@ -306,8 +290,8 @@ fn cancelled_read_preserves_unconsumed_result_for_transfer() {
             .is_pending()
     );
     assert_eq!(stream.take_requests().read, Some(8));
-    let mut buffer = RegisteredBuffer::new(Api::load().unwrap(), 8).unwrap();
-    buffer.bytes_mut().copy_from_slice(b"abcdefgh");
+    let mut buffer = RegisteredBuffer::new(Api::load().unwrap(), stream.buffer_size).unwrap();
+    buffer.bytes_mut()[..8].copy_from_slice(b"abcdefgh");
     stream.received(Some((buffer.share(), 0..8)));
     let smaller = stream.receive_exact(3, &control, |bytes| assert_eq!(bytes, b"abc"));
     assert!(matches!(pin!(smaller).poll(&mut cx), Poll::Ready(Ok(()))));
@@ -334,7 +318,7 @@ impl Wake for Signal {
 #[test]
 fn cancelled_protocol_reads_replace_the_waker_and_keep_completed_bytes_and_eof() {
     let control = control();
-    let (stream, _write_buffer, _) = state_with_buffer(8);
+    let (stream, _write_buffer, _) = state_with_buffer();
     let old = Arc::new(Signal::default());
     let latest = Arc::new(Signal::default());
     let wait = |signal: &Arc<Signal>| {
@@ -350,7 +334,7 @@ fn cancelled_protocol_reads_replace_the_waker_and_keep_completed_bytes_and_eof()
     assert_eq!(stream.take_requests().read, Some(1));
     wait(&latest);
     assert!(stream.take_requests().read.is_none());
-    let mut buffer = RegisteredBuffer::new(Api::load().unwrap(), 8).unwrap();
+    let mut buffer = RegisteredBuffer::new(Api::load().unwrap(), stream.buffer_size).unwrap();
     buffer.bytes_mut()[0] = 42;
     let address = buffer.bytes_mut().as_ptr() as usize;
     stream.received(Some((buffer.share(), 0..1)));
@@ -376,12 +360,12 @@ fn cancelled_protocol_reads_replace_the_waker_and_keep_completed_bytes_and_eof()
 #[test]
 fn decoder_unwind_returns_the_allocation_and_preserves_the_unread_suffix() {
     let control = control();
-    let (stream, _write, _) = state_with_buffer(4);
+    let (stream, _write, _) = state_with_buffer();
     let mut cx = Context::from_waker(Waker::noop());
     assert!(stream.poll_chunk(&mut cx, 4, &control).is_pending());
     assert_eq!(stream.take_requests().read, Some(4));
-    let mut buffer = RegisteredBuffer::new(Api::load().unwrap(), 4).unwrap();
-    buffer.bytes_mut().copy_from_slice(b"data");
+    let mut buffer = RegisteredBuffer::new(Api::load().unwrap(), stream.buffer_size).unwrap();
+    buffer.bytes_mut()[..4].copy_from_slice(b"data");
     stream.received(Some((buffer.share(), 0..4)));
     let result = std::panic::catch_unwind(|| {
         let read = stream.receive_exact(2, &control, |_| panic!("decoder failed"));
@@ -396,11 +380,11 @@ fn decoder_unwind_returns_the_allocation_and_preserves_the_unread_suffix() {
 #[test]
 fn completed_read_remains_available_after_failure_and_deregistration() {
     let control = control();
-    let (stream, _write_buffer, _) = state_with_buffer(8);
+    let (stream, _write_buffer, _) = state_with_buffer();
     let mut cx = Context::from_waker(Waker::noop());
     assert!(stream.poll_chunk(&mut cx, 8, &control).is_pending());
     assert_eq!(stream.take_requests().read, Some(8));
-    let mut buffer = RegisteredBuffer::new(Api::load().unwrap(), 8).unwrap();
+    let mut buffer = RegisteredBuffer::new(Api::load().unwrap(), stream.buffer_size).unwrap();
     buffer.bytes_mut()[..4].copy_from_slice(b"data");
     stream.received(Some((buffer.share(), 0..4)));
     let first = stream.receive_exact(2, &control, |bytes| assert_eq!(bytes, b"da"));
@@ -419,7 +403,7 @@ fn completed_read_remains_available_after_failure_and_deregistration() {
 fn control_reads_progress_while_a_write_is_queued_or_in_flight() {
     for read_first in [true, false] {
         let control = control();
-        let (stream, _write, _) = state_with_buffer(8);
+        let (stream, _write, _) = state_with_buffer();
         let mut cx = Context::from_waker(Waker::noop());
         let send = stream.send_encoded(2, &control, |out| out.put_array(*b"ok"));
         assert!(matches!(pin!(send).poll(&mut cx), Poll::Ready(Ok(()))));
@@ -442,7 +426,7 @@ fn control_reads_progress_while_a_write_is_queued_or_in_flight() {
         } else {
             stream.sent();
             assert!(read.as_mut().poll(&mut cx).is_pending());
-            let mut buffer = RegisteredBuffer::new(Api::load().unwrap(), 8).unwrap();
+            let mut buffer = RegisteredBuffer::new(Api::load().unwrap(), stream.buffer_size).unwrap();
             buffer.bytes_mut()[0] = 42;
             stream.received(Some((buffer.share(), 0..1)));
             assert!(matches!(read.poll(&mut cx), Poll::Ready(Ok(42))));
@@ -454,7 +438,7 @@ fn control_reads_progress_while_a_write_is_queued_or_in_flight() {
 fn send_failure_wakes_a_silent_control_read_or_precedes_its_first_poll() {
     for waiting in [false, true] {
         let control = control();
-        let (stream, _write, _) = state_with_buffer(8);
+        let (stream, _write, _) = state_with_buffer();
         let signal = Arc::new(Signal::default());
         let waker = Waker::from(signal.clone());
         let mut cx = Context::from_waker(&waker);
@@ -475,7 +459,7 @@ fn send_failure_wakes_a_silent_control_read_or_precedes_its_first_poll() {
 #[test]
 fn asynchronous_send_failure_reaches_flush_and_later_writes() {
     let control = control();
-    let (stream, _buffer, _) = state_with_buffer(8);
+    let (stream, _buffer, _) = state_with_buffer();
     let mut cx = Context::from_waker(Waker::noop());
     let send = stream.send_encoded(4, &control, |out| out.put_array(*b"data"));
     assert!(matches!(pin!(send).poll(&mut cx), Poll::Ready(Ok(()))));

@@ -61,7 +61,7 @@ fn depth_one_waits_for_the_previous_send_before_forwarding_ready_data() {
 fn handoff_sends_only_the_unconsumed_range_from_the_original_read_buffer() {
     use crate::{tcp::rio::resources::Api, unit_test_kit::support::rio_settings};
 
-    let mut pool = BufferPool::new(Api::load().unwrap(), rio_settings(16));
+    let mut pool = BufferPool::new(Api::load().unwrap(), rio_settings(1024));
     let mut pair = pool.connection().unwrap();
     pair[0].bytes_mut()[..9].copy_from_slice(b"abcde1234");
     let original = pair[0].bytes_mut().as_ptr();

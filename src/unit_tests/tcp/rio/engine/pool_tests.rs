@@ -3,7 +3,7 @@ use super::*;
 use crate::unit_test_kit::support::rio_settings;
 
 fn pool(max_buffers: usize, low_watermark: usize) -> BufferPool {
-    let mut settings = rio_settings(64);
+    let mut settings = rio_settings(1024);
     settings.max_buffers = max_buffers;
     settings.low_watermark = low_watermark;
     settings.depth = 2;
@@ -25,7 +25,7 @@ fn a_retired_loan_keeps_its_data_and_capacity_until_the_last_reader_releases_it(
     });
     // Returning the callback loan does not revoke an unread result held by the old stream.
     assert_eq!(pool.available(), 1);
-    completed.with_bytes(|bytes| assert_eq!(bytes[63], 0xa5));
+    completed.with_bytes(|bytes| assert_eq!(bytes.last(), Some(&0xa5)));
     drop(completed);
     let mut next = pool.connection().unwrap();
     for buffer in &mut next {

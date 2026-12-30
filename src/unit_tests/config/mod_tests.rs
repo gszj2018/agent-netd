@@ -143,12 +143,12 @@ fn optimization_configuration_validates_and_preserves_buffer_size() {
     for features in ["[]", "[splice, rio]"] {
         let mut main = sample_config();
         main["optimize"]["io"]["enabled"] = yaml_serde::from_str(features).unwrap();
-        for buffer_size in [1u32, 65536, i32::MAX as u32] {
+        for buffer_size in [1024u32, 65536, i32::MAX as u32] {
             main["optimize"]["io"]["buffer_size"] = buffer_size.into();
             let candidate = compile_config(&main, &sample_policy(), EMPTY_CREDENTIALS).unwrap();
             assert_eq!(candidate.config().static_config.optimize.io.buffer_size, buffer_size);
         }
-        for buffer_size in [0u32, i32::MAX as u32 + 1] {
+        for buffer_size in [0u32, 1023, i32::MAX as u32 + 1] {
             main["optimize"]["io"]["buffer_size"] = buffer_size.into();
             assert!(compile_config(&main, &sample_policy(), EMPTY_CREDENTIALS).is_err());
         }

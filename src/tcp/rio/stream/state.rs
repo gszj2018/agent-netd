@@ -276,20 +276,6 @@ impl IoState {
         Poll::Ready(Ok(slot.clone()))
     }
 
-    async fn write_chunk(&self, length: usize, control: &Control, fill: impl FnOnce(&mut [u8])) -> io::Result<()> {
-        let slot = poll_fn(|cx| self.poll_writable(cx)).await?;
-        slot.access(|bytes| fill(&mut bytes[..length]));
-
-        // The exclusive stream writer cannot race another write, but the worker may have closed the connection.
-        let mut state = self.lock();
-        assert!(Arc::ptr_eq(state.write_slot()?, &slot));
-        assert!(matches!(state.write, WriteState::Idle));
-        state.write = WriteState::Requested(length as u32);
-        drop(state);
-        control.wake();
-        Ok(())
-    }
-
     pub(super) async fn send_encoded<'data>(
         &self,
         length: usize,
@@ -300,20 +286,16 @@ impl IoState {
         if length == 0 {
             return Ok(());
         }
-        let capacity = self.buffer_size as usize;
-        if length <= capacity {
-            return self
-                .write_chunk(length, control, |bytes| ProtocolEncoder::contiguous(bytes, encode))
-                .await;
-        }
+        let slot = poll_fn(|cx| self.poll_writable(cx)).await?;
+        slot.access(|bytes| ProtocolEncoder::contiguous(&mut bytes[..length], encode));
 
-        // Only undersized slots need scratch storage. Like registered memory, it is not securely erased.
-        let mut message = vec![0; length];
-        ProtocolEncoder::contiguous(&mut message, encode);
-        for chunk in message.chunks(capacity) {
-            self.write_chunk(chunk.len(), control, |bytes| bytes.copy_from_slice(chunk))
-                .await?;
-        }
+        // The exclusive stream writer cannot race another write, but the worker may have closed the connection.
+        let mut state = self.lock();
+        assert!(Arc::ptr_eq(state.write_slot()?, &slot));
+        assert!(matches!(state.write, WriteState::Idle));
+        state.write = WriteState::Requested(length as u32);
+        drop(state);
+        control.wake();
         Ok(())
     }
 

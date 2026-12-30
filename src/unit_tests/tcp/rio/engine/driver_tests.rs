@@ -24,7 +24,7 @@ use crate::{
 // Keep native completion processing under test control. Even an immediately successful send
 // remains in flight until dequeued, so expiry never depends on the host TCP send buffer size.
 async fn connected() -> (Engine, RioStream, tokio::net::TcpStream) {
-    let mut settings = rio_settings(64);
+    let mut settings = rio_settings(1024);
     settings.max_buffers = 4;
     let control = Arc::new(Control {
         port: Arc::new(CompletionPort::new().unwrap()),

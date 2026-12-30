@@ -28,7 +28,7 @@ use super::RioTls;
 async fn rio_tls_uses_both_registered_directions_and_drains_after_cancellation() {
     timeout(Duration::from_secs(30), async {
         for (capacity, version) in [
-            (113, &version::TLS13),
+            (1024, &version::TLS13),
             (32768, &version::TLS12),
             (32768, &version::TLS13),
             (131072, &version::TLS13),

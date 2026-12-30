@@ -415,74 +415,71 @@ async fn connection_closure_ends_both_directions() {
 }
 
 #[tokio::test]
-async fn protocol_fields_span_tiny_buffers_and_switch_to_ciphertext_slots() {
+async fn protocol_io_switches_to_ciphertext_slots_after_cancelled_reads() {
     timeout(Duration::from_secs(20), async {
-        for capacity in [1, 4, BUFFER_SIZE] {
-            let worker = Worker::start(1, rio_settings(capacity)).await.unwrap();
-            let mut listener = worker.client().bind("127.0.0.1:0".parse().unwrap()).await.unwrap();
-            let (peer, accepted) = tokio::join!(TcpStream::connect(listener.local_addr()), listener.accept());
-            let mut peer = peer.unwrap();
-            let (mut stream, _) = accepted.unwrap();
-            let scope = stream.scope();
-            stream.send_encoded(4, |out| out.put_array(*b"head")).await.unwrap();
-            stream
-                .send_encoded(6, |out| {
-                    out.put_u8(b'a');
-                    out.put_slice(b"bc");
-                    out.put_u8(b'd');
-                    out.put_slice(b"ef");
-                })
-                .await
-                .unwrap();
-            let mut message = [0; 10];
-            peer.read_exact(&mut message).await.unwrap();
-            assert_eq!(&message, b"headabcdef");
-            for _ in 0..3 {
-                tokio::select! {
-                    biased;
-                    result = stream.receive_byte() => panic!("unexpected input: {result:?}"),
-                    () = std::future::ready(()) => {}
-                }
+        let (mut listener, worker) = listener_and_worker(1).await;
+        let (peer, accepted) = tokio::join!(TcpStream::connect(listener.local_addr()), listener.accept());
+        let mut peer = peer.unwrap();
+        let (mut stream, _) = accepted.unwrap();
+        let scope = stream.scope();
+        stream.send_encoded(4, |out| out.put_array(*b"head")).await.unwrap();
+        stream
+            .send_encoded(6, |out| {
+                out.put_u8(b'a');
+                out.put_slice(b"bc");
+                out.put_u8(b'd');
+                out.put_slice(b"ef");
+            })
+            .await
+            .unwrap();
+        let mut message = [0; 10];
+        peer.read_exact(&mut message).await.unwrap();
+        assert_eq!(&message, b"headabcdef");
+        for _ in 0..3 {
+            tokio::select! {
+                biased;
+                result = stream.receive_byte() => panic!("unexpected input: {result:?}"),
+                () = std::future::ready(()) => {}
             }
-            peer.write_all(b"!bodytls").await.unwrap();
-            assert_eq!(stream.receive_byte().await.unwrap(), b'!');
-            let mut decoded = 0;
-            stream
-                .receive_exact(4, |bytes| {
-                    decoded += 1;
-                    assert_eq!(bytes, b"body");
-                })
-                .await
-                .unwrap();
-            assert_eq!(decoded, 1);
-            stream.io.prepare_tls(&stream.lease).await.unwrap();
-            let mut slots = RioBuffers::new(&mut stream).await.unwrap();
-            let mut received = Vec::new();
-            while received.len() < 3 {
-                let limit = slots.capacity().min(3 - received.len());
-                let count = poll_fn(|cx| slots.poll_receive(cx, limit)).await.unwrap();
-                assert_ne!(count, 0);
-                slots
-                    .received(|bytes| received.extend_from_slice(&bytes[..count]))
-                    .unwrap();
-            }
-            assert_eq!(received, b"tls");
-            for byte in b"ok" {
-                slots.outgoing(|bytes| bytes[0] = *byte).unwrap();
-                slots.submit(1).unwrap();
-                poll_fn(|cx| slots.poll_sent(cx)).await.unwrap();
-            }
-            poll_fn(|cx| slots.poll_shutdown(cx)).await.unwrap();
-            let mut response = Vec::new();
-            peer.read_to_end(&mut response).await.unwrap();
-            assert_eq!(response, b"ok");
-            peer.shutdown().await.unwrap();
-            assert_eq!(poll_fn(|cx| slots.poll_receive(cx, 1)).await.unwrap(), 0);
-            drop(slots);
-            drop((stream, peer, listener));
-            scope.wait().await;
-            worker.shutdown().await.unwrap();
         }
+        peer.write_all(b"!bodytls").await.unwrap();
+        assert_eq!(stream.receive_byte().await.unwrap(), b'!');
+        let mut decoded = 0;
+        stream
+            .receive_exact(4, |bytes| {
+                decoded += 1;
+                assert_eq!(bytes, b"body");
+            })
+            .await
+            .unwrap();
+        assert_eq!(decoded, 1);
+        stream.io.prepare_tls(&stream.lease).await.unwrap();
+        let mut slots = RioBuffers::new(&mut stream).await.unwrap();
+        let mut received = Vec::new();
+        while received.len() < 3 {
+            let limit = 3 - received.len();
+            let count = poll_fn(|cx| slots.poll_receive(cx, limit)).await.unwrap();
+            assert_ne!(count, 0);
+            slots
+                .received(|bytes| received.extend_from_slice(&bytes[..count]))
+                .unwrap();
+        }
+        assert_eq!(received, b"tls");
+        for byte in b"ok" {
+            slots.outgoing(|bytes| bytes[0] = *byte).unwrap();
+            slots.submit(1).unwrap();
+            poll_fn(|cx| slots.poll_sent(cx)).await.unwrap();
+        }
+        poll_fn(|cx| slots.poll_shutdown(cx)).await.unwrap();
+        let mut response = Vec::new();
+        peer.read_to_end(&mut response).await.unwrap();
+        assert_eq!(response, b"ok");
+        peer.shutdown().await.unwrap();
+        assert_eq!(poll_fn(|cx| slots.poll_receive(cx, 1)).await.unwrap(), 0);
+        drop(slots);
+        drop((stream, peer, listener));
+        scope.wait().await;
+        worker.shutdown().await.unwrap();
     })
     .await
     .unwrap();
@@ -491,7 +488,7 @@ async fn protocol_fields_span_tiny_buffers_and_switch_to_ciphertext_slots() {
 #[tokio::test]
 async fn tls_preparation_reserves_the_last_pair_and_drains_before_and_after_activation() {
     timeout(Duration::from_secs(10), async {
-        let mut settings = rio_settings(64);
+        let mut settings = rio_settings(BUFFER_SIZE);
         settings.max_buffers = 4;
         settings.low_watermark = 4;
         let worker = Worker::start(1, settings).await.unwrap();
@@ -567,7 +564,7 @@ fn request_queue_failure_returns_both_ordinary_buffers() {
         pool::BufferPool,
     };
 
-    let mut settings = rio_settings(64);
+    let mut settings = rio_settings(BUFFER_SIZE);
     settings.max_buffers = 4;
     settings.depth = 2;
     settings.queue_size = 2; // One RQ would need four slots, independently of the pool limit.
@@ -613,9 +610,9 @@ fn request_queue_failure_returns_both_ordinary_buffers() {
 }
 
 #[tokio::test]
-async fn drop_completes_segmented_writes_without_waiting_for_a_silent_read() {
+async fn drop_completes_the_final_write_without_waiting_for_a_silent_read() {
     timeout(Duration::from_secs(10), async {
-        let mut settings = rio_settings(4);
+        let mut settings = rio_settings(BUFFER_SIZE);
         settings.max_buffers = 4;
         let worker = Worker::start(1, settings).await.unwrap();
         let mut listener = worker.client().bind("127.0.0.1:0".parse().unwrap()).await.unwrap();
@@ -658,7 +655,7 @@ async fn drop_completes_segmented_writes_without_waiting_for_a_silent_read() {
 #[tokio::test]
 async fn draining_connections_keep_their_buffers_until_eof_or_service_stop() {
     timeout(Duration::from_secs(5), async {
-        let mut settings = rio_settings(64);
+        let mut settings = rio_settings(BUFFER_SIZE);
         settings.max_buffers = 4;
         let worker = Worker::start(1, settings).await.unwrap();
         let mut listener = worker.client().bind("127.0.0.1:0".parse().unwrap()).await.unwrap();
@@ -698,7 +695,7 @@ async fn draining_connections_keep_their_buffers_until_eof_or_service_stop() {
 #[tokio::test]
 async fn ordinary_io_reuses_fixed_buffers_across_different_operation_sizes() {
     timeout(Duration::from_secs(10), async {
-        let worker = Worker::start(1, rio_settings(255)).await.unwrap();
+        let worker = Worker::start(1, rio_settings(1024)).await.unwrap();
         let service = worker.client();
         let scope = service.scope();
         let target = TcpListener::bind("127.0.0.1:0").await.unwrap();

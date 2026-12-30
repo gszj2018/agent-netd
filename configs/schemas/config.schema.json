@@ -164,7 +164,7 @@
             "buffer_size": {
               "description": "Capacity in bytes per buffer. Required on every platform.",
               "type": "integer",
-              "minimum": 1,
+              "minimum": 1024,
               "maximum": 2147483647
             },
             "rio": { "$ref": "#/definitions/rio" }

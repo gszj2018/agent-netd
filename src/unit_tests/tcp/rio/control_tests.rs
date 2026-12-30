@@ -38,7 +38,7 @@ fn controlled_client() -> (Client, mpsc::Receiver<Command>) {
         }),
         commands,
         connecting: Arc::new(Semaphore::new(1)),
-        buffer_size: 64,
+        buffer_size: 1024,
     };
     (client, receiver)
 }
@@ -169,7 +169,7 @@ async fn udp_control_read_observes_a_late_reply_failure_and_releases_the_associa
             }
             let (field, rest) = packet.split_at(requests.read.unwrap() as usize);
             packet = rest;
-            let mut input = RegisteredBuffer::new(Api::load().unwrap(), 64).unwrap();
+            let mut input = RegisteredBuffer::new(Api::load().unwrap(), io.buffer_size).unwrap();
             input.bytes_mut()[..field.len()].copy_from_slice(field);
             io.received(Some((input.share(), 0..field.len())));
         }
@@ -209,7 +209,7 @@ async fn terminal_reply_hands_off_before_end_and_late_failure_does_not_rewrite_t
             assert_eq!(io.take_requests().read, Some(2));
             // After the first poll a ready terminal reply wins even when cancellation is also ready.
             if reply_ready {
-                let mut input = RegisteredBuffer::new(Api::load().unwrap(), 64).unwrap();
+                let mut input = RegisteredBuffer::new(Api::load().unwrap(), io.buffer_size).unwrap();
                 input.bytes_mut()[..2].copy_from_slice(&[5, 0]);
                 io.received(Some((input.share(), 0..2)));
             }

@@ -16,7 +16,7 @@ use tokio::{
 };
 
 async fn service<S: Service>(optimize: bool) -> S {
-    S::start(&io_config(optimize, 16 * 1024), 2).await.unwrap()
+    S::start(&io_config(optimize, 1024), 2).await.unwrap()
 }
 
 #[tokio::test]
@@ -27,7 +27,7 @@ async fn tcp_backends_reject_invalid_settings() {
         );
     }
 
-    for buffer_size in [0, i32::MAX as u32 + 1] {
+    for buffer_size in [0, 1023, i32::MAX as u32 + 1] {
         check::<TokioService>(io_config(false, buffer_size), 1).await;
         #[cfg(not(windows))]
         check::<TokioService>(io_config(true, buffer_size), 1).await;

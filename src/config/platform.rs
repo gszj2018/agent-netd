@@ -7,6 +7,8 @@ use super::{
     schema::{IoOptimization, Optimize},
 };
 
+pub(crate) const MIN_BUFFER_SIZE: u32 = 1024;
+
 pub(super) fn compile_optimization(raw: Optimize, max_connections: u32) -> Result<OptimizeConfig> {
     let enabled = (cfg!(target_os = "linux") && raw.io.enabled.contains(&IoOptimization::Splice))
         || (cfg!(windows) && raw.io.enabled.contains(&IoOptimization::Rio));
@@ -31,9 +33,9 @@ fn check_io_optimization(config: &IoOptimizeConfig, max_connections: u32) -> Res
 
 pub(crate) fn buffer_size(config: &IoOptimizeConfig) -> Result<u32> {
     let size = config.buffer_size;
-    if !(1..=i32::MAX as u32).contains(&size) {
+    if !(MIN_BUFFER_SIZE..=i32::MAX as u32).contains(&size) {
         return Err(Error::Config(
-            "I/O buffer size must be positive and fit in a signed 32-bit integer",
+            "optimize.io.buffer_size must be in 1024..=2147483647 bytes",
         ));
     }
     Ok(size)

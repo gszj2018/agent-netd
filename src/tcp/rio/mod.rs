@@ -27,6 +27,8 @@ mod tls;
 #[path = "../../unit_tests/tcp/rio/mod_tests.rs"]
 mod tests;
 
+const _: () = assert!(super::protocol::MAX_MESSAGE <= platform::MIN_BUFFER_SIZE as usize);
+
 fn clone_error(error: &io::Error) -> io::Error {
     match error.raw_os_error() {
         Some(code) => io::Error::from_raw_os_error(code),

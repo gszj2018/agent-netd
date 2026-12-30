@@ -9,7 +9,7 @@ use super::*;
 #[tokio::test]
 async fn releasing_the_first_tls_slot_allows_two_prefetches_without_another_view_read() {
     timeout(Duration::from_secs(10), async {
-        let worker = Worker::start(1, rio_settings(64)).await.unwrap();
+        let worker = Worker::start(1, rio_settings(1024)).await.unwrap();
         let mut listener = worker.client().bind("127.0.0.1:0".parse().unwrap()).await.unwrap();
         let (peer, accepted) = tokio::join!(TcpStream::connect(listener.local_addr()), listener.accept());
         let mut peer = peer.unwrap();
