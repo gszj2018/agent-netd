@@ -41,9 +41,8 @@ pub async fn serve<S: tcp::Session>(
     audit: AuditLog,
     force_stop: CancellationToken,
     udp_slots: Arc<Semaphore>,
-    mut tcp: S,
+    tcp: S,
 ) {
-    tcp.track_downstream(&client);
     let start = Instant::now();
     let mut session = Session {
         context,

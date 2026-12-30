@@ -1,6 +1,9 @@
 //! Downstream SOCKS5 framing. Never read beyond the current protocol message.
 
-use std::{io, net::Ipv4Addr};
+use std::{
+    io::{self, IoSlice},
+    net::Ipv4Addr,
+};
 
 use crate::{
     destination::{Endpoint, Host},
@@ -44,13 +47,8 @@ pub(super) async fn handshake(stream: &mut (impl ProtocolRead + ProtocolWrite)) 
     let accepted = stream
         .receive_exact(usize::from(count), |methods| methods.contains(&0))
         .await?;
-    stream
-        .send_encoded(2, |bytes| {
-            bytes[0] = 5;
-            bytes[1] = if accepted { 0 } else { 0xff };
-            Ok(2)
-        })
-        .await?;
+    let reply = [5, if accepted { 0 } else { 0xff }];
+    stream.send_segments(&mut [IoSlice::new(&reply)]).await?;
     if !accepted {
         return Err(HandshakeError::NoAcceptableMethod);
     }

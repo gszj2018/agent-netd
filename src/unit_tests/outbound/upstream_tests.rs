@@ -90,7 +90,7 @@ async fn textual_bound_ip_preserves_the_upstream_address_family() {
 
 #[tokio::test]
 async fn authenticated_handshake_gathers_each_message_and_handles_short_operations() {
-    for limit in [3, 1024] {
+    for limit in [2, 3, 1024] {
         let mut stream = ProtocolIo::new(b"\x05\x02\x01\x00\x05\x00\x00\x03\x0bbound.local\x00\x00payload", limit);
         let target = Destination::parse_endpoint("example.net:443").unwrap();
         let auth = credentials();

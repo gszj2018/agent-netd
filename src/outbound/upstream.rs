@@ -69,14 +69,8 @@ async fn negotiate(
 ) -> Result<(), ConnectError> {
     // Only offer the configured method; never downgrade authenticated connections.
     let method = if auth.is_some() { 2 } else { 0 };
-    stream
-        .send_encoded(3, |bytes| {
-            bytes[0] = 5;
-            bytes[1] = 1;
-            bytes[2] = method;
-            Ok(3)
-        })
-        .await?;
+    let greeting = [5, 1, method];
+    stream.send_segments(&mut [IoSlice::new(&greeting)]).await?;
     let (version, selected) = stream.receive_exact(2, |bytes| (bytes[0], bytes[1])).await?;
     if version != 5 {
         return Err(ConnectError::Protocol("invalid upstream method response"));

@@ -76,7 +76,7 @@ async fn parses_typed_requests_without_consuming_application_bytes() {
 
 #[tokio::test]
 async fn handshake_reads_exact_address_fields_and_gathers_the_reply() {
-    for limit in [3, 1024] {
+    for limit in [1, 3, 1024] {
         let mut stream = ProtocolIo::new(b"\x05\x01\x00\x05\x01\x00\x03\x0bexample.net\x01\xbbpayload", limit);
         let request = handshake(&mut stream).await.unwrap();
         assert_eq!(request.command, Command::Connect);
@@ -93,8 +93,11 @@ async fn handshake_reads_exact_address_fields_and_gathers_the_reply() {
         send_reply(&mut stream, Reply::Succeeded, Some(&bound)).await.unwrap();
         let expected = [b"\x05\x00".as_slice(), b"\x05\x00\x00\x03\x0brelay.local\x1f\x90"];
         assert_eq!(stream.output, expected.concat());
-        assert_eq!(stream.writes.len(), 1 + expected[1].len().div_ceil(limit));
-        assert_eq!(&stream.written_before_read[..3], &[0, 0, 2]);
+        let writes: usize = expected.iter().map(|message| message.len().div_ceil(limit)).sum();
+        assert_eq!(stream.writes.len(), writes);
+        let greeting_reads = 2usize.div_ceil(limit) + 1;
+        assert!(stream.written_before_read[..greeting_reads].iter().all(|&n| n == 0));
+        assert_eq!(stream.written_before_read[greeting_reads], 2);
         if limit == 1024 {
             assert_eq!(stream.writes, [1, 4]);
         }

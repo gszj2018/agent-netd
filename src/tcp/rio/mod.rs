@@ -23,6 +23,10 @@ mod resources;
 mod stream;
 mod tls;
 
+#[cfg(test)]
+#[path = "../../unit_tests/tcp/rio/mod_tests.rs"]
+mod tests;
+
 #[derive(Debug, thiserror::Error)]
 #[error(transparent)]
 struct HandoffFailure(io::Error);
@@ -57,13 +61,8 @@ impl Service for RioService {
         self.0.client().bind(address).await
     }
 
-    fn session(&self) -> Self::Session {
-        let client = self.0.client();
-        let scope = client.scope();
-        RioSession {
-            connector: RioConnector { client, scope },
-            active: None,
-        }
+    fn session(&self, downstream: &Self::Stream) -> Self::Session {
+        RioSession::new(self.0.client(), downstream)
     }
 
     async fn stopped(&mut self) {
@@ -120,6 +119,20 @@ pub struct RioSession {
     active: Option<Transfer>,
 }
 
+impl RioSession {
+    fn new(client: Client, downstream: &RioStream) -> Self {
+        let scope = downstream.scope();
+        assert!(
+            client.owns_scope(&scope),
+            "downstream belongs to a different TCP service"
+        );
+        Self {
+            connector: RioConnector { client, scope },
+            active: None,
+        }
+    }
+}
+
 impl Session for RioSession {
     type Stream = RioStream;
     type Connector = RioConnector;
@@ -127,15 +140,6 @@ impl Session for RioSession {
 
     fn connector(&self) -> &Self::Connector {
         &self.connector
-    }
-
-    fn track_downstream(&mut self, stream: &Self::Stream) {
-        let scope = stream.scope();
-        assert!(
-            self.connector.client.owns_scope(&scope),
-            "downstream belongs to a different TCP service"
-        );
-        self.connector.scope = scope;
     }
 
     async fn transfer(

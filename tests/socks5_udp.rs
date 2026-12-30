@@ -146,6 +146,7 @@ impl<S: Service> Fixture<S> {
             client: peer,
             generation: self.config.generation,
         };
+        let tcp = self.tcp_service.session(&stream);
         let task = tokio::spawn(serve(
             stream,
             context,
@@ -153,7 +154,7 @@ impl<S: Service> Fixture<S> {
             self.audit.for_session(self.config.static_config.logging.access.enabled),
             self.stop.clone(),
             self.slots.clone(),
-            self.tcp_service.session(),
+            tcp,
         ));
         (client, task)
     }

@@ -108,24 +108,12 @@ impl Drop for RioStream {
 }
 
 impl ProtocolRead for RioStream {
-    async fn receive<T: Send>(&mut self, limit: usize, decode: impl FnOnce(&[u8]) -> T + Send) -> io::Result<T> {
-        self.io.receive(limit, false, &self.lease.control, decode).await
-    }
-
     async fn receive_exact<T: Send>(&mut self, length: usize, decode: impl FnOnce(&[u8]) -> T + Send) -> io::Result<T> {
-        self.io.receive(length, true, &self.lease.control, decode).await
+        self.io.receive_exact(length, &self.lease.control, decode).await
     }
 }
 
 impl ProtocolWrite for RioStream {
-    async fn send_encoded(
-        &mut self,
-        length: usize,
-        encode: impl FnOnce(&mut [u8]) -> io::Result<usize> + Send,
-    ) -> io::Result<()> {
-        self.io.encode(length, &self.lease.control, encode).await
-    }
-
     async fn send_segments(&mut self, segments: &mut [IoSlice<'_>]) -> io::Result<()> {
         self.io.send_segments(segments, &self.lease.control).await
     }

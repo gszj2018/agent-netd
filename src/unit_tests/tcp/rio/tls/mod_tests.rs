@@ -42,11 +42,10 @@ async fn rio_tls_uses_both_registered_directions_and_drains_after_cancellation()
             let mut listener = service.bind("127.0.0.1:0".parse().unwrap()).await.unwrap();
             let address = Listener::local_addr(&listener).unwrap();
             for cancel in [true, false] {
-                let mut downstream = service.session();
                 let (client, accepted) = tokio::join!(TcpStream::connect(address), listener.accept());
                 let mut client = client.unwrap();
                 let (mut server, _) = accepted.unwrap();
-                downstream.track_downstream(&server);
+                let mut downstream = service.session(&server);
                 client.write_all(b"ready").await.unwrap();
                 server
                     .receive_exact(5, |bytes| assert_eq!(bytes, b"ready"))

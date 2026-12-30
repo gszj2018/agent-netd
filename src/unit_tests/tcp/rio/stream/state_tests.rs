@@ -251,7 +251,7 @@ fn exact_read_limits_each_request_to_capacity_and_the_remaining_field() {
     let mut buffer = RegisteredBuffer::new(Api::load().unwrap(), 4).unwrap();
     let slot = buffer.share();
     let mut cx = Context::from_waker(Waker::noop());
-    let mut read = pin!(stream.receive(5, true, &control, |bytes| assert_eq!(bytes, b"abcde")));
+    let mut read = pin!(stream.receive_exact(5, &control, |bytes| assert_eq!(bytes, b"abcde")));
     for (limit, data) in [(4, &b"abc"[..]), (2, &b"de"[..])] {
         assert!(read.as_mut().poll(&mut cx).is_pending());
         assert_eq!(stream.take_requests().read, Some(limit));
@@ -267,7 +267,7 @@ fn cancelled_read_preserves_unconsumed_result_for_transfer() {
     let (stream, _write_buffer, _) = state_with_buffer(8);
     let mut cx = Context::from_waker(Waker::noop());
     assert!(
-        pin!(stream.receive(8, false, &control, |_| ()))
+        pin!(stream.receive_exact(8, &control, |_| ()))
             .poll(&mut cx)
             .is_pending()
     );
@@ -275,7 +275,7 @@ fn cancelled_read_preserves_unconsumed_result_for_transfer() {
     let mut buffer = RegisteredBuffer::new(Api::load().unwrap(), 8).unwrap();
     buffer.bytes_mut().copy_from_slice(b"abcdefgh");
     stream.received(Some((buffer.share(), 0..8)));
-    let smaller = stream.receive(3, true, &control, |bytes| assert_eq!(bytes, b"abc"));
+    let smaller = stream.receive_exact(3, &control, |bytes| assert_eq!(bytes, b"abc"));
     assert!(matches!(pin!(smaller).poll(&mut cx), Poll::Ready(Ok(()))));
     let Prefix::Bytes {
         buffer: slot,
@@ -307,7 +307,7 @@ fn cancelled_protocol_reads_replace_the_waker_and_keep_completed_bytes_and_eof()
         let waker = Waker::from(signal.clone());
         let mut cx = Context::from_waker(&waker);
         assert!(
-            pin!(stream.receive(1, true, &control, |bytes| bytes[0]))
+            pin!(stream.receive_exact(1, &control, |bytes| bytes[0]))
                 .poll(&mut cx)
                 .is_pending()
         );
@@ -323,7 +323,7 @@ fn cancelled_protocol_reads_replace_the_waker_and_keep_completed_bytes_and_eof()
     assert!(!old.0.load(Ordering::Acquire));
     assert!(latest.0.load(Ordering::Acquire));
     let mut cx = Context::from_waker(Waker::noop());
-    let read = stream.receive(1, true, &control, |bytes| {
+    let read = stream.receive_exact(1, &control, |bytes| {
         assert_eq!(bytes.as_ptr() as usize, address);
         assert!(stream.state.try_lock().is_ok());
         bytes[0]
@@ -333,64 +333,30 @@ fn cancelled_protocol_reads_replace_the_waker_and_keep_completed_bytes_and_eof()
     assert_eq!(stream.take_requests().read, Some(1));
     stream.received(None);
     for _ in 0..2 {
-        let read = stream.receive(1, true, &control, |bytes| bytes[0]);
+        let read = stream.receive_exact(1, &control, |bytes| bytes[0]);
         assert!(matches!(pin!(read).poll(&mut cx), Poll::Ready(Err(e)) if e.kind() == io::ErrorKind::UnexpectedEof));
     }
     assert!(stream.take_requests().read.is_none());
 }
 
 #[test]
-fn encoding_uses_the_idle_slot_and_never_publishes_after_failure() {
+fn decoder_unwind_returns_the_allocation_and_preserves_the_unread_suffix() {
     let control = control();
-    let (stream, _buffer, slot) = state_with_buffer(8);
-    let address = slot.with_bytes(|bytes| bytes.as_ptr() as usize);
+    let (stream, _write, _) = state_with_buffer(4);
     let mut cx = Context::from_waker(Waker::noop());
-    let write = stream.encode(3, &control, |bytes| {
-        assert_eq!(bytes.as_ptr() as usize, address);
-        assert!(stream.state.try_lock().is_ok());
-        bytes.copy_from_slice(b"abc");
-        Ok(3)
-    });
-    assert!(matches!(pin!(write).poll(&mut cx), Poll::Ready(Ok(()))));
-    assert_eq!(stream.take_requests().write, Some(3));
-    assert!(
-        pin!(stream.encode(3, &control, |_| panic!("busy slot")))
-            .poll(&mut cx)
-            .is_pending()
-    );
-    stream.sent();
-    let short = stream.encode(3, &control, |bytes| {
-        bytes[0] = 1;
-        Ok(1)
-    });
-    assert!(matches!(pin!(short).poll(&mut cx), Poll::Ready(Err(e)) if e.kind() == io::ErrorKind::InvalidData));
-    assert!(stream.take_requests().write.is_none());
-    let failed = stream.encode(1, &control, |bytes| {
-        stream.fail(io::ErrorKind::ConnectionReset.into());
-        bytes[0] = 2;
-        Ok(1)
-    });
-    assert!(matches!(pin!(failed).poll(&mut cx), Poll::Ready(Err(e)) if e.kind() == io::ErrorKind::ConnectionReset));
-    assert!(stream.take_requests().write.is_none());
-    slot.with_bytes(|bytes| assert_eq!(bytes.as_ptr() as usize, address));
-}
-
-#[test]
-fn encoder_unwind_returns_the_allocation_without_publishing_or_poisoning_locks() {
-    let control = control();
-    let (stream, _buffer, slot) = state_with_buffer(4);
+    assert!(stream.poll_chunk(&mut cx, 4, &control).is_pending());
+    assert_eq!(stream.take_requests().read, Some(4));
+    let mut buffer = RegisteredBuffer::new(Api::load().unwrap(), 4).unwrap();
+    buffer.bytes_mut().copy_from_slice(b"data");
+    stream.received(Some((buffer.share(), 0..4)));
     let result = std::panic::catch_unwind(|| {
-        let write = stream.encode(2, &control, |_| panic!("encoder failed"));
-        let _ = pin!(write).poll(&mut Context::from_waker(Waker::noop()));
+        let read = stream.receive_exact(2, &control, |_| panic!("decoder failed"));
+        let _ = pin!(read).poll(&mut Context::from_waker(Waker::noop()));
     });
     assert!(result.is_err());
-    assert!(stream.take_requests().write.is_none());
-    let mut cx = Context::from_waker(Waker::noop());
-    assert!(matches!(
-        stream.poll_write_vectored(&mut cx, &[IoSlice::new(b"next")], &control),
-        Poll::Ready(Ok(4))
-    ));
-    slot.with_bytes(|bytes| assert_eq!(bytes, b"next"));
+    let rest = stream.receive_exact(2, &control, |bytes| assert_eq!(bytes, b"ta"));
+    assert!(matches!(pin!(rest).poll(&mut cx), Poll::Ready(Ok(()))));
+    assert!(buffer.reclaim());
 }
 
 #[test]
@@ -403,14 +369,14 @@ fn completed_read_remains_available_after_failure_and_deregistration() {
     let mut buffer = RegisteredBuffer::new(Api::load().unwrap(), 8).unwrap();
     buffer.bytes_mut()[..4].copy_from_slice(b"data");
     stream.received(Some((buffer.share(), 0..4)));
-    let first = stream.receive(2, true, &control, |bytes| assert_eq!(bytes, b"da"));
+    let first = stream.receive_exact(2, &control, |bytes| assert_eq!(bytes, b"da"));
     assert!(matches!(pin!(first).poll(&mut cx), Poll::Ready(Ok(()))));
     stream.fail(io::ErrorKind::ConnectionReset.into());
     drop(buffer);
-    let rest = stream.receive(8, false, &control, |bytes| assert_eq!(bytes, b"ta"));
+    let rest = stream.receive_exact(2, &control, |bytes| assert_eq!(bytes, b"ta"));
     assert!(matches!(pin!(rest).poll(&mut cx), Poll::Ready(Ok(()))));
     assert!(matches!(
-        pin!(stream.receive(1, true, &control, |bytes| bytes[0])).poll(&mut cx),
+        pin!(stream.receive_exact(1, &control, |bytes| bytes[0])).poll(&mut cx),
         Poll::Ready(Err(error)) if error.kind() == io::ErrorKind::ConnectionReset
     ));
 }
@@ -426,7 +392,7 @@ fn control_reads_progress_while_a_write_is_queued_or_in_flight() {
         if !read_first {
             assert_eq!(stream.take_requests().write, Some(2));
         }
-        let mut read = pin!(stream.receive(1, true, &control, |bytes| bytes[0]));
+        let mut read = pin!(stream.receive_exact(1, &control, |bytes| bytes[0]));
         assert!(read.as_mut().poll(&mut cx).is_pending());
         let requests = stream.take_requests();
         assert_eq!(requests.read, Some(1));
@@ -459,7 +425,7 @@ fn send_failure_wakes_a_silent_control_read_or_precedes_its_first_poll() {
         let send = stream.poll_write_vectored(&mut cx, &[IoSlice::new(b"reply")], &control);
         assert!(matches!(send, Poll::Ready(Ok(5))));
         assert_eq!(stream.take_requests().write, Some(5));
-        let mut read = pin!(stream.receive(1, true, &control, |bytes| bytes[0]));
+        let mut read = pin!(stream.receive_exact(1, &control, |bytes| bytes[0]));
         if waiting {
             assert!(read.as_mut().poll(&mut cx).is_pending());
             assert_eq!(stream.take_requests().read, Some(1));

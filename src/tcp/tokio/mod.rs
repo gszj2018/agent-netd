@@ -1,10 +1,6 @@
 //! Tokio TCP transport with optional Linux splice forwarding.
 
-use std::{
-    future::pending,
-    io::{self, IoSlice},
-    net::SocketAddr,
-};
+use std::{future::pending, io, net::SocketAddr};
 
 use ::tokio::{
     io::{AsyncRead, AsyncReadExt},
@@ -17,7 +13,7 @@ use crate::{
 };
 
 use self::{macros::tokio_protocol, tls::TokioTls};
-use super::{Connector, Listener, ProtocolWrite, Service, Session, Stream, TransferError, protocol};
+use super::{Connector, Listener, Service, Session, Stream, TransferError, protocol};
 
 mod macros;
 #[cfg(target_os = "linux")]
@@ -56,7 +52,7 @@ impl Service for TokioService {
         TcpListener::bind(address).await
     }
 
-    fn session(&self) -> Self::Session {
+    fn session(&self, _downstream: &Self::Stream) -> Self::Session {
         TokioSession {
             connector: TokioConnector,
             relay: self.0,
@@ -86,10 +82,9 @@ impl Listener for TcpListener {
     }
 }
 
-async fn receive<T>(
+async fn receive_exact<T>(
     reader: &mut (impl AsyncRead + Unpin),
     length: usize,
-    exact: bool,
     decode: impl FnOnce(&[u8]) -> T,
 ) -> io::Result<T> {
     protocol::check_length(length)?;
@@ -100,27 +95,12 @@ async fn receive<T>(
             Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
             result => result?,
         };
-        filled += count;
-        if !exact {
-            break;
-        }
         if count == 0 {
             return Err(io::ErrorKind::UnexpectedEof.into());
         }
+        filled += count;
     }
     Ok(decode(&field[..filled]))
-}
-
-async fn send_buffered(
-    writer: &mut impl ProtocolWrite,
-    length: usize,
-    encode: impl FnOnce(&mut [u8]) -> io::Result<usize>,
-) -> io::Result<()> {
-    protocol::check_length(length)?;
-    let mut field = [0; protocol::MAX_FIELD];
-    let bytes = &mut field[..length];
-    protocol::encode_field(bytes, encode)?;
-    writer.send_segments(&mut [IoSlice::new(bytes)]).await
 }
 
 tokio_protocol!(TcpStream);
@@ -165,8 +145,6 @@ impl Session for TokioSession {
     fn connector(&self) -> &Self::Connector {
         &self.connector
     }
-
-    fn track_downstream(&mut self, _stream: &Self::Stream) {}
 
     async fn transfer(
         &mut self,

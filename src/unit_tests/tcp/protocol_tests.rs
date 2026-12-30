@@ -18,32 +18,24 @@ async fn exact_fields_retry_interruptions_and_decode_once_without_reading_ahead(
     assert_eq!(calls, 1);
     assert_eq!(value, b'g');
     assert_eq!(stream.reads, [7, 7, 4, 1]);
-    assert_eq!(stream.receive(5, |bytes| bytes.to_vec()).await.unwrap(), b"pay");
-    assert_eq!(stream.receive_byte().await.unwrap(), b'l');
-    assert_eq!(stream.input, b"oad");
+    assert_eq!(stream.receive_byte().await.unwrap(), b'p');
+    assert_eq!(stream.input, b"ayload");
 }
 
 #[tokio::test]
-async fn zero_length_and_oversized_fields_do_not_consume_input_or_publish_output() {
+async fn zero_length_and_oversized_fields_do_not_consume_input() {
     let mut stream = ProtocolIo::new(b"data", 2);
     stream
         .receive_exact(0, |bytes| assert!(bytes.is_empty()))
         .await
         .unwrap();
-    stream.send_encoded(0, |bytes| Ok(bytes.len())).await.unwrap();
     let error = stream
         .receive_exact(usize::MAX, |_| panic!("unexpected decode"))
         .await
         .unwrap_err();
     assert_eq!(error.kind(), ErrorKind::InvalidInput);
-    let error = stream
-        .send_encoded(usize::MAX, |_| panic!("unexpected encode"))
-        .await
-        .unwrap_err();
-    assert_eq!(error.kind(), ErrorKind::InvalidInput);
     assert!(stream.reads.is_empty());
     assert_eq!(stream.input, b"data");
-    assert!(stream.writes.is_empty());
 }
 
 #[tokio::test]
@@ -63,7 +55,6 @@ async fn errors_and_truncation_do_not_decode_a_partial_field() {
         stream.receive_byte().await.unwrap_err().kind(),
         ErrorKind::UnexpectedEof
     );
-    stream.receive(3, |bytes| assert!(bytes.is_empty())).await.unwrap();
 }
 
 #[tokio::test]
@@ -89,34 +80,13 @@ async fn short_segment_writes_advance_across_empty_slices_and_retry_interruption
 }
 
 #[tokio::test]
-async fn complete_encoder_runs_once_and_never_sends_incomplete_fields() {
+async fn single_segment_retries_interruptions_and_propagates_write_errors() {
     let mut stream = ProtocolIo::new(b"", 1);
-    let error = stream
-        .send_encoded(4, |bytes| {
-            bytes[..2].copy_from_slice(b"ab");
-            Ok(2)
-        })
-        .await
-        .unwrap_err();
-    assert_eq!(error.kind(), ErrorKind::InvalidData);
-    let error = stream
-        .send_encoded(4, |_| Err(ErrorKind::InvalidInput.into()))
-        .await
-        .unwrap_err();
-    assert_eq!(error.kind(), ErrorKind::InvalidInput);
-    let mut calls = 0;
     stream.write_error = Some(ErrorKind::Interrupted);
-    stream
-        .send_encoded(4, |bytes| {
-            calls += 1;
-            bytes.copy_from_slice(b"data");
-            Ok(bytes.len())
-        })
-        .await
-        .unwrap();
-    assert_eq!(calls, 1);
+    stream.send_segments(&mut [IoSlice::new(b"data")]).await.unwrap();
     assert_eq!(stream.output, b"data");
     stream.write_error = Some(ErrorKind::BrokenPipe);
     let error = stream.send_segments(&mut [IoSlice::new(b"next")]).await.unwrap_err();
     assert_eq!(error.kind(), ErrorKind::BrokenPipe);
+    assert_eq!(stream.output, b"data");
 }

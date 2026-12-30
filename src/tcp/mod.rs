@@ -30,7 +30,8 @@ pub trait Service: Sized + Send + Sync + 'static {
     /// Initialize this backend. The caller selects the backend before starting the service.
     fn start(config: &IoOptimizeConfig, max_connections: u32) -> impl Future<Output = io::Result<Self>> + Send;
     fn bind(&self, address: SocketAddr) -> impl Future<Output = io::Result<Self::Listener>> + Send;
-    fn session(&self) -> Self::Session;
+    /// Start a session for a downstream stream accepted by this service.
+    fn session(&self, downstream: &Self::Stream) -> Self::Session;
     fn stopped(&mut self) -> impl Future<Output = ()> + Send;
     /// Stop the backend if necessary and wait for all worker resources to retire.
     fn shutdown(self) -> impl Future<Output = io::Result<()>> + Send;
@@ -82,9 +83,6 @@ pub trait Session: Send + Sync + 'static {
     type Tls: tls::Backend<Stream = Self::Stream>;
 
     fn connector(&self) -> &Self::Connector;
-
-    /// Associate the accepted stream with this session before creating outbound connections.
-    fn track_downstream(&mut self, stream: &Self::Stream);
 
     /// Complete pending protocol writes on both streams before taking over their buffers.
     fn transfer(

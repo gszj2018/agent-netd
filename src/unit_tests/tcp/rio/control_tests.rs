@@ -21,7 +21,7 @@ use crate::{
 };
 
 use super::super::{
-    RioConnector, RioSession,
+    RioSession,
     engine::Worker,
     resources::{Api, RegisteredBuffer},
     stream::IoState,
@@ -55,16 +55,6 @@ fn controlled_stream(client: &Client, id: usize) -> (RioStream, RegisteredBuffer
     )
 }
 
-fn controlled_session(client: Client) -> RioSession {
-    RioSession {
-        connector: RioConnector {
-            scope: client.scope(),
-            client,
-        },
-        active: None,
-    }
-}
-
 #[tokio::test]
 async fn transfer_distinguishes_a_reset_during_either_write_from_a_relay_reset() {
     for failing in [None, Some(0), Some(1)] {
@@ -81,8 +71,7 @@ async fn transfer_distinguishes_a_reset_during_either_write_from_a_relay_reset()
                 Poll::Ready(Ok(()))
             ));
         }
-        let mut session = controlled_session(client);
-        session.track_downstream(&left);
+        let mut session = RioSession::new(client, &left);
         let mut stats = TransferStats::default();
         let mut handoff = pin!(session.transfer(left, right, &mut stats));
         assert!(handoff.as_mut().poll(&mut cx).is_pending());
@@ -135,7 +124,7 @@ fn serve(
     stop: CancellationToken,
     slots: Arc<Semaphore>,
 ) -> impl Future<Output = ()> {
-    let tcp = controlled_session(client);
+    let tcp = RioSession::new(client, &stream);
     let context = SessionContext {
         session_id: 1,
         generation: config.generation,

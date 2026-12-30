@@ -18,47 +18,73 @@ use tracing::instrument::WithSubscriber;
 
 use agent_netd::{
     audit::{AuditLog, Event, Outcome, SessionContext},
-    config::{load_config, runtime::IoOptimizeConfig},
-    destination::{Destination, Host},
-    outbound,
+    config::load_config,
     socks5::serve,
-    tcp::{self, Listener, Service, Session},
+    tcp::{self, Listener, Service},
 };
 
 use support::config::{sample_config, sample_policy, set_io_optimizations, yaml_text};
 
 mod support;
 
-#[tokio::test]
-async fn direct_connector_establishes_loopback_tcp() {
-    timeout(Duration::from_secs(5), async {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = listener.local_addr().unwrap();
-        let target = Destination::new(Host::Ip(address.ip()), address.port()).unwrap();
-        let service = tcp::TokioService::start(
-            &IoOptimizeConfig {
-                enabled: false,
-                buffer_size: 16 * 1024,
-                rio: None,
-            },
-            1,
-        )
+async fn connect_reply(upstream: Option<SocketAddr>, request: &[u8]) -> Vec<u8> {
+    let mut policy = sample_policy();
+    policy["acl"]["default"] = "allow".into();
+    policy["upstream"] = yaml_serde::Value::Mapping(Default::default());
+    if let Some(address) = upstream {
+        policy["upstream"]["socks"] = address.to_string().into();
+    }
+    let config = load_policy(policy, false);
+    let service = tcp::TokioService::start(&config.static_config.optimize.io, 1)
         .await
         .unwrap();
-        let session = service.session();
-        let (connected, accepted) = tokio::join!(
-            outbound::connect(&target, &outbound::SelectedRoute::Direct, session.connector()),
-            listener.accept()
-        );
-        let connected = connected.unwrap();
-        let stream = connected.stream;
-        assert_eq!(connected.bound, Some(stream.local_addr().unwrap().into()));
-        let (peer, source) = accepted.unwrap();
-        assert_eq!(stream.peer_addr().unwrap(), address);
-        assert_eq!(stream.local_addr().unwrap(), source);
-        assert_eq!(peer.peer_addr().unwrap(), source);
-        drop(stream);
-        service.shutdown().await.unwrap();
+    let mut listener = service.bind("127.0.0.1:0".parse().unwrap()).await.unwrap();
+    let mut client = TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
+    let (stream, peer) = Listener::accept(&mut listener).await.unwrap();
+    let context = SessionContext {
+        session_id: 1,
+        generation: config.generation,
+        client: peer,
+    };
+    let (audit, writer) = AuditLog::start(io::sink());
+    let tcp = service.session(&stream);
+    let session = serve(
+        stream,
+        context,
+        config,
+        audit,
+        CancellationToken::new(),
+        Arc::new(Semaphore::new(0)),
+        tcp,
+    );
+    let exchange = async {
+        client.write_all(&[5, 1, 0]).await.unwrap();
+        client.write_all(request).await.unwrap();
+        client.shutdown().await.unwrap();
+        let mut reply = Vec::new();
+        client.read_to_end(&mut reply).await.unwrap();
+        reply
+    };
+    let ((), reply) = tokio::join!(session, exchange);
+    service.shutdown().await.unwrap();
+    writer.await.unwrap().unwrap();
+    reply
+}
+
+#[tokio::test]
+async fn direct_connect_reports_the_outbound_local_address() {
+    timeout(Duration::from_secs(5), async {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let [high, low] = listener.local_addr().unwrap().port().to_be_bytes();
+        let request = [5, 1, 0, 1, 127, 0, 0, 1, high, low];
+        let peer = async {
+            let (mut stream, source) = listener.accept().await.unwrap();
+            assert_eq!(stream.read(&mut [0]).await.unwrap(), 0);
+            source
+        };
+        let (reply, source) = tokio::join!(connect_reply(None, &request), peer);
+        let [high, low] = source.port().to_be_bytes();
+        assert_eq!(reply, [5, 0, 5, 0, 0, 1, 127, 0, 0, 1, high, low]);
     })
     .await
     .unwrap();
@@ -69,51 +95,26 @@ async fn no_auth_upstream_connector_preserves_bound_address_and_buffered_payload
     timeout(Duration::from_secs(5), async {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
-        let server = Destination::new(Host::Ip(address.ip()), address.port()).unwrap();
-        let target = Destination::parse_endpoint("localhost:443").unwrap();
+        let mut request = b"\x05\x01\x00\x03\x09localhost".to_vec();
+        request.extend(address.port().to_be_bytes());
+        let mut response = vec![5, 0, 0, 4];
+        response.extend("2001:db8::42".parse::<std::net::Ipv6Addr>().unwrap().octets());
+        response.extend(8080u16.to_be_bytes());
+        response.extend(b"hello");
         let peer = async {
             let (mut stream, _) = listener.accept().await.unwrap();
             let mut greeting = [0; 3];
             stream.read_exact(&mut greeting).await.unwrap();
             assert_eq!(greeting, [5, 1, 0]);
             stream.write_all(&[5, 0]).await.unwrap();
-            let expected = b"\x05\x01\x00\x03\x09localhost\x01\xbb";
-            let mut request = vec![0; expected.len()];
-            stream.read_exact(&mut request).await.unwrap();
-            assert_eq!(request, expected);
-            let bound = "2001:db8::42".parse::<std::net::Ipv6Addr>().unwrap();
-            let mut response = vec![5, 0, 0, 4];
-            response.extend(bound.octets());
-            response.extend(8080u16.to_be_bytes());
-            response.extend(b"hello");
+            let mut received = vec![0; request.len()];
+            stream.read_exact(&mut received).await.unwrap();
+            assert_eq!(received, request);
             stream.write_all(&response).await.unwrap();
             stream.shutdown().await.unwrap();
         };
-        let route = outbound::SelectedRoute::Upstream { server, auth: None };
-        let service = tcp::TokioService::start(
-            &IoOptimizeConfig {
-                enabled: false,
-                buffer_size: 16 * 1024,
-                rio: None,
-            },
-            1,
-        )
-        .await
-        .unwrap();
-        let session = service.session();
-        let (connected, ()) = tokio::join!(outbound::connect(&target, &route, session.connector()), peer);
-        let connected = connected.unwrap();
-        assert_eq!(
-            connected.bound,
-            Some("[2001:db8::42]:8080".parse::<SocketAddr>().unwrap().into())
-        );
-        let mut stream = connected.stream;
-        assert_eq!(stream.peer_addr().unwrap(), address);
-        let mut data = Vec::new();
-        stream.read_to_end(&mut data).await.unwrap();
-        assert_eq!(data, b"hello");
-        drop(stream);
-        service.shutdown().await.unwrap();
+        let (reply, ()) = tokio::join!(connect_reply(Some(address), &request), peer);
+        assert_eq!(reply, [b"\x05\x00".as_slice(), &response].concat());
     })
     .await
     .unwrap();
@@ -217,6 +218,7 @@ async fn terminal_replies_are_complete_before_control_eof() {
             };
             // Pipeline the request and leave the client write side open until the server closes.
             client.write_all(&packet).await.unwrap();
+            let tcp = service.session(&stream);
             serve(
                 stream,
                 context,
@@ -224,7 +226,7 @@ async fn terminal_replies_are_complete_before_control_eof() {
                 audit.clone(),
                 stop.clone(),
                 Arc::new(Semaphore::new(0)),
-                service.session(),
+                tcp,
             )
             .await;
             let mut received = Vec::new();
@@ -300,6 +302,7 @@ async fn check_mapped_connect<S: Service>(
         generation: config.generation,
         client: peer,
     };
+    let tcp = service.session(&stream);
     let task = tokio::spawn(serve(
         stream,
         context,
@@ -307,7 +310,7 @@ async fn check_mapped_connect<S: Service>(
         audit.clone(),
         stop,
         Arc::new(Semaphore::new(1)),
-        service.session(),
+        tcp,
     ));
     let exchange = async {
         let (mut peer, _) = target.accept().await.unwrap();
@@ -376,6 +379,7 @@ async fn check_audit_failure<S: Service>() {
         let udp_slots = Arc::new(Semaphore::new(
             config.static_config.limits.max_udp_associations as usize,
         ));
+        let tcp = service.session(&stream);
         let existing = tokio::spawn(serve(
             stream,
             context,
@@ -383,7 +387,7 @@ async fn check_audit_failure<S: Service>() {
             session_audit,
             stop.clone(),
             udp_slots.clone(),
-            service.session(),
+            tcp,
         ));
         assert_eq!(request(&mut client, target_address).await, 0);
         let (mut upstream, _) = target.accept().await.unwrap();
@@ -412,15 +416,8 @@ async fn check_audit_failure<S: Service>() {
             client: peer,
         };
         let session_audit = audit.for_session(config.static_config.logging.access.enabled);
-        let rejected = tokio::spawn(serve(
-            stream,
-            context,
-            config,
-            session_audit,
-            stop,
-            udp_slots,
-            service.session(),
-        ));
+        let tcp = service.session(&stream);
+        let rejected = tokio::spawn(serve(stream, context, config, session_audit, stop, udp_slots, tcp));
         assert_eq!(request(&mut rejected_client, target_address).await, 1);
         rejected.await.unwrap();
         assert!(timeout(Duration::from_millis(100), target.accept()).await.is_err());
@@ -486,6 +483,7 @@ async fn check_relay_termination<S: Service>(config: Arc<agent_netd::config::run
                 tokio::join!(TcpStream::connect(listener.local_addr().unwrap()), listener.accept(),);
             let mut client = client.unwrap();
             let (stream, peer) = accepted.unwrap();
+            let tcp = service.session(&stream);
             let task = tokio::spawn(
                 serve(
                     stream,
@@ -498,7 +496,7 @@ async fn check_relay_termination<S: Service>(config: Arc<agent_netd::config::run
                     audit.clone(),
                     stop.clone(),
                     Arc::new(Semaphore::new(1)),
-                    service.session(),
+                    tcp,
                 )
                 .with_subscriber(subscriber.clone()),
             );
@@ -595,6 +593,7 @@ async fn rio_session_shutdown_drains_before_final_audit() {
         );
         let mut client = client.unwrap();
         let (stream, peer) = accepted.unwrap();
+        let tcp = service.session(&stream);
         let session = serve(
             stream,
             SessionContext {
@@ -606,7 +605,7 @@ async fn rio_session_shutdown_drains_before_final_audit() {
             audit.clone(),
             stop.clone(),
             Arc::new(Semaphore::new(1)),
-            service.session(),
+            tcp,
         );
         tokio::pin!(session);
         let exchange = async {

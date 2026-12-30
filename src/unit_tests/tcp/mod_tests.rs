@@ -3,7 +3,7 @@ use crate::unit_test_kit::support::{expect_protocol_bytes, io_config};
 #[cfg(windows)]
 use super::RioService;
 use super::{
-    Connector, IoOptimizeConfig, Listener, ProtocolRead, ProtocolWrite, Service, Session, SocketAddr, Stream,
+    Connector, IoOptimizeConfig, Listener, ProtocolRead, ProtocolWrite, Service, SocketAddr, Stream, TokioConnector,
     TokioService,
 };
 
@@ -72,11 +72,8 @@ async fn tcp_backends_reject_invalid_settings() {
 
 #[tokio::test]
 async fn tcp_creation_preserves_connection_and_stream_semantics() {
-    async fn check<S: Service>(optimize: bool) {
-        let service = service::<S>(optimize).await;
+    async fn check<S: Service>(service: &S, connector: impl Connector<Stream = S::Stream>) {
         let mut listener = service.bind("127.0.0.1:0".parse().unwrap()).await.unwrap();
-        let session = service.session();
-        let connector = session.connector();
         let address = listener.local_addr().unwrap();
         let candidates = ["127.0.0.1:0".parse().unwrap(), address];
         let (client, peer) = tokio::join!(connector.connect(&candidates[..]), listener.accept());
@@ -90,20 +87,25 @@ async fn tcp_creation_preserves_connection_and_stream_semantics() {
         peer.send_segments(&mut [IoSlice::new(b"reply")]).await.unwrap();
         drop(peer);
         expect_protocol_bytes(&mut client, b"reply").await;
-        client.receive(1, |bytes| assert!(bytes.is_empty())).await.unwrap();
+        assert_eq!(
+            client.receive_byte().await.unwrap_err().kind(),
+            io::ErrorKind::UnexpectedEof
+        );
         drop(client);
 
         let (client, peer) = tokio::join!(connector.connect(("localhost", address.port())), listener.accept());
         assert_eq!(client.unwrap().local_addr().unwrap(), peer.unwrap().1);
-        drop(listener);
-        service.shutdown().await.unwrap();
     }
     timeout(Duration::from_secs(20), async {
-        check::<TokioService>(false).await;
+        check(&service::<TokioService>(false).await, TokioConnector).await;
         #[cfg(not(windows))]
-        check::<TokioService>(true).await;
+        check(&service::<TokioService>(true).await, TokioConnector).await;
         #[cfg(windows)]
-        check::<RioService>(true).await;
+        {
+            let service = service::<RioService>(true).await;
+            check(&service, service.standalone_connector()).await;
+            service.shutdown().await.unwrap();
+        }
     })
     .await
     .unwrap();
@@ -111,19 +113,18 @@ async fn tcp_creation_preserves_connection_and_stream_semantics() {
 
 #[tokio::test]
 async fn connect_rejects_empty_address_candidates() {
-    async fn check<S: Service>(optimize: bool) {
-        let service = service::<S>(optimize).await;
-        let session = service.session();
-        let error = session.connector().connect(&[] as &[SocketAddr]).await.unwrap_err();
+    async fn check(connector: impl Connector) {
+        let error = connector.connect(&[] as &[SocketAddr]).await.unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
-        service.shutdown().await.unwrap();
     }
     timeout(Duration::from_secs(20), async {
-        check::<TokioService>(false).await;
-        #[cfg(not(windows))]
-        check::<TokioService>(true).await;
+        check(TokioConnector).await;
         #[cfg(windows)]
-        check::<RioService>(true).await;
+        {
+            let service = service::<RioService>(true).await;
+            check(service.standalone_connector()).await;
+            service.shutdown().await.unwrap();
+        }
     })
     .await
     .unwrap();
@@ -131,12 +132,9 @@ async fn connect_rejects_empty_address_candidates() {
 
 #[tokio::test]
 async fn connect_fails_when_all_candidates_are_unreachable() {
-    async fn check<S: Service>(optimize: bool, candidates: &[SocketAddr]) {
-        let service = service::<S>(optimize).await;
-        let session = service.session();
-        let error = session.connector().connect(candidates).await.unwrap_err();
+    async fn check(connector: impl Connector, candidates: &[SocketAddr]) {
+        let error = connector.connect(candidates).await.unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::ConnectionRefused);
-        service.shutdown().await.unwrap();
     }
     timeout(Duration::from_secs(20), async {
         // Reserve the client ports with established connections. On macOS, bound-only sockets silently drop SYNs.
@@ -148,11 +146,13 @@ async fn connect_fails_when_all_candidates_are_unreachable() {
         };
         let pairs = [connect_pair().await, connect_pair().await];
         let candidates = pairs.each_ref().map(|(client, _)| client.local_addr().unwrap());
-        check::<TokioService>(false, &candidates).await;
-        #[cfg(not(windows))]
-        check::<TokioService>(true, &candidates).await;
+        check(TokioConnector, &candidates).await;
         #[cfg(windows)]
-        check::<RioService>(true, &candidates).await;
+        {
+            let service = service::<RioService>(true).await;
+            check(service.standalone_connector(), &candidates).await;
+            service.shutdown().await.unwrap();
+        }
     })
     .await
     .unwrap();
@@ -169,16 +169,11 @@ async fn read_and_write_preserve_data_and_eof_after_cancelled_accept() {
         let (mut stream, _) = accepted.unwrap();
         let send = async {
             stream.send_segments(&mut [IoSlice::new(b"request")]).await.unwrap();
-            let mut received = Vec::new();
-            while stream
-                .receive(3, |bytes| {
-                    received.extend_from_slice(bytes);
-                    !bytes.is_empty()
-                })
-                .await
-                .unwrap()
-            {}
-            assert_eq!(received, b"response");
+            expect_protocol_bytes(&mut stream, b"response").await;
+            assert_eq!(
+                stream.receive_byte().await.unwrap_err().kind(),
+                io::ErrorKind::UnexpectedEof
+            );
         };
         let peer = async {
             let mut data = [0; b"request".len()];
@@ -229,7 +224,11 @@ async fn segmented_protocol_io_preserves_data_and_eof_across_backends() {
             expect_protocol_bytes(&mut stream, b"tail").await;
             let error = stream.receive_byte().await.unwrap_err();
             assert_eq!(error.kind(), io::ErrorKind::UnexpectedEof);
-            stream.receive(4, |bytes| assert!(bytes.is_empty())).await.unwrap();
+            let error = stream
+                .receive_exact(4, |_| panic!("unexpected data"))
+                .await
+                .unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::UnexpectedEof);
         };
         let exchange_peer = async {
             let expected = [b"request".as_slice(), &payload].concat();

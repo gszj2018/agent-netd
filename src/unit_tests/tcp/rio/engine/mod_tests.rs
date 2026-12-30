@@ -98,7 +98,7 @@ async fn rio_transfers_after_protocol_io_and_preserves_half_close() {
         assert!(
             timeout(
                 Duration::from_millis(20),
-                downstream.receive(14, |_| panic!("unexpected data"))
+                downstream.receive_exact(14, |_| panic!("unexpected data"))
             )
             .await
             .is_err()
@@ -419,15 +419,7 @@ async fn protocol_fields_span_tiny_buffers_and_switch_to_ciphertext_slots() {
             let mut peer = peer.unwrap();
             let (mut stream, _) = accepted.unwrap();
             let scope = stream.scope();
-            let mut encoded = 0;
-            stream
-                .send_encoded(4, |bytes| {
-                    encoded += 1;
-                    bytes.copy_from_slice(b"head");
-                    Ok(bytes.len())
-                })
-                .await
-                .unwrap();
+            stream.send_segments(&mut [IoSlice::new(b"head")]).await.unwrap();
             stream
                 .send_segments(&mut [
                     IoSlice::new(b"a"),
@@ -437,7 +429,6 @@ async fn protocol_fields_span_tiny_buffers_and_switch_to_ciphertext_slots() {
                 ])
                 .await
                 .unwrap();
-            assert_eq!(encoded, 1);
             let mut message = [0; 10];
             peer.read_exact(&mut message).await.unwrap();
             assert_eq!(&message, b"headabcdef");
@@ -519,11 +510,14 @@ async fn tls_preparation_reserves_the_last_pair_and_drains_before_and_after_acti
             let scope = stream.scope();
             if eof {
                 peer.shutdown().await.unwrap();
-                stream.receive(1, |bytes| assert!(bytes.is_empty())).await.unwrap();
+                assert_eq!(
+                    stream.receive_byte().await.unwrap_err().kind(),
+                    io::ErrorKind::UnexpectedEof
+                );
             } else {
                 // Leave a larger read in progress, then consume only the protocol byte.
                 let mut cx = Context::from_waker(Waker::noop());
-                assert!(pin!(stream.receive(6, |_| ())).poll(&mut cx).is_pending());
+                assert!(pin!(stream.receive_exact(6, |_| ())).poll(&mut cx).is_pending());
                 peer.write_all(b"!\x01\x02\x03\x04\x05").await.unwrap();
                 assert_eq!(stream.receive_byte().await.unwrap(), b'!');
             }
@@ -717,7 +711,10 @@ async fn ordinary_io_reuses_fixed_buffers_across_different_operation_sizes() {
                 .unwrap();
             expect_protocol_bytes(&mut stream, first).await;
             expect_protocol_bytes(&mut stream, rest).await;
-            stream.receive(1, |bytes| assert!(bytes.is_empty())).await.unwrap();
+            assert_eq!(
+                stream.receive_byte().await.unwrap_err().kind(),
+                io::ErrorKind::UnexpectedEof
+            );
         };
         let exchange_peer = async {
             let mut bytes = Vec::new();
@@ -749,7 +746,7 @@ async fn ordinary_streams_share_queue_and_recover_scope_resources() {
             if index == 0 {
                 // Keep a pending receive while creating additional request queues.
                 assert!(
-                    timeout(Duration::from_millis(20), stream.receive(16, |_| ()))
+                    timeout(Duration::from_millis(20), stream.receive_exact(16, |_| ()))
                         .await
                         .is_err()
                 );
@@ -785,7 +782,7 @@ async fn ordinary_streams_share_queue_and_recover_scope_resources() {
         drop((stream, peer));
         for (stream, peer) in &mut pairs {
             assert!(
-                timeout(Duration::from_millis(20), stream.receive(16, |_| ()))
+                timeout(Duration::from_millis(20), stream.receive_exact(16, |_| ()))
                     .await
                     .is_err()
             );
@@ -793,7 +790,10 @@ async fn ordinary_streams_share_queue_and_recover_scope_resources() {
             expect_protocol_bytes(stream, b"res").await;
             peer.shutdown().await.unwrap();
             expect_protocol_bytes(stream, b"ponse").await;
-            stream.receive(1, |bytes| assert!(bytes.is_empty())).await.unwrap();
+            assert_eq!(
+                stream.receive_byte().await.unwrap_err().kind(),
+                io::ErrorKind::UnexpectedEof
+            );
             // EOF on read leaves the opposite direction usable, even with several RQs.
             let payload = vec![42; 2 * BUFFER_SIZE as usize + 3];
             let send = async {

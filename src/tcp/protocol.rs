@@ -21,15 +21,8 @@ pub(super) fn check_length(length: usize) -> io::Result<()> {
 }
 
 pub trait ProtocolRead: Send {
-    /// Decode at most `limit` bytes. An empty slice indicates EOF or a zero limit.
-    /// Pending must not consume input. Field lengths are bounded by the largest SOCKS5 command.
-    fn receive<T: Send>(
-        &mut self,
-        limit: usize,
-        decode: impl FnOnce(&[u8]) -> T + Send,
-    ) -> impl Future<Output = io::Result<T>> + Send;
-
     /// Decode once, only after the entire field arrives. Never request bytes beyond the field.
+    /// Lengths are bounded by the largest SOCKS5 command. Early EOF returns `UnexpectedEof`.
     fn receive_exact<T: Send>(
         &mut self,
         length: usize,
@@ -45,24 +38,6 @@ pub trait ProtocolRead: Send {
 /// Accepted bytes progress without another call. Success does not imply completion or delivery.
 /// Cancellation does not roll back an accepted prefix.
 pub trait ProtocolWrite: Send {
-    /// Encode exactly `length` bytes once, returning the initialized byte count.
-    /// A failed or incomplete encoding must not publish any part of the field.
-    fn send_encoded(
-        &mut self,
-        length: usize,
-        encode: impl FnOnce(&mut [u8]) -> io::Result<usize> + Send,
-    ) -> impl Future<Output = io::Result<()>> + Send;
-
     /// Advance the borrowed descriptors until all bytes have been accepted.
     fn send_segments(&mut self, segments: &mut [IoSlice<'_>]) -> impl Future<Output = io::Result<()>> + Send;
-}
-
-pub(super) fn encode_field(bytes: &mut [u8], encode: impl FnOnce(&mut [u8]) -> io::Result<usize>) -> io::Result<()> {
-    if encode(bytes)? != bytes.len() {
-        return Err(io::Error::new(
-            ErrorKind::InvalidData,
-            "incorrect protocol field length",
-        ));
-    }
-    Ok(())
 }

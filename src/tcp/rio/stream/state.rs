@@ -66,7 +66,7 @@ struct State {
 }
 
 impl State {
-    fn check_output(&self) -> io::Result<()> {
+    fn check_idle(&self) -> io::Result<()> {
         if let Some(error) = &self.failure {
             return Err(clone_error(error));
         }
@@ -76,11 +76,6 @@ impl State {
         if !matches!(self.write, WriteState::Idle) {
             return Err(io::ErrorKind::WouldBlock.into());
         }
-        Ok(())
-    }
-
-    fn check_idle(&self) -> io::Result<()> {
-        self.check_output()?;
         if self.tls.is_some() || matches!(self.read, ReadState::Requested(_) | ReadState::InFlight) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -207,22 +202,18 @@ impl IoState {
         .await
     }
 
-    pub(super) async fn receive<T>(
+    pub(super) async fn receive_exact<T>(
         &self,
         length: usize,
-        exact: bool,
         control: &Control,
         decode: impl FnOnce(&[u8]) -> T,
     ) -> io::Result<T> {
         protocol::check_length(length)?;
-        let Some(mut chunk) = poll_fn(|cx| self.poll_chunk(cx, length, control)).await? else {
-            return if exact && length != 0 {
-                Err(io::ErrorKind::UnexpectedEof.into())
-            } else {
-                Ok(decode(&[]))
-            };
-        };
-        if !exact || chunk.range.len() == length {
+        if length == 0 {
+            return Ok(decode(&[]));
+        }
+        let mut chunk = poll_fn(|cx| self.poll_chunk(cx, length, control)).await?;
+        if chunk.range.len() == length {
             return Ok(chunk.buffer.access(|bytes| decode(&bytes[chunk.range])));
         }
 
@@ -239,18 +230,13 @@ impl IoState {
             if filled == length {
                 return Ok(decode(&field[..length]));
             }
-            chunk = poll_fn(|cx| self.poll_chunk(cx, length - filled, control))
-                .await?
-                .ok_or(io::ErrorKind::UnexpectedEof)?;
+            chunk = poll_fn(|cx| self.poll_chunk(cx, length - filled, control)).await?;
         }
     }
 
     // Only the exclusive stream consumer can request another receive. It must
     // finish accessing this chunk synchronously before polling again.
-    fn poll_chunk(&self, cx: &mut Context<'_>, limit: usize, control: &Control) -> Poll<io::Result<Option<Chunk>>> {
-        if limit == 0 {
-            return Poll::Ready(Ok(None));
-        }
+    fn poll_chunk(&self, cx: &mut Context<'_>, limit: usize, control: &Control) -> Poll<io::Result<Chunk>> {
         let mut state = self.lock();
         match &mut state.read {
             ReadState::Ready { buffer, remaining } => {
@@ -263,9 +249,9 @@ impl IoState {
                 if Range::is_empty(remaining) {
                     state.read = ReadState::Idle;
                 }
-                return Poll::Ready(Ok(Some(chunk)));
+                return Poll::Ready(Ok(chunk));
             }
-            ReadState::Eof => return Poll::Ready(Ok(None)),
+            ReadState::Eof => return Poll::Ready(Err(io::ErrorKind::UnexpectedEof.into())),
             _ => {}
         }
         if let Some(error) = &state.failure {
@@ -328,47 +314,6 @@ impl IoState {
             return Poll::Pending;
         }
         Poll::Ready(Ok(()))
-    }
-
-    pub(super) async fn encode(
-        &self,
-        length: usize,
-        control: &Control,
-        encode: impl FnOnce(&mut [u8]) -> io::Result<usize>,
-    ) -> io::Result<()> {
-        protocol::check_length(length)?;
-        if length == 0 {
-            return protocol::encode_field(&mut [], encode);
-        }
-        let slot = poll_fn(|cx| {
-            let mut state = self.lock();
-            ready!(Self::poll_writable(&mut state, cx))?;
-            Poll::Ready(Ok::<_, io::Error>(state.write_buffer.as_ref().unwrap().clone()))
-        })
-        .await?;
-        if length > self.buffer_size as usize {
-            let mut field = [0; protocol::MAX_FIELD];
-            let bytes = &mut field[..length];
-            protocol::encode_field(bytes, encode)?;
-            return self.send_segments(&mut [IoSlice::new(bytes)], control).await;
-        }
-        // The exclusive stream borrow excludes other writers and shutdown. The
-        // worker can still close the connection while the encoder runs unlocked.
-        slot.access(|bytes| protocol::encode_field(&mut bytes[..length], encode))?;
-        self.submit(length, control)
-    }
-
-    fn submit(&self, length: usize, control: &Control) -> io::Result<()> {
-        assert!(
-            (1..=self.buffer_size as usize).contains(&length),
-            "invalid RIO protocol send length"
-        );
-        let mut state = self.lock();
-        state.check_output()?;
-        state.write = WriteState::Requested(length as u32);
-        drop(state);
-        control.wake();
-        Ok(())
     }
 
     pub(super) async fn send_segments(&self, mut segments: &mut [IoSlice<'_>], control: &Control) -> io::Result<()> {

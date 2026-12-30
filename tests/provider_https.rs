@@ -137,6 +137,7 @@ impl Fixture {
         let (client, accepted) = tokio::join!(TcpStream::connect(listener.local_addr().unwrap()), listener.accept());
         let (stream, peer) = accepted.unwrap();
         let stop = CancellationToken::new();
+        let tcp = service.session(&stream);
         let session = serve(
             stream,
             SessionContext {
@@ -148,7 +149,7 @@ impl Fixture {
             audit,
             stop.clone(),
             Arc::new(Semaphore::new(1)),
-            service.session(),
+            tcp,
         );
         let peers = async {
             let h2 = self.config.static_config.provider_tls.h2;

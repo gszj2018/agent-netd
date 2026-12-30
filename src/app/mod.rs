@@ -187,7 +187,10 @@ async fn run<S: Service>(
                         let config = coordinator.snapshot();
                         let context = SessionContext { session_id, generation: config.generation, client: peer };
                         let session_audit = audit.for_session(config.static_config.logging.access.enabled);
-                        sessions.spawn(socks5::serve(client, context, config, session_audit, force_stop.clone(), udp_slots.clone(), tcp_service.session()));
+                        let tcp = tcp_service.session(&client);
+                        sessions.spawn(socks5::serve(
+                            client, context, config, session_audit, force_stop.clone(), udp_slots.clone(), tcp,
+                        ));
                     }
                     Err(source) => match classify_accept_error(&source) {
                         AcceptErrorAction::Retry => continue,

@@ -159,7 +159,7 @@ async fn accept_connections<S: Service>(
             Ok((stream, _)) if sessions.len() >= MAX_CONNECTIONS as usize => stream.abort(),
             Ok((stream, _)) => {
                 sessions.spawn(connection(
-                    service.session(),
+                    service.session(&stream),
                     stream,
                     tls.clone(),
                     download.clone(),
@@ -179,7 +179,6 @@ async fn connection<S: Session>(
     download: Download,
     stop: CancellationToken,
 ) {
-    session.track_downstream(&stream);
     let tasks = Tasks::new();
     let http = serve_http::<S::Tls>(&mut stream, config, download, &tasks);
     if let Some(Err(message)) = stop.run_until_cancelled(http).await {
