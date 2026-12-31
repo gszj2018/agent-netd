@@ -1,4 +1,4 @@
-use std::{fs, net::SocketAddr, time::Duration};
+use std::{fs, io::ErrorKind, net::SocketAddr, time::Duration};
 
 use support::benchmark::Benchmark;
 use tokio::{
@@ -25,6 +25,14 @@ async fn check_stream(stream: &mut TcpStream) {
     stream.read_exact(&mut bytes).await.unwrap();
     for (index, word) in bytes.as_chunks::<4>().0.iter().enumerate() {
         assert_eq!(*word, ((index % 16384) as u32).to_le_bytes());
+    }
+}
+
+async fn shutdown_and_drain(stream: &mut TcpStream) {
+    stream.shutdown().await.unwrap();
+    // A duplex peer may reset the connection while draining its final writes.
+    if let Err(error) = tokio::io::copy(stream, &mut tokio::io::sink()).await {
+        assert_eq!(error.kind(), ErrorKind::ConnectionReset, "{error}");
     }
 }
 
@@ -97,15 +105,13 @@ async fn server_sessions() {
     let second_peer = second.local_addr().unwrap();
     check_stream(&mut second).await;
     second.write_all(&[0, 0, 0, 0, 1, 0, 0, 0, 2]).await.unwrap();
-    second.shutdown().await.unwrap();
-    tokio::io::copy(&mut second, &mut tokio::io::sink()).await.unwrap();
+    shutdown_and_drain(&mut second).await;
     wait_for_diagnostic(&mut server, &format!("Connection closed: {second_peer}")).await;
     wait_for_batch(&mut server, &[first_peer, second_peer]).await;
 
     // Continue the original session at offset five.
     stream.write_all(&[0, 0, 0, 2, 0, 0, 0]).await.unwrap();
-    stream.shutdown().await.unwrap();
-    tokio::io::copy(&mut stream, &mut tokio::io::sink()).await.unwrap();
+    shutdown_and_drain(&mut stream).await;
     wait_for_diagnostic(&mut server, &format!("Connection closed: {first_peer}")).await;
     assert!(server.child.try_wait().unwrap().is_none(), "{}", server.diagnostics());
 }
@@ -117,8 +123,7 @@ async fn direct_client() {
     let (mut stream, _) = listener.accept().await.unwrap();
     check_stream(&mut stream).await;
     stream.write_all(&[0, 0, 0, 0, 1, 0, 0]).await.unwrap();
-    stream.shutdown().await.unwrap();
-    tokio::io::copy(&mut stream, &mut tokio::io::sink()).await.unwrap();
+    shutdown_and_drain(&mut stream).await;
     assert!(client.wait().await.success(), "{}", client.diagnostics());
     let reports = fs::read_to_string(&client.stdout).unwrap();
     assert!(

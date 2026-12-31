@@ -6,7 +6,7 @@ use std::{
     num::NonZeroUsize,
     sync::{Arc, mpsc},
     thread,
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 use socket2::SockRef;
@@ -50,7 +50,8 @@ fn configure_stream(stream: &TcpStream) -> io::Result<()> {
     let socket = SockRef::from(stream);
     socket.set_tcp_nodelay(true)?;
     socket.set_recv_buffer_size(SOCKET_BUFFER_SIZE)?;
-    socket.set_send_buffer_size(SOCKET_BUFFER_SIZE)
+    socket.set_send_buffer_size(SOCKET_BUFFER_SIZE)?;
+    socket.set_linger(Some(Duration::from_secs(5)))
 }
 
 fn serve(address: SocketAddr, benchmark: Benchmark) -> io::Result<()> {
