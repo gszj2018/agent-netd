@@ -245,7 +245,7 @@ fn loads_referenced_credentials() {
         candidate.config().static_config.secrets_file.as_deref(),
         Some(fixture.root.join("credentials.yaml").as_path())
     );
-    let auth = candidate.config().upstream.auth.as_ref().unwrap();
+    let auth = candidate.config().upstream.as_ref().unwrap().auth.as_ref().unwrap();
     assert_eq!(auth.username, "fictional-user");
     assert_eq!(auth.password.expose_secret(), "fictional-password");
 }
@@ -318,7 +318,7 @@ fn ca_configuration_is_optional_with_required_paths() {
     let candidate = load_config(&fixture.main).unwrap();
     let config = candidate.config();
     assert!(config.static_config.provider_tls.ca.is_none());
-    assert!(config.static_config.provider_tls.authority.is_none());
+    assert!(config.static_config.provider_tls.resources.is_none());
     drop(candidate);
     let cert = fixture.root.join("certs/root.pem");
     let key = fixture.root.join("keys/root.key");
@@ -344,7 +344,7 @@ fn ca_configuration_is_optional_with_required_paths() {
     let ca = config.static_config.provider_tls.ca.as_ref().unwrap();
     assert_eq!(ca.cert_file, cert);
     assert_eq!(ca.key_file, key);
-    assert!(config.static_config.provider_tls.authority.is_none());
+    assert!(config.static_config.provider_tls.resources.is_none());
     assert!(!cert.parent().unwrap().exists());
     assert!(!key.parent().unwrap().exists());
 }
@@ -378,8 +378,14 @@ fn readonly_inputs_can_share_a_file() {
     let mut config = fixture.with_ca(fixture.config());
     config["provider_auth"]["upstream_ca_file"] = path_value(&cert);
     fixture.main(&config);
-    assert!(load_config(&fixture.main).is_ok());
+    let prepared = load_config(&fixture.main).unwrap().into_config().unwrap();
+    assert!(prepared.static_config.provider_tls.resources.is_some());
 
+    // An explicit trust root must still be validated without a signing CA.
+    config["provider_auth"].as_mapping_mut().unwrap().remove("ca");
+    fixture.main(&config);
+    let trust_only = load_config(&fixture.main).unwrap().into_config().unwrap();
+    assert!(trust_only.static_config.provider_tls.resources.is_none());
     let upstream = fixture.root.join("upstream.pem");
     config["provider_auth"]["upstream_ca_file"] = path_value(&upstream);
     fixture.main(&config);

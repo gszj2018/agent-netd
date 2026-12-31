@@ -23,7 +23,7 @@ acl:
 udp:
   enabled: false
 
-# Upstream proxy configuration. Set socks to enable it.
+# Optional upstream proxy. If configured, socks is required.
 # upstream:
 #   socks: "127.0.0.1:1081"
 #   # Reference to upstream authentication in the credentials file:

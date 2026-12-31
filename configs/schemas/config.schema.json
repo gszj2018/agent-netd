@@ -35,7 +35,7 @@
     },
     "secrets": {
       "description": "Private file required for credential references. Reload uses the same path.",
-      "type": ["object", "null"],
+      "type": "object",
       "additionalProperties": false,
       "required": ["file"],
       "properties": {
@@ -49,11 +49,11 @@
       "properties": {
         "h2": {
           "description": "Allow HTTP/2 and HTTP/1.1 on each side independently. Only true enables HTTP/2.",
-          "type": ["boolean", "null"]
+          "type": "boolean"
         },
         "ca": {
           "description": "Signing CA for downstream TLS. An existing CA is required to serve any configured targets.",
-          "type": ["object", "null"],
+          "type": "object",
           "additionalProperties": false,
           "required": ["cert_file", "key_file"],
           "properties": {
@@ -69,7 +69,7 @@
         },
         "upstream_ca_file": {
           "description": "Additional PEM trust anchors for upstream HTTPS servers only.",
-          "anyOf": [{ "$ref": "#/definitions/absolutePath" }, { "type": "null" }]
+          "allOf": [{ "$ref": "#/definitions/absolutePath" }]
         }
       }
     },
@@ -183,7 +183,7 @@
     "positiveUint32": { "type": "integer", "minimum": 1, "maximum": 4294967295 },
     "rio": {
       "description": "Supply all six fields if present. Required and range-checked only for active RIO on Windows.",
-      "type": ["object", "null"],
+      "type": "object",
       "additionalProperties": false,
       "required": ["queue_size", "max_buffers", "low_watermark", "depth", "batch_size", "completion_budget"],
       "properties": {

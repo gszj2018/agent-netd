@@ -49,7 +49,7 @@ async fn upstream_tls_requires_trusted_root_and_matching_hostname() {
         let client = upstream_config(vec![root.der().clone()]).unwrap();
         let (local, remote) = duplex(65536);
         let acceptor = TlsAcceptor::from(server.clone());
-        let connector = TlsConnector::from(client);
+        let connector = TlsConnector::from(Arc::new(client));
         let (server_result, client_result) = timeout(Duration::from_secs(5), async {
             tokio::join!(
                 acceptor.accept(remote),

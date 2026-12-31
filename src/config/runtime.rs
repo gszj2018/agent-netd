@@ -20,7 +20,7 @@ pub struct RuntimeConfig {
     pub static_config: Arc<StaticConfig>,
     pub acl: AccessPolicy,
     pub udp_enabled: bool,
-    pub upstream: UpstreamConfig,
+    pub upstream: Option<UpstreamConfig>,
     pub provider_auth: ProviderAuthConfig,
 }
 
@@ -37,7 +37,7 @@ pub struct StaticConfig {
 
 #[derive(Debug)]
 pub struct UpstreamConfig {
-    pub socks: Option<Destination>,
+    pub socks: Destination,
     pub auth: Option<Arc<UpstreamAuth>>,
     pub exclude: HostRules,
 }
@@ -47,8 +47,13 @@ pub struct ProviderTlsConfig {
     pub h2: bool,
     pub ca: Option<CaConfig>,
     pub upstream_ca_file: Option<PathBuf>,
-    pub authority: Option<Authority>,
-    pub upstream_client: Option<Arc<rustls::ClientConfig>>,
+    pub resources: Option<ProviderTlsResources>,
+}
+
+#[derive(Debug)]
+pub struct ProviderTlsResources {
+    pub authority: Authority,
+    pub upstream_client: rustls::ClientConfig,
 }
 
 #[derive(Debug)]

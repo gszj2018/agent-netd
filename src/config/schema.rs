@@ -83,8 +83,7 @@ pub(super) enum IoOptimization {
 pub(super) struct PolicyFile {
     pub(super) acl: Acl,
     pub(super) udp: Udp,
-    #[serde(default)]
-    pub(super) upstream: Upstream,
+    pub(super) upstream: Option<Upstream>,
     #[serde(default)]
     pub(super) provider_auth: ProviderAuth,
 }
@@ -136,10 +135,10 @@ pub(super) struct Udp {
     pub(super) enabled: bool,
 }
 
-#[derive(Default, Deserialize)]
+#[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Upstream {
-    pub(super) socks: Option<String>,
+    pub(super) socks: String,
     pub(super) auth: Option<String>,
     #[serde(default)]
     pub(super) exclude: Vec<ExcludeRule>,

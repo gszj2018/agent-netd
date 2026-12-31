@@ -41,22 +41,22 @@ impl SelectedRoute {
     }
 }
 
-fn upstream_for<'a>(config: &'a UpstreamConfig, host: &Host) -> Option<&'a Destination> {
-    config.socks.as_ref().filter(|_| !config.exclude.matches(host))
+fn upstream_for<'a>(config: Option<&'a UpstreamConfig>, host: &Host) -> Option<&'a UpstreamConfig> {
+    config.filter(|proxy| !proxy.exclude.matches(host))
 }
 
-pub(crate) fn udp_route(config: &UpstreamConfig, host: &Host) -> Route {
+pub(crate) fn udp_route(config: Option<&UpstreamConfig>, host: &Host) -> Route {
     match upstream_for(config, host) {
         Some(_) => Route::Upstream,
         None => Route::Direct,
     }
 }
 
-pub fn select_route(config: &UpstreamConfig, host: &Host) -> SelectedRoute {
+pub fn select_route(config: Option<&UpstreamConfig>, host: &Host) -> SelectedRoute {
     match upstream_for(config, host) {
-        Some(server) => SelectedRoute::Upstream {
-            server: server.clone(),
-            auth: config.auth.clone(),
+        Some(proxy) => SelectedRoute::Upstream {
+            server: proxy.socks.clone(),
+            auth: proxy.auth.clone(),
         },
         None => SelectedRoute::Direct,
     }

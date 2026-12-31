@@ -65,22 +65,18 @@ impl Service<Uri> for TargetConnector {
 
 pub(super) fn client(
     config: &StaticConfig,
+    tls: &rustls::ClientConfig,
     target: Destination,
     route: SelectedRoute,
     executor: SessionExecutor,
 ) -> HttpsClient {
-    let provider_tls = &config.provider_tls;
-    let tls = provider_tls
-        .upstream_client
-        .as_deref()
-        .expect("prepared Provider TLS configuration");
     // Share TLS resumption state, but construct a separate HTTP connection pool.
     let builder = HttpsConnectorBuilder::new()
         .with_tls_config(tls.clone())
         .https_only()
         .enable_http1();
     let target = TargetConnector { target, route };
-    let connector = if provider_tls.h2 {
+    let connector = if config.provider_tls.h2 {
         builder.enable_http2().wrap_connector(target)
     } else {
         builder.wrap_connector(target)

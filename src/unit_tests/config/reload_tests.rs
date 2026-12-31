@@ -37,6 +37,7 @@ async fn reload_transaction_and_busy_admission() {
     let original = load_config(&main_path).unwrap().into_config().unwrap();
     policy["acl"]["default"] = "allow".into();
     policy["udp"]["enabled"] = true.into();
+    policy["upstream"]["socks"] = "proxy.example.com:1081".into();
     policy["provider_auth"]["targets"]["api.example.com"] =
         yaml_serde::from_str("auth: {kind: bearer}\nmapping: {placeholder: demo}").unwrap();
     write(&policy_path, &yaml_serde::to_string(&policy).unwrap());
@@ -68,6 +69,8 @@ async fn reload_transaction_and_busy_admission() {
             assert!(!original.acl.decide(&Host::Domain(domain.clone())).allowed);
             assert!(second.acl.decide(&Host::Domain(domain.clone())).allowed);
             assert!(second.udp_enabled);
+            assert!(original.upstream.is_none());
+            assert!(second.upstream.is_some());
             assert!(Arc::ptr_eq(&original.static_config, &second.static_config));
             assert!(second.static_config.provider_tls.h2);
             let key = |snapshot: &RuntimeConfig| {
@@ -86,7 +89,14 @@ async fn reload_transaction_and_busy_admission() {
             assert_eq!(coordinator.request().await, Err(ReloadError::Failed));
             assert!(Arc::ptr_eq(&second, &coordinator.snapshot()));
             write(&secrets_path, &credentials("fixture-two"));
+            policy["upstream"].as_mapping_mut().unwrap().remove("socks");
+            write(&policy_path, &yaml_serde::to_string(&policy).unwrap());
+            assert_eq!(coordinator.request().await, Err(ReloadError::Failed));
+            assert!(Arc::ptr_eq(&second, &coordinator.snapshot()));
+            policy.as_mapping_mut().unwrap().remove("upstream");
+            write(&policy_path, &yaml_serde::to_string(&policy).unwrap());
             assert_eq!(coordinator.request().await, Ok(3));
+            assert!(coordinator.snapshot().upstream.is_none());
             assert_eq!(key(&second), "fixture-one");
             assert_eq!(key(&coordinator.snapshot()), "fixture-two");
             #[cfg(unix)]

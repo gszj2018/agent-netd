@@ -219,7 +219,7 @@ async fn dispatch(
         target.host = target.host.into_canonical();
         let acl = config.acl.decide(&target.host);
         let provider = matches!(&target.host, Host::Domain(name) if config.provider_auth.target(name).is_some());
-        let route = (acl.allowed && !provider).then(|| outbound::udp_route(&config.upstream, &target.host));
+        let route = (acl.allowed && !provider).then(|| outbound::udp_route(config.upstream.as_ref(), &target.host));
         let logged = shared
             .audit
             .record(
@@ -387,12 +387,11 @@ async fn run_upstream(
                 .await;
             continue;
         }
-        let server = config
+        let proxy = config
             .upstream
-            .socks
             .as_ref()
             .expect("upstream UDP datagram requires a configured endpoint");
-        let mut path = match outbound_udp::associate(server, config.upstream.auth.as_deref(), connector).await {
+        let mut path = match outbound_udp::associate(&proxy.socks, proxy.auth.as_deref(), connector).await {
             Ok(path) => path,
             Err(error) => {
                 match &error {

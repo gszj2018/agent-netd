@@ -32,7 +32,6 @@ fn empty_config_sections_use_acl_default() {
         if explicit {
             main["provider_auth"] = yaml_serde::from_str("{}").unwrap();
             policy["acl"]["rules"] = yaml_serde::from_str("[]").unwrap();
-            policy["upstream"] = yaml_serde::from_str("exclude: []").unwrap();
             policy["provider_auth"]["targets"] = yaml_serde::from_str("{}").unwrap();
         }
         for (default, allowed) in [("deny", false), ("allow", true)] {
@@ -43,9 +42,7 @@ fn empty_config_sections_use_acl_default() {
                 .unwrap();
             assert_eq!(config.acl.decide(&host).allowed, allowed);
             assert!(!config.udp_enabled);
-            assert!(config.upstream.socks.is_none());
-            assert!(config.upstream.auth.is_none());
-            assert!(!config.upstream.exclude.matches(&host));
+            assert!(config.upstream.is_none());
             assert!(!config.provider_auth.has_targets());
             assert!(!config.static_config.provider_tls.h2);
             assert!(config.static_config.provider_tls.ca.is_none());
@@ -171,8 +168,6 @@ fn rio_settings_are_required_and_validated_only_when_rio_is_active() {
         };
         main["optimize"]["io"]["rio"]["depth"] = 0.into();
         check(&main);
-        main["optimize"]["io"]["rio"] = Value::Null;
-        check(&main);
         main["optimize"]["io"].as_mapping_mut().unwrap().remove("rio");
         check(&main);
     }
@@ -182,6 +177,7 @@ fn rio_settings_are_required_and_validated_only_when_rio_is_active() {
 fn ordered_acl_and_exclusion_rules_are_compiled() {
     let mut sample = sample_policy();
     sample["acl"]["rules"] = yaml_serde::from_str("- { domain: api.example.com, action: allow }\n- { domain: .example.com, action: deny }\n- { cidr: '192.0.2.1', action: deny }\n- { cidr: '192.0.2.0/24', action: allow }\n- { cidr: '2001:db8::1', action: allow }").unwrap();
+    sample["upstream"]["socks"] = "proxy.example.com:1081".into();
     sample["upstream"]["exclude"] =
         yaml_serde::from_str("- { domain: api.example.com }\n- { cidr: '192.0.2.1' }\n- { cidr: '2001:db8::1' }")
             .unwrap();
@@ -200,7 +196,7 @@ fn ordered_acl_and_exclusion_rules_are_compiled() {
         (Host::Ip("2001:db8::2".parse().unwrap()), false, false),
     ] {
         assert_eq!(config.acl.decide(&host).allowed, allowed);
-        assert_eq!(config.upstream.exclude.matches(&host), excluded);
+        assert_eq!(config.upstream.as_ref().unwrap().exclude.matches(&host), excluded);
     }
 }
 
@@ -228,28 +224,30 @@ fn rejects_malformed_rule_entries() {
         "{ cidr: '2001:db8::1/129' }",
     ] {
         let mut invalid = sample.clone();
+        invalid["upstream"]["socks"] = "127.0.0.1:1081".into();
         invalid["upstream"]["exclude"] = Value::Sequence(vec![yaml_serde::from_str(rule).unwrap()]);
         assert!(compile_config(&main, &invalid, EMPTY_CREDENTIALS).is_err(), "{rule}");
     }
 }
 
 #[test]
-fn upstream_socks_endpoint_is_optional() {
+fn upstream_mapping_requires_a_server() {
     let main = sample_config();
     let sample = sample_policy();
-    let candidate = compile_config(&main, &sample, EMPTY_CREDENTIALS).unwrap();
-    assert!(candidate.config().upstream.socks.is_none());
+    for proxy in ["{}", "exclude: []", "auth: demo"] {
+        let mut policy = sample.clone();
+        policy["upstream"] = yaml_serde::from_str(proxy).unwrap();
+        let secrets = "upstream_auths: {demo: {username: user, password: fictional}}";
+        assert!(compile_config(&main, &policy, secrets).is_err(), "{proxy}");
+    }
     for endpoint in ["127.0.0.1:1081", "[::1]:1081", "proxy.example.com:1081"] {
         let mut policy = sample.clone();
         policy["upstream"]["socks"] = endpoint.into();
         let candidate = compile_config(&main, &policy, EMPTY_CREDENTIALS).unwrap();
-        let config = candidate.config();
-        assert_eq!(
-            config.upstream.socks,
-            Some(Destination::parse_endpoint(endpoint).unwrap())
-        );
-        assert!(config.upstream.auth.is_none());
-        assert!(!config.upstream.exclude.matches(&Host::Ip("127.0.0.1".parse().unwrap())));
+        let proxy = candidate.config().upstream.as_ref().unwrap();
+        assert_eq!(proxy.socks, Destination::parse_endpoint(endpoint).unwrap());
+        assert!(proxy.auth.is_none());
+        assert!(!proxy.exclude.matches(&Host::Ip("127.0.0.1".parse().unwrap())));
     }
 }
 
@@ -335,7 +333,6 @@ fn references_and_target_normalization() {
     assert!(compile_config(&with_ca, &wildcard, credentials).is_err());
     let mut wrong_upstream = sample;
     wrong_upstream["upstream"]["auth"] = "demo".into();
-    assert!(compile_config(&main, &wrong_upstream, credentials).is_err());
     wrong_upstream["upstream"]["socks"] = "proxy.example.com:1081".into();
     assert!(compile_config(&main, &wrong_upstream, credentials).is_err());
 }

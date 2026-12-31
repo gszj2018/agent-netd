@@ -18,7 +18,7 @@ pub(crate) mod session;
 #[path = "../unit_tests/provider_auth/mod_tests.rs"]
 mod tests;
 
-pub(crate) fn upstream_config(roots: Vec<CertificateDer<'static>>) -> Result<Arc<ClientConfig>> {
+pub(crate) fn upstream_config(roots: Vec<CertificateDer<'static>>) -> Result<ClientConfig> {
     // Validate administrator-supplied certificates consistently before handing
     // them to the platform-specific verifier.
     let mut root_store = RootCertStore::empty();
@@ -36,5 +36,5 @@ pub(crate) fn upstream_config(roots: Vec<CertificateDer<'static>>) -> Result<Arc
         .dangerous()
         .with_custom_certificate_verifier(Arc::new(verifier))
         .with_no_client_auth();
-    Ok(Arc::new(config))
+    Ok(config)
 }

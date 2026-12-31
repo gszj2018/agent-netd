@@ -12,8 +12,8 @@ use crate::{
 use self::{
     files::mode::Protection,
     runtime::{
-        ProviderAuth, ProviderAuthConfig, ProviderTarget, ProviderTlsConfig, RuntimeConfig, StaticConfig,
-        UpstreamConfig,
+        ProviderAuth, ProviderAuthConfig, ProviderTarget, ProviderTlsConfig, ProviderTlsResources, RuntimeConfig,
+        StaticConfig, UpstreamConfig,
     },
     schema::{ConfigFile, PolicyFile},
     secrets::{ApiKey, Credentials},
@@ -55,7 +55,7 @@ impl ConfigCandidate {
 
     /// Require the TLS resources needed by the policy before sharing a runnable snapshot.
     pub fn into_config(self) -> Result<Arc<RuntimeConfig>> {
-        if self.config.provider_auth.has_targets() && self.config.static_config.provider_tls.authority.is_none() {
+        if self.config.provider_auth.has_targets() && self.config.static_config.provider_tls.resources.is_none() {
             return Err(Error::Config(
                 "provider credential injection requires an existing CA; run agent-netd ca --config PATH first",
             ));
@@ -88,30 +88,40 @@ pub fn load_config(path: &Path) -> Result<ConfigCandidate> {
     raw.check_paths()?;
     let (policy, credentials) = read_policy_files(&raw.policy.file, raw.secrets.as_ref().map(|r| r.file.as_path()))?;
     let mut static_config = build_static_config(raw)?;
-    let tls = &mut static_config.provider_tls;
-    if let Some(paths) = &tls.ca {
+    static_config.provider_tls.resources = load_provider_tls(&static_config.provider_tls)?;
+    build_candidate(Arc::new(static_config), policy, credentials, 1)
+}
+
+fn load_provider_tls(tls: &ProviderTlsConfig) -> Result<Option<ProviderTlsResources>> {
+    let authority = if let Some(paths) = &tls.ca {
         let cert = files::open_optional(FileRole::CaCertificate, &paths.cert_file, Protection::Trusted)?;
         let key = files::open_optional(FileRole::CaPrivateKey, &paths.key_file, Protection::Private)?;
         match (cert, key) {
-            (None, None) => {}
+            (None, None) => None,
             (Some(mut cert), Some(mut key)) => {
                 let cert = files::read_text(&mut cert, MAX_CONFIG_BYTES)?;
                 let key = files::read_sensitive_text(&mut key, MAX_CONFIG_BYTES)?;
-                tls.authority = Some(ca::Authority::load(cert.as_bytes(), key.as_bytes(), tls.h2)?);
+                Some(ca::Authority::load(cert.as_bytes(), key.as_bytes(), tls.h2)?)
             }
             _ => return Err(Error::Config("incomplete CA certificate/key pair")),
         }
-    }
-    if tls.authority.is_some() || tls.upstream_ca_file.is_some() {
-        let roots = if let Some(path) = &tls.upstream_ca_file {
+    } else {
+        None
+    };
+    let roots = match &tls.upstream_ca_file {
+        Some(path) => {
             let mut file = files::open_required(FileRole::UpstreamCa, path, Protection::Trusted)?;
             ca::certificates(files::read_text(&mut file, MAX_CONFIG_BYTES)?.as_bytes())?
-        } else {
-            Vec::new()
-        };
-        tls.upstream_client = Some(provider_auth::upstream_config(roots)?);
-    }
-    build_candidate(Arc::new(static_config), policy, credentials, 1)
+        }
+        None if authority.is_none() => return Ok(None),
+        None => Vec::new(),
+    };
+    // Validate explicit trust material even without a signing CA.
+    let upstream_client = provider_auth::upstream_config(roots)?;
+    Ok(authority.map(|authority| ProviderTlsResources {
+        authority,
+        upstream_client,
+    }))
 }
 
 fn read_policy_files(policy_path: &Path, secrets_path: Option<&Path>) -> Result<(PolicyFile, Credentials)> {
@@ -182,8 +192,7 @@ fn build_static_config(raw: ConfigFile) -> Result<StaticConfig> {
             h2: raw.provider_auth.h2.unwrap_or(false),
             ca: raw.provider_auth.ca,
             upstream_ca_file: raw.provider_auth.upstream_ca_file,
-            authority: None,
-            upstream_client: None,
+            resources: None,
         },
         logging: raw.logging,
         limits: raw.limits,
@@ -211,35 +220,29 @@ fn build_candidate(
             .map(schema::AclRule::compile)
             .collect::<Result<_>>()?,
     );
-    let socks = policy
-        .upstream
-        .socks
-        .as_deref()
-        .map(Destination::parse_endpoint)
-        .transpose()?;
-    let auth = policy
-        .upstream
-        .auth
-        .as_ref()
-        .map(|name| {
-            credentials
+    let upstream = if let Some(proxy) = policy.upstream {
+        let socks = Destination::parse_endpoint(&proxy.socks)?;
+        let auth = if let Some(name) = proxy.auth {
+            let auth = credentials
                 .upstream_auths
-                .remove(name)
-                .ok_or(Error::Config("unknown upstream auth reference"))
+                .remove(&name)
+                .ok_or(Error::Config("unknown upstream auth reference"))?;
+            Some(Arc::new(auth))
+        } else {
+            None
+        };
+        let rules = proxy
+            .exclude
+            .into_iter()
+            .map(schema::ExcludeRule::compile)
+            .collect::<Result<_>>()?;
+        Some(UpstreamConfig {
+            socks,
+            auth,
+            exclude: HostRules::new(rules),
         })
-        .transpose()?
-        .map(Arc::new);
-    let upstream = UpstreamConfig {
-        socks,
-        auth,
-        exclude: HostRules::new(
-            policy
-                .upstream
-                .exclude
-                .into_iter()
-                .map(schema::ExcludeRule::compile)
-                .collect::<Result<_>>()?,
-        ),
+    } else {
+        None
     };
     let keys: HashMap<_, _> = credentials
         .api_keys

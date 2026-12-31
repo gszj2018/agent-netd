@@ -30,7 +30,6 @@ mod support;
 async fn connect_reply(upstream: Option<SocketAddr>, request: &[u8]) -> Vec<u8> {
     let mut policy = sample_policy();
     policy["acl"]["default"] = "allow".into();
-    policy["upstream"] = yaml_serde::Value::Mapping(Default::default());
     if let Some(address) = upstream {
         policy["upstream"]["socks"] = address.to_string().into();
     }

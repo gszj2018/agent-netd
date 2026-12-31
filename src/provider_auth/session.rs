@@ -58,6 +58,7 @@ struct State {
 impl ProviderSession {
     pub(crate) fn new(
         config: &StaticConfig,
+        upstream_client: &rustls::ClientConfig,
         provider: Arc<ProviderTarget>,
         target: Destination,
         route: SelectedRoute,
@@ -66,7 +67,7 @@ impl ProviderSession {
     ) -> Self {
         let tasks = Tasks::new();
         let route_kind = route.kind();
-        let client = connector::client(config, target.clone(), route, tasks.executor());
+        let client = connector::client(config, upstream_client, target.clone(), route, tasks.executor());
         let slots = Arc::new(Semaphore::new(config.limits.max_http_streams_per_connection as usize));
         let (sender, completed) = mpsc::unbounded_channel();
         Self {

@@ -136,7 +136,7 @@ impl<S: tcp::Session> Session<S> {
         });
         let route = acl
             .allowed
-            .then(|| outbound::select_route(&self.config.upstream, &target.host));
+            .then(|| outbound::select_route(self.config.upstream.as_ref(), &target.host));
         let logged = audit
             .record(
                 self.context,
@@ -159,11 +159,10 @@ impl<S: tcp::Session> Session<S> {
         }
 
         if let Some((domain, entry)) = provider {
-            let tls = &self.config.static_config.provider_tls;
-            let (Some(authority), Some(_)) = (&tls.authority, &tls.upstream_client) else {
+            let Some(tls) = &self.config.static_config.provider_tls.resources else {
                 return self.reject(&mut client, Reply::GeneralFailure, Outcome::TlsError).await;
             };
-            let server = match authority.server_config(domain).await {
+            let server = match tls.authority.server_config(domain).await {
                 Ok(server) => server,
                 Err(_) => return self.reject(&mut client, Reply::GeneralFailure, Outcome::TlsError).await,
             };
@@ -187,6 +186,7 @@ impl<S: tcp::Session> Session<S> {
             }
             let provider = self.provider.insert(ProviderSession::new(
                 &self.config.static_config,
+                &tls.upstream_client,
                 entry.clone(),
                 target,
                 route,
