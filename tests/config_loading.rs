@@ -418,7 +418,7 @@ fn empty_main_path_and_non_utf8_inputs_are_rejected_before_parsing() {
         FileRole::CaPrivateKey,
     ] {
         let fixture = Fixture::new();
-        let credentials = fixture.write("secrets.yaml", "{}", 0o600);
+        let credentials = fixture.write("secrets.yaml", "", 0o600);
         let mut config = fixture.with_secrets(fixture.config(), "secrets.yaml");
         let cert = fixture.root.join("ca.crt");
         let key = fixture.root.join("ca.key");

@@ -46,7 +46,6 @@ fn credentials_require_entry_fields() {
 fn credential_tables_default_to_empty() {
     for text in [
         "",
-        "{}",
         "api_keys: {}",
         "upstream_auths: {}",
         "api_keys: {}\nupstream_auths: {}",

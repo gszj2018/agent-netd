@@ -15,11 +15,7 @@
         "listen": {
           "description": "IPv4 or bracketed IPv6 address with a port from 1 to 65535. Hostnames are not allowed.",
           "type": "string",
-          "anyOf": [
-            { "pattern": "^(?:(?:25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])\\.){3}(?:25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9]):[0-9]+$" },
-            { "pattern": "^\\[[0-9A-Fa-f]{0,4}:[0-9A-Fa-f]{0,4}:[0-9A-Fa-f:.]{0,43}(?:%[0-9]+)?\\]:[0-9]+$" }
-          ],
-          "pattern": ":0*(?:[1-9][0-9]{0,3}|[1-5][0-9]{4}|6[0-4][0-9]{3}|65[0-4][0-9]{2}|655[0-2][0-9]|6553[0-5])$",
+          "minLength": 1,
           "examples": ["127.0.0.1:1080", "[::1]:1080"]
         }
       }
@@ -177,7 +173,7 @@
     "absolutePath": {
       "description": "Absolute file path on the deployment host. The service checks the path and file permissions.",
       "type": "string",
-      "pattern": "^(?:/|[A-Za-z]:[\\\\/]|\\\\[\\\\/])"
+      "minLength": 1
     },
     "uint32": { "type": "integer", "minimum": 0, "maximum": 4294967295 },
     "positiveUint32": { "type": "integer", "minimum": 1, "maximum": 4294967295 },

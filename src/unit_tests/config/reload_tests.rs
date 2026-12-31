@@ -85,7 +85,7 @@ async fn reload_transaction_and_busy_admission() {
                     .to_owned()
             };
             assert_eq!(key(&second), "fixture-one");
-            write(&secrets_path, "{}");
+            write(&secrets_path, "");
             assert_eq!(coordinator.request().await, Err(ReloadError::Failed));
             assert!(Arc::ptr_eq(&second, &coordinator.snapshot()));
             write(&secrets_path, &credentials("fixture-two"));
