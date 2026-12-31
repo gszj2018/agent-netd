@@ -11,6 +11,8 @@ fn udp_framing_round_trips_typed_destinations_and_payload() {
         let target = Destination::parse_endpoint(address).unwrap();
         for payload in [b"".as_slice(), b"\x00\xff\x01"] {
             let packet = encode(&target, payload, 65507).unwrap();
+            assert_eq!(encode(&target, payload, packet.len()).unwrap(), packet);
+            assert!(encode(&target, payload, packet.len() - 1).is_none());
             let (decoded, decoded_payload) = decode(&packet).unwrap();
             assert_eq!(decoded, target);
             assert_eq!(decoded_payload, payload);

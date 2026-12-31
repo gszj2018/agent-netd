@@ -4,7 +4,7 @@ use std::{io, net::Ipv4Addr};
 
 use crate::{
     destination::{Endpoint, Host},
-    tcp::{ProtocolRead, ProtocolWrite},
+    tcp::{ProtocolEncoder, ProtocolRead, ProtocolWrite},
 };
 
 use super::{

@@ -2,9 +2,9 @@
 
 use std::net::SocketAddr;
 
-use crate::destination::Destination;
+use crate::{destination::Destination, tcp::ProtocolEncoder};
 
-use super::address::{MAX_ADDRESS_LEN, decode_address, encode_address};
+use super::address::{address_len, decode_address, put_address};
 
 #[cfg(test)]
 #[path = "../unit_tests/socks5/udp_tests.rs"]
@@ -27,13 +27,13 @@ pub(crate) fn decode(packet: &[u8]) -> Option<(Destination, &[u8])> {
 }
 
 pub(crate) fn encode(target: &Destination, payload: &[u8], capacity: usize) -> Option<Vec<u8>> {
-    let mut header = [0; 3 + MAX_ADDRESS_LEN];
-    let length = 3 + encode_address(&target.host, target.port.get(), &mut header[3..]);
-    if payload.len() > capacity.saturating_sub(length) || length > capacity {
+    let length = 3 + address_len(&target.host) + payload.len();
+    if length > capacity {
         return None;
     }
-    let mut packet = Vec::with_capacity(length + payload.len());
-    packet.extend_from_slice(&header[..length]);
+    let mut packet = Vec::with_capacity(length);
+    packet.put_array([0, 0, 0]);
+    put_address(&mut packet, &target.host, target.port.get());
     packet.extend_from_slice(payload);
     Some(packet)
 }

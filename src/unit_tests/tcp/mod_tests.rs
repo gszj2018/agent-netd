@@ -3,8 +3,8 @@ use crate::unit_test_kit::support::{expect_protocol_bytes, io_config};
 #[cfg(windows)]
 use super::RioService;
 use super::{
-    Connector, IoOptimizeConfig, Listener, ProtocolRead, ProtocolWrite, Service, SocketAddr, Stream, TokioConnector,
-    TokioService,
+    Connector, IoOptimizeConfig, Listener, ProtocolEncoder, ProtocolRead, ProtocolWrite, Service, SocketAddr, Stream,
+    TokioConnector, TokioService,
 };
 
 use std::{io, time::Duration};

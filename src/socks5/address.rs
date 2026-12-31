@@ -7,7 +7,7 @@ use std::{
 
 use crate::{
     destination::{DomainName, Endpoint, Host},
-    tcp::{ProtocolEncoder, ProtocolRead, ProtocolWrite},
+    tcp::{ContiguousEncoder, ProtocolEncoder, ProtocolRead, ProtocolWrite},
 };
 
 pub(crate) const MAX_ADDRESS_LEN: usize = 259;
@@ -73,7 +73,7 @@ pub(crate) fn decode_address(bytes: &[u8]) -> Option<(Endpoint, usize)> {
     Some((decode_endpoint(atyp, length, bytes.get(start..end + 2)?)?, end + 2))
 }
 
-fn address_len(host: &Host) -> usize {
+pub(super) fn address_len(host: &Host) -> usize {
     let length = match host {
         Host::Ip(IpAddr::V4(_)) => 4,
         Host::Ip(IpAddr::V6(_)) => 16,
@@ -82,7 +82,7 @@ fn address_len(host: &Host) -> usize {
     1 + length + 2
 }
 
-fn put_address<'a>(out: &mut ProtocolEncoder<'_, 'a>, host: &'a Host, port: u16) {
+pub(super) fn put_address<'a>(out: &mut impl ProtocolEncoder<'a>, host: &'a Host, port: u16) {
     match host {
         Host::Ip(IpAddr::V4(ip)) => {
             out.put_u8(1);
@@ -118,6 +118,6 @@ pub(crate) fn write_addressed_message<'a>(
 /// Encode ATYP, address and port into a buffer of at least MAX_ADDRESS_LEN bytes.
 pub(crate) fn encode_address(host: &Host, port: u16, bytes: &mut [u8]) -> usize {
     let length = address_len(host);
-    ProtocolEncoder::contiguous(&mut bytes[..length], |out| put_address(out, host, port));
+    ContiguousEncoder::encode(&mut bytes[..length], |out| put_address(out, host, port));
     length
 }

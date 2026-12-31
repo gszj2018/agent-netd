@@ -14,7 +14,7 @@ use tokio::{
 
 use crate::{
     tcp::{
-        ProtocolWrite, Stream,
+        ProtocolEncoder, ProtocolWrite, Stream,
         rio::{resources::CompletionPort, tls::slots::RioBuffers},
         tls::unbuffered::TlsTransport,
     },

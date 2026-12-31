@@ -15,7 +15,7 @@ use crate::{
     audit::{AuditLog, SessionContext},
     config::{load_config, runtime::RuntimeConfig},
     socks5,
-    tcp::{ProtocolWrite, Session},
+    tcp::{ProtocolEncoder, ProtocolWrite, Session},
     unit_test_kit::support::{rio_settings, sample_config, sample_policy, write_config_file},
 };
 

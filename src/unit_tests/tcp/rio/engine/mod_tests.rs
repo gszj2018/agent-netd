@@ -15,7 +15,10 @@ use tokio::{
 
 use crate::{
     relay::is_connection_closed,
-    tcp::{ProtocolRead, ProtocolWrite, Stream, TransferError, protocol::MAX_MESSAGE, tls::unbuffered::TlsTransport},
+    tcp::{
+        ProtocolEncoder, ProtocolRead, ProtocolWrite, Stream, TransferError, protocol::MAX_MESSAGE,
+        tls::unbuffered::TlsTransport,
+    },
     unit_test_kit::support::{expect_protocol_bytes, rio_settings},
 };
 

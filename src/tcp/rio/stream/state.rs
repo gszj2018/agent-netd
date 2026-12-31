@@ -10,7 +10,7 @@ use std::{
 
 use tokio::sync::oneshot;
 
-use crate::tcp::{ProtocolEncoder, TransferError, protocol};
+use crate::tcp::{ContiguousEncoder, TransferError, protocol};
 
 use super::super::{
     clone_error,
@@ -276,18 +276,18 @@ impl IoState {
         Poll::Ready(Ok(slot.clone()))
     }
 
-    pub(super) async fn send_encoded<'data>(
+    pub(super) async fn send_encoded(
         &self,
         length: usize,
         control: &Control,
-        encode: impl FnOnce(&mut ProtocolEncoder<'_, 'data>),
+        encode: impl FnOnce(&mut ContiguousEncoder<'_>),
     ) -> io::Result<()> {
         protocol::check_message_length(length)?;
         if length == 0 {
             return Ok(());
         }
         let slot = poll_fn(|cx| self.poll_writable(cx)).await?;
-        slot.access(|bytes| ProtocolEncoder::contiguous(&mut bytes[..length], encode));
+        slot.access(|bytes| ContiguousEncoder::encode(&mut bytes[..length], encode));
 
         // The exclusive stream writer cannot race another write, but the worker may have closed the connection.
         let mut state = self.lock();

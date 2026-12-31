@@ -2,7 +2,7 @@
 
 use std::{fmt, io, net::SocketAddr, sync::Arc};
 
-use crate::tcp::{ProtocolEncoder, ProtocolRead, ProtocolWrite};
+use crate::tcp::{ContiguousEncoder, ProtocolRead, ProtocolWrite};
 
 use super::control::{Client, CloseRequest, Command, Lease, Pending, Scope};
 
@@ -109,10 +109,12 @@ impl ProtocolRead for RioStream {
 }
 
 impl ProtocolWrite for RioStream {
+    type Encoder<'buf, 'data> = ContiguousEncoder<'buf>;
+
     async fn send_encoded<'data>(
         &'data mut self,
         length: usize,
-        encode: impl FnOnce(&mut ProtocolEncoder<'_, 'data>) + Send,
+        encode: impl for<'buf> FnOnce(&mut Self::Encoder<'buf, 'data>) + Send,
     ) -> io::Result<()> {
         self.io.send_encoded(length, &self.lease.control, encode).await
     }

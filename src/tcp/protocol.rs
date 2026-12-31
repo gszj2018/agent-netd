@@ -44,85 +44,87 @@ pub(super) fn check_message_length(length: usize) -> io::Result<()> {
     Ok(())
 }
 
-/// Append-only encoder for one control message. Fixed fields occupy at most 22 bytes;
-/// up to two nonempty slices (such as username and password) may be borrowed.
-pub struct ProtocolEncoder<'buf, 'data> {
-    bytes: &'buf mut [u8],
-    // Without an insertion table, all fields go directly into the destination.
-    insertions: Option<&'buf mut [(usize, &'data [u8]); MAX_BORROWED]>,
-    fixed: usize,
-    borrowed: usize,
-    written: usize,
-}
-
-impl<'buf, 'data> ProtocolEncoder<'buf, 'data> {
-    pub(crate) fn contiguous(bytes: &'buf mut [u8], encode: impl FnOnce(&mut Self)) {
-        Self::encode(bytes.len(), bytes, None, encode);
-    }
-
-    pub(super) fn encode(
-        length: usize,
-        bytes: &'buf mut [u8],
-        insertions: Option<&'buf mut [(usize, &'data [u8]); MAX_BORROWED]>,
-        encode: impl FnOnce(&mut Self),
-    ) -> (usize, usize) {
-        let mut out = Self {
-            bytes,
-            insertions,
-            fixed: 0,
-            borrowed: 0,
-            written: 0,
-        };
-        encode(&mut out);
-        assert_eq!(out.written, length, "incorrect protocol message length");
-        (out.fixed, out.borrowed)
-    }
-
-    pub fn put_u8(&mut self, value: u8) {
+/// Append protocol fields in wire order. Only `put_slice` may borrow data after the call.
+pub trait ProtocolEncoder<'data> {
+    fn put_u8(&mut self, value: u8) {
         self.put_array([value]);
     }
 
-    pub fn put_u16(&mut self, value: u16) {
+    fn put_u16(&mut self, value: u16) {
         self.put_array(value.to_be_bytes());
     }
 
-    pub fn put_array<const N: usize>(&mut self, value: [u8; N]) {
-        assert!(N <= MAX_INLINE - self.fixed);
-        let start = if self.insertions.is_some() {
-            self.fixed
-        } else {
-            self.written
-        };
-        self.bytes[start..start + N].copy_from_slice(&value);
-        self.fixed += N;
-        self.written += N;
+    fn put_array<const N: usize>(&mut self, value: [u8; N]);
+    fn put_slice(&mut self, value: &'data [u8]);
+}
+
+impl ProtocolEncoder<'_> for Vec<u8> {
+    fn put_u8(&mut self, value: u8) {
+        self.push(value);
     }
 
-    pub fn put_slice(&mut self, value: &'data [u8]) {
-        if value.is_empty() {
-            return;
+    fn put_array<const N: usize>(&mut self, value: [u8; N]) {
+        self.extend_from_slice(&value);
+    }
+
+    fn put_slice(&mut self, value: &[u8]) {
+        self.extend_from_slice(value);
+    }
+}
+
+pub struct ContiguousEncoder<'buf> {
+    remaining: &'buf mut [u8],
+    fixed: usize,
+    borrowed: usize,
+}
+
+impl<'buf> ContiguousEncoder<'buf> {
+    pub(crate) fn encode(bytes: &'buf mut [u8], encode: impl FnOnce(&mut Self)) {
+        let mut out = Self {
+            remaining: bytes,
+            fixed: 0,
+            borrowed: 0,
+        };
+        encode(&mut out);
+        assert!(out.remaining.is_empty(), "incorrect protocol message length");
+    }
+
+    fn append(&mut self, value: &[u8]) {
+        let field = self
+            .remaining
+            .split_off_mut(..value.len())
+            .expect("protocol message too long");
+        field.copy_from_slice(value);
+    }
+}
+
+impl ProtocolEncoder<'_> for ContiguousEncoder<'_> {
+    fn put_array<const N: usize>(&mut self, value: [u8; N]) {
+        assert!(N <= MAX_INLINE - self.fixed);
+        self.append(&value);
+        self.fixed += N;
+    }
+
+    fn put_slice(&mut self, value: &[u8]) {
+        if !value.is_empty() {
+            assert!(self.borrowed < MAX_BORROWED);
+            self.append(value);
+            self.borrowed += 1;
         }
-        assert!(self.borrowed < MAX_BORROWED);
-        let end = self.written + value.len();
-        assert!(end <= MAX_MESSAGE);
-        if let Some(insertions) = &mut self.insertions {
-            insertions[self.borrowed] = (self.fixed, value);
-        } else {
-            self.bytes[self.written..end].copy_from_slice(value);
-        }
-        self.borrowed += 1;
-        self.written = end;
     }
 }
 
 /// Accepted bytes progress without another call. Success does not imply completion or delivery.
 /// Cancellation does not roll back an accepted prefix.
 pub trait ProtocolWrite: Send {
+    /// Control messages have at most 22 fixed bytes and two nonempty borrowed slices.
+    type Encoder<'buf, 'data>: ProtocolEncoder<'data>;
+
     /// Encode exactly `length` bytes once, then accept the entire message. Zero skips encoding;
     /// lengths above 513 are rejected before encoding. The destination never escapes the callback.
     fn send_encoded<'data>(
         &'data mut self,
         length: usize,
-        encode: impl FnOnce(&mut ProtocolEncoder<'_, 'data>) + Send,
+        encode: impl for<'buf> FnOnce(&mut Self::Encoder<'buf, 'data>) + Send,
     ) -> impl Future<Output = io::Result<()>> + Send;
 }

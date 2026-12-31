@@ -10,7 +10,10 @@ use std::{
     task::Wake,
 };
 
-use crate::tcp::rio::resources::{Api, CompletionPort, RegisteredBuffer};
+use crate::tcp::{
+    ProtocolEncoder,
+    rio::resources::{Api, CompletionPort, RegisteredBuffer},
+};
 
 fn control() -> Control {
     Control {

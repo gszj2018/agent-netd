@@ -109,38 +109,72 @@ async fn receive_exact<T>(
     Ok(decode(&field[..filled]))
 }
 
+pub struct VectoredEncoder<'data> {
+    inline: [u8; protocol::MAX_INLINE],
+    insertions: [(usize, &'data [u8]); protocol::MAX_BORROWED],
+    fixed: usize,
+    borrowed: usize,
+}
+
+impl VectoredEncoder<'_> {
+    // Borrow the fixed fields only after encoding, interleaving the original external slices.
+    fn segments<'a>(&'a self, length: usize, segments: &'a mut [IoSlice<'a>]) -> &'a mut [IoSlice<'a>] {
+        let mut count = 0;
+        let mut start = 0;
+        let mut remaining = length;
+        for &(offset, data) in &self.insertions[..self.borrowed] {
+            remaining = remaining.checked_sub(data.len()).expect("protocol message too long");
+            if start < offset {
+                segments[count] = IoSlice::new(&self.inline[start..offset]);
+                count += 1;
+            }
+            segments[count] = IoSlice::new(data);
+            count += 1;
+            start = offset;
+        }
+        assert_eq!(remaining, self.fixed, "incorrect protocol message length");
+        if start < self.fixed {
+            segments[count] = IoSlice::new(&self.inline[start..self.fixed]);
+            count += 1;
+        }
+        &mut segments[..count]
+    }
+}
+
+impl<'data> protocol::ProtocolEncoder<'data> for VectoredEncoder<'data> {
+    fn put_array<const N: usize>(&mut self, value: [u8; N]) {
+        self.inline[self.fixed..self.fixed + N].copy_from_slice(&value);
+        self.fixed += N;
+    }
+
+    fn put_slice(&mut self, value: &'data [u8]) {
+        if !value.is_empty() {
+            self.insertions[self.borrowed] = (self.fixed, value);
+            self.borrowed += 1;
+        }
+    }
+}
+
 async fn send_encoded<'data>(
     writer: &mut (impl AsyncWrite + Unpin),
     length: usize,
-    encode: impl FnOnce(&mut protocol::ProtocolEncoder<'_, 'data>),
+    encode: impl FnOnce(&mut VectoredEncoder<'data>),
 ) -> io::Result<()> {
     protocol::check_message_length(length)?;
     if length == 0 {
         return Ok(());
     }
 
-    let mut inline = [0; protocol::MAX_INLINE];
-    let mut insertions = [(0, &[][..]); protocol::MAX_BORROWED];
-    let (fixed, borrowed) = protocol::ProtocolEncoder::encode(length, &mut inline, Some(&mut insertions), encode);
+    let mut out = VectoredEncoder {
+        inline: [0; protocol::MAX_INLINE],
+        insertions: [(0, &[][..]); protocol::MAX_BORROWED],
+        fixed: 0,
+        borrowed: 0,
+    };
+    encode(&mut out);
 
-    // Borrow the fixed fields only after encoding, interleaving the original external slices.
     let mut segments = [IoSlice::new(&[]); 2 * protocol::MAX_BORROWED + 1];
-    let mut count = 0;
-    let mut start = 0;
-    for &(offset, data) in &insertions[..borrowed] {
-        if start < offset {
-            segments[count] = IoSlice::new(&inline[start..offset]);
-            count += 1;
-        }
-        segments[count] = IoSlice::new(data);
-        count += 1;
-        start = offset;
-    }
-    if start < fixed {
-        segments[count] = IoSlice::new(&inline[start..fixed]);
-        count += 1;
-    }
-    write_all_vectored(writer, &mut segments[..count]).await
+    write_all_vectored(writer, out.segments(length, &mut segments)).await
 }
 
 tokio_protocol!(TcpStream);

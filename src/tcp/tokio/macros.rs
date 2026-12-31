@@ -4,8 +4,8 @@ macro_rules! tokio_protocol {
         const _: () = {
             use ::std::io;
             use $crate::tcp::{
-                ProtocolEncoder, ProtocolRead, ProtocolWrite,
-                tokio::{receive_exact, send_encoded},
+                ProtocolRead, ProtocolWrite,
+                tokio::{VectoredEncoder, receive_exact, send_encoded},
             };
 
             impl ProtocolRead for $stream {
@@ -19,10 +19,12 @@ macro_rules! tokio_protocol {
             }
 
             impl ProtocolWrite for $stream {
+                type Encoder<'buf, 'data> = VectoredEncoder<'data>;
+
                 async fn send_encoded<'data>(
                     &'data mut self,
                     length: usize,
-                    encode: impl FnOnce(&mut ProtocolEncoder<'_, 'data>) + Send,
+                    encode: impl for<'buf> FnOnce(&mut Self::Encoder<'buf, 'data>) + Send,
                 ) -> io::Result<()> {
                     send_encoded(self, length, encode).await
                 }

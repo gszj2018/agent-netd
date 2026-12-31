@@ -11,7 +11,7 @@ use crate::{
         address::{AddressError, read_address, write_addressed_message},
         reply::Reply,
     },
-    tcp::{ProtocolRead, ProtocolWrite},
+    tcp::{ProtocolEncoder, ProtocolRead, ProtocolWrite},
 };
 
 use super::ConnectError;

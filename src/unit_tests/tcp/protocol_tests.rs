@@ -60,24 +60,36 @@ async fn errors_and_truncation_do_not_decode_a_partial_field() {
 
 #[tokio::test]
 async fn short_segment_writes_advance_across_empty_slices_and_retry_interruptions() {
+    fn fields<'a>(out: &mut impl ProtocolEncoder<'a>) {
+        out.put_slice(&[]);
+        out.put_u8(b'a');
+        out.put_slice(b"bc");
+        out.put_slice(&[]);
+        out.put_u16(0x6465);
+        out.put_slice(b"fg");
+        out.put_array(*b"hi");
+    }
+
+    let mut contiguous = [0; 9];
+    ContiguousEncoder::encode(&mut contiguous, fields);
+    assert_eq!(&contiguous, b"abcdefghi");
+    let mut packet = vec![0xff];
+    fields(&mut packet);
+    assert_eq!(&packet[1..], contiguous);
+    assert_eq!(packet[0], 0xff);
+
     let mut stream = ProtocolIo::new(b"", 3);
     stream.write_error = Some(ErrorKind::Interrupted);
     let mut calls = 0;
     stream
-        .send_encoded(9, |out| {
+        .send_encoded(contiguous.len(), |out| {
             calls += 1;
-            out.put_slice(&[]);
-            out.put_u8(b'a');
-            out.put_slice(b"bc");
-            out.put_slice(&[]);
-            out.put_u16(0x6465);
-            out.put_slice(b"fg");
-            out.put_array(*b"hi");
+            fields(out);
         })
         .await
         .unwrap();
     assert_eq!(calls, 1);
-    assert_eq!(stream.output, b"abcdefghi");
+    assert_eq!(stream.output, contiguous);
     let mut stalled = ProtocolIo::new(b"", 0);
     stalled.send_encoded(0, |_| panic!("unexpected encode")).await.unwrap();
     let error = stalled
