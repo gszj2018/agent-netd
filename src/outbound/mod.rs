@@ -52,7 +52,7 @@ pub(crate) fn udp_route(config: Option<&UpstreamConfig>, host: &Host) -> Route {
     }
 }
 
-pub fn select_route(config: Option<&UpstreamConfig>, host: &Host) -> SelectedRoute {
+pub(crate) fn select_route(config: Option<&UpstreamConfig>, host: &Host) -> SelectedRoute {
     match upstream_for(config, host) {
         Some(proxy) => SelectedRoute::Upstream {
             server: proxy.socks.clone(),

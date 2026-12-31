@@ -4,20 +4,56 @@ use std::{io, time::Duration};
 
 use tokio::time::{Instant, sleep_until};
 
+use crate::error::{Error, Result};
+
 #[cfg(test)]
 #[path = "../unit_tests/app/accept_tests.rs"]
 mod tests;
 
-pub(super) const ACCEPT_BACKOFF: Duration = Duration::from_secs(15);
+const ACCEPT_BACKOFF: Duration = Duration::from_secs(15);
+
+pub(super) enum AcceptSource {
+    Socks5,
+    Rpc,
+}
+
+impl AcceptSource {
+    pub(super) fn handle_error(self, source: io::Error, retry_at: &mut Option<Instant>) -> Result<()> {
+        match classify_accept_error(&source) {
+            AcceptErrorAction::Retry => *retry_at = None,
+            AcceptErrorAction::Backoff => {
+                *retry_at = Some(Instant::now() + ACCEPT_BACKOFF);
+                let name = match self {
+                    Self::Socks5 => "SOCKS5",
+                    Self::Rpc => "RPC",
+                };
+                tracing::warn!(
+                    kind = ?source.kind(),
+                    os_error = source.raw_os_error(),
+                    backoff_secs = ACCEPT_BACKOFF.as_secs(),
+                    "{name} accept failed; backing off"
+                );
+            }
+            AcceptErrorAction::Fatal => {
+                let operation = match self {
+                    Self::Socks5 => "accept SOCKS5 connection",
+                    Self::Rpc => "accept RPC connection",
+                };
+                return Err(Error::Service { operation, source });
+            }
+        }
+        Ok(())
+    }
+}
 
 #[derive(Debug, PartialEq, Eq)]
-pub(super) enum AcceptErrorAction {
+enum AcceptErrorAction {
     Retry,
     Backoff,
     Fatal,
 }
 
-pub(super) fn classify_accept_error(error: &io::Error) -> AcceptErrorAction {
+fn classify_accept_error(error: &io::Error) -> AcceptErrorAction {
     match error.kind() {
         io::ErrorKind::Interrupted | io::ErrorKind::ConnectionAborted => AcceptErrorAction::Retry,
         io::ErrorKind::OutOfMemory

@@ -22,6 +22,10 @@ fn classifies_accept_error_kinds() {
     for kind in [ErrorKind::InvalidInput, ErrorKind::Unsupported, ErrorKind::Other] {
         assert_eq!(classify_accept_error(&kind.into()), AcceptErrorAction::Fatal);
     }
+    for listener in [AcceptSource::Socks5, AcceptSource::Rpc] {
+        let result = listener.handle_error(ErrorKind::InvalidInput.into(), &mut None);
+        assert!(matches!(result, Err(Error::Service { source, .. }) if source.kind() == ErrorKind::InvalidInput));
+    }
 }
 
 #[cfg(unix)]
@@ -86,13 +90,50 @@ fn classifies_windows_accept_errors() {
 }
 
 #[tokio::test]
-async fn accept_backoff_wait_is_interruptible() {
-    let retry_at = Instant::now() + ACCEPT_BACKOFF;
-    tokio::select! {
-        biased;
-        () = wait_for_accept_retry(Some(retry_at)) => panic!("accept backoff finished early"),
-        () = std::future::ready(()) => {},
-    }
+async fn accept_backoff_allows_other_listener_and_shutdown() {
+    use tokio::net::{TcpListener, TcpStream};
+    use tokio_util::sync::CancellationToken;
+
+    timeout(Duration::from_secs(5), async {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        for (blocked, ready) in [
+            (AcceptSource::Socks5, AcceptSource::Rpc),
+            (AcceptSource::Rpc, AcceptSource::Socks5),
+        ] {
+            let mut retry_at = None;
+            let before = Instant::now();
+            blocked
+                .handle_error(io::ErrorKind::OutOfMemory.into(), &mut retry_at)
+                .unwrap();
+            let delay = Duration::from_secs(15);
+            assert!((before + delay..=Instant::now() + delay).contains(&retry_at.unwrap()));
+
+            let mut other_retry_at = Some(before);
+            ready
+                .handle_error(io::ErrorKind::Interrupted.into(), &mut other_retry_at)
+                .unwrap();
+            assert!(other_retry_at.is_none());
+            let client = TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
+            tokio::select! {
+                biased;
+                () = wait_for_accept_retry(retry_at) => panic!("accept backoff finished early"),
+                incoming = async {
+                    wait_for_accept_retry(other_retry_at).await;
+                    listener.accept().await
+                } => assert_eq!(incoming.unwrap().1, client.local_addr().unwrap()),
+            }
+
+            let stop = CancellationToken::new();
+            stop.cancel();
+            tokio::select! {
+                biased;
+                () = wait_for_accept_retry(retry_at) => panic!("backoff lost after another accept"),
+                () = stop.cancelled() => {},
+            }
+        }
+    })
+    .await
+    .unwrap();
 }
 
 #[tokio::test]

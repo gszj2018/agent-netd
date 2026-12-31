@@ -2,7 +2,7 @@
 
 use std::{io, sync::Arc};
 
-use tokio::{runtime, sync::Semaphore, task::JoinSet, time::Instant};
+use tokio::{runtime, sync::Semaphore, task::JoinSet};
 use tokio_util::sync::CancellationToken;
 
 use crate::{
@@ -17,7 +17,7 @@ use crate::{
     tcp::{self, Listener, Service, Stream},
 };
 
-use self::accept::{ACCEPT_BACKOFF, AcceptErrorAction, classify_accept_error, wait_for_accept_retry};
+use self::accept::{AcceptSource, wait_for_accept_retry};
 
 mod accept;
 
@@ -152,28 +152,25 @@ async fn run<S: Service>(
                 wait_for_accept_retry(rpc_retry_at).await;
                 rpc_listener.as_mut().unwrap().accept().await
             }, if rpc_listener.is_some() => {
-                rpc_retry_at = None;
                 match incoming {
                     Ok(stream) => {
+                        rpc_retry_at = None;
                         rpc_sessions.spawn(rpc::server::serve(stream, coordinator.clone(), force_stop.clone()));
                     }
-                    Err(source) => match classify_accept_error(&source) {
-                        AcceptErrorAction::Retry => continue,
-                        AcceptErrorAction::Backoff => {
-                            rpc_retry_at = Some(Instant::now() + ACCEPT_BACKOFF);
-                            tracing::warn!(kind = ?source.kind(), os_error = source.raw_os_error(), "RPC accept failed; backing off");
+                    Err(source) => {
+                        if let Err(error) = AcceptSource::Rpc.handle_error(source, &mut rpc_retry_at) {
+                            break Err(error);
                         }
-                        AcceptErrorAction::Fatal => break Err(Error::Service { operation: "accept RPC connection", source }),
-                    },
+                    }
                 }
             }
             incoming = async {
                 wait_for_accept_retry(accept_retry_at).await;
                 listener.accept().await
             } => {
-                accept_retry_at = None;
                 match incoming {
                     Ok((client, peer)) => {
+                        accept_retry_at = None;
                         if sessions.len() >= max_connections {
                             client.abort();
                             tracing::warn!("SOCKS5 connection limit reached");
@@ -195,14 +192,11 @@ async fn run<S: Service>(
                             client, context, config, session_audit, force_stop.clone(), udp_slots.clone(), tcp,
                         ));
                     }
-                    Err(source) => match classify_accept_error(&source) {
-                        AcceptErrorAction::Retry => continue,
-                        AcceptErrorAction::Backoff => {
-                            accept_retry_at = Some(Instant::now() + ACCEPT_BACKOFF);
-                            tracing::warn!(kind = ?source.kind(), os_error = source.raw_os_error(), backoff_secs = ACCEPT_BACKOFF.as_secs(), "SOCKS5 accept failed; backing off");
+                    Err(source) => {
+                        if let Err(error) = AcceptSource::Socks5.handle_error(source, &mut accept_retry_at) {
+                            break Err(error);
                         }
-                        AcceptErrorAction::Fatal => break Err(Error::Service { operation: "accept SOCKS5 connection", source }),
-                    },
+                    }
                 }
             }
         }

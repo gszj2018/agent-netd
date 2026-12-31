@@ -39,7 +39,7 @@ pub(crate) fn is_connection_closed(error: &io::Error) -> bool {
 /// # Panics
 ///
 /// Panics if `buffer_size` is zero.
-pub async fn transfer<A, B>(
+pub(crate) async fn transfer<A, B>(
     client: &mut A,
     target: &mut B,
     stats: &mut TransferStats,
