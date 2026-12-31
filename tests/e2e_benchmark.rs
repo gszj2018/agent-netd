@@ -28,6 +28,40 @@ async fn check_stream(stream: &mut TcpStream) {
     }
 }
 
+async fn wait_for_diagnostic(server: &mut Benchmark, expected: &str) {
+    while !server.diagnostics().contains(expected) {
+        assert!(server.child.try_wait().unwrap().is_none(), "{}", server.diagnostics());
+        sleep(Duration::from_millis(10)).await;
+    }
+}
+
+async fn wait_for_batch(server: &mut Benchmark, peers: &[SocketAddr]) {
+    let labels: Vec<_> = peers.iter().map(|peer| format!(" {peer}] ")).collect();
+    loop {
+        let reports = fs::read_to_string(&server.stdout).unwrap();
+        let lines: Vec<_> = reports.split_inclusive('\n').collect();
+        for batch in lines.split_inclusive(|line| line.starts_with("[TOTAL] ")) {
+            let Some((total, sessions)) = batch.split_last() else {
+                continue;
+            };
+            if total.starts_with("[TOTAL] ")
+                && total.ends_with('\n')
+                && labels
+                    .iter()
+                    .all(|label| sessions.iter().any(|row| row.contains(label)))
+            {
+                assert!(
+                    batch.iter().all(|row| row.contains("TX: ") && row.contains(" | RX: ")),
+                    "{reports}"
+                );
+                return;
+            }
+        }
+        assert!(server.child.try_wait().unwrap().is_none(), "{}", server.diagnostics());
+        sleep(Duration::from_millis(10)).await;
+    }
+}
+
 async fn server_sessions() {
     let mut server = Benchmark::start(&["bench-server", "--listen", "127.0.0.1:0", "--send", "257"]);
     let address = address(&mut server).await;
@@ -36,48 +70,44 @@ async fn server_sessions() {
     check_stream(&mut stream).await;
     // Stop reading to exercise reporting while the server's send direction is backpressured.
     stream.write_all(&[0, 0, 0, 0, 1]).await.unwrap();
-    while !fs::read_to_string(&server.stdout).unwrap().contains("MiB/s") {
-        assert!(server.child.try_wait().unwrap().is_none(), "{}", server.diagnostics());
-        sleep(Duration::from_millis(10)).await;
-    }
     let first_peer = stream.local_addr().unwrap();
+    wait_for_batch(&mut server, &[first_peer]).await;
 
-    // A second connection must make progress before the backpressured first connection closes.
-    let mut second = TcpStream::connect(address).await.unwrap();
-    let second_peer = second.local_addr().unwrap();
-    check_stream(&mut second).await;
-    second.write_all(&[0, 0, 0, 0, 1, 0, 0, 0, 2]).await.unwrap();
-    second.shutdown().await.unwrap();
-    tokio::io::copy(&mut second, &mut tokio::io::sink()).await.unwrap();
+    // The server must stop its sender on a mismatch without waiting for the peer to close or drain.
+    let mut corrupt = TcpStream::connect(address).await.unwrap();
+    check_stream(&mut corrupt).await;
+    let corrupt_peer = corrupt.local_addr().unwrap();
+    corrupt.write_all(&[0, 0, 0, 0, 2]).await.unwrap();
+    wait_for_diagnostic(
+        &mut server,
+        &format!("Connection failed: {corrupt_peer}: data mismatch at offset 4"),
+    )
+    .await;
+    drop(corrupt);
 
     let mut aborted = TcpStream::connect(address).await.unwrap();
     check_stream(&mut aborted).await;
     let aborted_peer = aborted.local_addr().unwrap();
     aborted.set_zero_linger().unwrap();
     drop(aborted);
-    let closed = format!("Connection closed: {aborted_peer}");
-    while !server.diagnostics().contains(&closed) {
-        assert!(server.child.try_wait().unwrap().is_none(), "{}", server.diagnostics());
-        sleep(Duration::from_millis(10)).await;
-    }
+    wait_for_diagnostic(&mut server, &format!("Connection closed: {aborted_peer}")).await;
 
-    // Continue at offset five after both EOF and reset on other connections.
+    // Accept a fresh session after both failures while the first is still backpressured.
+    let mut second = TcpStream::connect(address).await.unwrap();
+    let second_peer = second.local_addr().unwrap();
+    check_stream(&mut second).await;
+    second.write_all(&[0, 0, 0, 0, 1, 0, 0, 0, 2]).await.unwrap();
+    second.shutdown().await.unwrap();
+    tokio::io::copy(&mut second, &mut tokio::io::sink()).await.unwrap();
+    wait_for_diagnostic(&mut server, &format!("Connection closed: {second_peer}")).await;
+    wait_for_batch(&mut server, &[first_peer, second_peer]).await;
+
+    // Continue the original session at offset five.
     stream.write_all(&[0, 0, 0, 2, 0, 0, 0]).await.unwrap();
     stream.shutdown().await.unwrap();
     tokio::io::copy(&mut stream, &mut tokio::io::sink()).await.unwrap();
-    let reports = fs::read_to_string(&server.stdout).unwrap();
-    assert!(
-        reports.matches(&format!("[{first_peer}] RX:")).count() >= 2,
-        "{reports}"
-    );
-    assert!(reports.contains(&format!("[{second_peer}] RX:")), "{reports}");
-
-    // The same server must restart the pattern after a reset and still reject corrupt data.
-    let mut next = TcpStream::connect(address).await.unwrap();
-    check_stream(&mut next).await;
-    next.write_all(&[0, 0, 0, 0, 2]).await.unwrap();
-    assert_eq!(server.wait().await.code(), Some(1));
-    assert!(server.diagnostics().contains("data mismatch at offset 4"));
+    wait_for_diagnostic(&mut server, &format!("Connection closed: {first_peer}")).await;
+    assert!(server.child.try_wait().unwrap().is_none(), "{}", server.diagnostics());
 }
 
 async fn direct_client() {
@@ -90,7 +120,11 @@ async fn direct_client() {
     stream.shutdown().await.unwrap();
     tokio::io::copy(&mut stream, &mut tokio::io::sink()).await.unwrap();
     assert!(client.wait().await.success(), "{}", client.diagnostics());
-    assert!(fs::read_to_string(&client.stdout).unwrap().contains("Gbit/s"));
+    let reports = fs::read_to_string(&client.stdout).unwrap();
+    assert!(
+        reports.starts_with("TX: ") && reports.contains(" | RX: ") && reports.contains("Gbit/s"),
+        "{reports}"
+    );
 
     let mut client = Benchmark::start(&["bench-client", "--target", &address, "--send", "4099"]);
     let (mut stream, _) = listener.accept().await.unwrap();
@@ -130,7 +164,11 @@ async fn proxied_client() {
     stream.shutdown().await.unwrap();
     assert_eq!(stream.read(&mut [0]).await.unwrap(), 0);
     assert!(client.wait().await.success(), "{}", client.diagnostics());
-    assert!(fs::read_to_string(&client.stdout).unwrap().contains("RX:"));
+    let reports = fs::read_to_string(&client.stdout).unwrap();
+    assert!(
+        reports.starts_with("TX: 0.00 MiB/s") && reports.contains(" | RX: "),
+        "{reports}"
+    );
 }
 
 #[tokio::test]

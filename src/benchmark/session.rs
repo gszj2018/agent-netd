@@ -1,15 +1,14 @@
 use std::{
-    io::{self, Write},
-    net::SocketAddr,
+    io::{self, Read, Write},
+    net::{Shutdown, SocketAddr, TcpStream},
     num::NonZeroUsize,
-    sync::Arc,
-    time::Duration,
-};
-
-use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
-    net::TcpStream,
-    time::{self, Instant, MissedTickBehavior},
+    sync::{
+        Arc, OnceLock,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+        mpsc::{Receiver, RecvTimeoutError},
+    },
+    thread,
+    time::{Duration, Instant},
 };
 
 use super::pattern::Pattern;
@@ -19,7 +18,6 @@ use super::pattern::Pattern;
 mod tests;
 
 const RECEIVE_SIZE: usize = 1024 * 1024;
-const REPORT_INTERVAL: Duration = Duration::from_secs(1);
 
 #[derive(Clone)]
 pub(super) struct Benchmark {
@@ -35,88 +33,217 @@ impl Benchmark {
         }
     }
 
-    pub(super) async fn transfer(
-        &self,
-        mut stream: TcpStream,
-        peer: Option<SocketAddr>,
-        stop: impl Future<Output = io::Result<()>>,
-    ) -> io::Result<()> {
-        let mut buffer = vec![0; RECEIVE_SIZE];
-        let mut meter = Meter::new(peer);
-        let mut timer = time::interval_at(meter.start + REPORT_INTERVAL, REPORT_INTERVAL);
-        timer.set_missed_tick_behavior(MissedTickBehavior::Skip);
-        let (mut reader, mut writer) = stream.split();
-        let pattern = &self.pattern;
-        let send = async {
-            let Some(size) = self.send else {
-                return std::future::pending().await;
-            };
-            let mut offset = 0;
-            loop {
-                writer.write_all(pattern.block(offset, size.get())).await?;
-                offset += size.get() as u64;
+    pub(super) fn transfer(&self, stream: TcpStream, counters: &Counters) -> io::Result<()> {
+        let Some(size) = self.send else {
+            return self.receive(&stream, &counters.rx);
+        };
+
+        // Publish the original result before shutdown wakes the other direction with EOF or an error.
+        let result = OnceLock::new();
+        let finish = |outcome| {
+            if result.set(outcome).is_ok() {
+                let _ = stream.shutdown(Shutdown::Both);
             }
         };
-        // Keep partially written blocks alive across reads and reporting ticks.
-        tokio::pin!(send, stop);
+        thread::scope(|scope| {
+            thread::Builder::new().spawn_scoped(scope, || finish(self.send(&stream, size.get(), &counters.tx)))?;
+            finish(self.receive(&stream, &counters.rx));
+            Ok::<_, io::Error>(())
+        })?;
+        result.into_inner().expect("both directions finished")
+    }
+
+    fn receive(&self, mut stream: &TcpStream, rx: &AtomicU64) -> io::Result<()> {
+        let mut buffer = vec![0; RECEIVE_SIZE];
+        let mut offset = 0;
         loop {
-            tokio::select! {
-                result = &mut send => return result,
-                result = &mut stop => {
-                    result?;
-                    break;
-                }
-                _ = timer.tick() => meter.report(Instant::now(), io::stdout().lock())?,
-                result = reader.read(&mut buffer) => {
-                    let length = result?;
-                    if length == 0 {
-                        break;
+            let length = match stream.read(&mut buffer) {
+                Ok(0) => return Ok(()),
+                Ok(length) => length,
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                Err(error) => return Err(error),
+            };
+            self.pattern.verify(offset, &buffer[..length])?;
+            offset += length as u64;
+            rx.store(offset, Ordering::Relaxed);
+        }
+    }
+
+    fn send(&self, mut stream: &TcpStream, size: usize, tx: &AtomicU64) -> io::Result<()> {
+        let mut offset = 0;
+        loop {
+            let mut block = self.pattern.block(offset, size);
+            while !block.is_empty() {
+                match stream.write(block) {
+                    Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
+                    Ok(length) => {
+                        offset += length as u64;
+                        tx.store(offset, Ordering::Relaxed);
+                        block = &block[length..];
                     }
-                    pattern.verify(meter.total, &buffer[..length])?;
-                    meter.total += length as u64;
+                    Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(error) => return Err(error),
                 }
             }
         }
-        meter.report(Instant::now(), io::stdout().lock())
     }
 }
 
-struct Meter {
-    peer: Option<SocketAddr>,
+#[derive(Default)]
+pub(super) struct Counters {
+    tx: AtomicU64,
+    rx: AtomicU64,
+    finished: AtomicBool,
+}
+
+impl Counters {
+    pub(super) fn finish(&self) {
+        self.finished.store(true, Ordering::Release);
+    }
+}
+
+#[derive(Default, Clone, Copy, PartialEq)]
+struct Bytes {
+    tx: u64,
+    rx: u64,
+}
+
+impl Bytes {
+    fn write(self, output: &mut impl Write, delta: Self, seconds: f64) -> io::Result<()> {
+        let mut direction = |label: &str, bytes: u64, total: u64| {
+            let rate = bytes as f64 / seconds;
+            write!(
+                output,
+                "{label}: {:.2} MiB/s  {:.3} Gbit/s  total: {:.2} GiB",
+                rate / 1_048_576.0,
+                rate * 8.0 / 1e9,
+                total as f64 / 1_073_741_824.0,
+            )
+        };
+        direction("TX", delta.tx, self.tx)?;
+        direction(" | RX", delta.rx, self.rx)?;
+        writeln!(output)
+    }
+}
+
+fn remaining(origin: Instant, start: Instant) -> Duration {
+    let deadline = origin + Duration::from_secs(start.duration_since(origin).as_secs() + 1);
+    deadline.saturating_duration_since(Instant::now())
+}
+
+fn advance(start: &mut Instant, now: Instant) -> f64 {
+    let elapsed = now.duration_since(*start);
+    *start = now;
+    elapsed.max(Duration::from_nanos(1)).as_secs_f64()
+}
+
+pub(super) struct SessionSampler {
+    counters: Arc<Counters>,
+    total: Bytes,
+}
+
+impl SessionSampler {
+    pub(super) fn new(counters: Arc<Counters>) -> Self {
+        Self {
+            counters,
+            total: Bytes::default(),
+        }
+    }
+
+    fn sample(&mut self) -> Bytes {
+        let tx = self.counters.tx.load(Ordering::Relaxed);
+        let rx = self.counters.rx.load(Ordering::Relaxed);
+        let delta = Bytes {
+            tx: tx - self.total.tx,
+            rx: rx - self.total.rx,
+        };
+        self.total = Bytes { tx, rx };
+        delta
+    }
+
+    pub(super) fn monitor(mut self, origin: Instant, completion: Receiver<()>) -> io::Result<()> {
+        let mut start = origin;
+        loop {
+            let status = completion.recv_timeout(remaining(origin, start));
+            let seconds = advance(&mut start, Instant::now());
+            let delta = self.sample();
+            if delta != Bytes::default() {
+                let mut output = io::stdout().lock();
+                self.total.write(&mut output, delta, seconds)?;
+                output.flush()?;
+            }
+            if status != Err(RecvTimeoutError::Timeout) {
+                return Ok(());
+            }
+        }
+    }
+}
+
+pub(super) struct Meter {
     start: Instant,
-    reported: u64,
-    total: u64,
+    sessions: Vec<(u64, SocketAddr, SessionSampler)>,
+    rows: Vec<(u64, SocketAddr, Bytes, Bytes)>,
+    total: Bytes,
+    next_id: u64,
 }
 
 impl Meter {
-    fn new(peer: Option<SocketAddr>) -> Self {
+    pub(super) fn new() -> Self {
         Self {
-            peer,
             start: Instant::now(),
-            reported: 0,
-            total: 0,
+            sessions: Vec::new(),
+            rows: Vec::new(),
+            total: Bytes::default(),
+            next_id: 1,
+        }
+    }
+
+    fn register(&mut self, peer: SocketAddr, counters: Arc<Counters>) {
+        self.sessions.push((self.next_id, peer, SessionSampler::new(counters)));
+        self.next_id += 1;
+    }
+
+    pub(super) fn monitor(&mut self, connections: Receiver<(SocketAddr, Arc<Counters>)>) -> io::Result<()> {
+        let origin = self.start;
+        loop {
+            match connections.recv_timeout(remaining(origin, self.start)) {
+                Ok((peer, counters)) => {
+                    self.register(peer, counters);
+                    if !remaining(origin, self.start).is_zero() {
+                        continue;
+                    }
+                }
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => return Ok(()),
+            }
+            self.report(Instant::now(), io::stdout().lock())?;
         }
     }
 
     fn report(&mut self, now: Instant, mut output: impl Write) -> io::Result<()> {
-        let elapsed = now.duration_since(self.start);
-        self.start = now;
-        if self.reported == self.total {
+        let seconds = advance(&mut self.start, now);
+        let mut delta = Bytes::default();
+        self.rows.clear();
+        self.sessions.retain_mut(|(id, peer, sampler)| {
+            // Check completion before sampling so retired sessions include both final counts.
+            let finished = sampler.counters.finished.load(Ordering::Acquire);
+            let bytes = sampler.sample();
+            delta.tx += bytes.tx;
+            delta.rx += bytes.rx;
+            self.rows.push((*id, *peer, sampler.total, bytes));
+            !finished
+        });
+        if delta == Bytes::default() {
             return Ok(());
         }
-        let rate = (self.total - self.reported) as f64 / elapsed.max(Duration::from_nanos(1)).as_secs_f64();
-        if let Some(peer) = self.peer {
-            write!(output, "[{peer}] ").map_err(io::Error::other)?;
+        for (id, peer, total, bytes) in &self.rows {
+            write!(output, "[#{id} {peer}] ")?;
+            total.write(&mut output, *bytes, seconds)?;
         }
-        writeln!(
-            output,
-            "RX: {:.2} MiB/s   {:.3} Gbit/s   total: {:.2} GiB",
-            rate / 1_048_576.0,
-            rate * 8.0 / 1e9,
-            self.total as f64 / 1_073_741_824.0
-        )
-        .map_err(io::Error::other)?;
-        self.reported = self.total;
-        Ok(())
+        self.total.tx += delta.tx;
+        self.total.rx += delta.rx;
+        write!(output, "[TOTAL] ")?;
+        self.total.write(&mut output, delta, seconds)?;
+        output.flush()
     }
 }

@@ -14,7 +14,7 @@ use hyper::{
 };
 use hyper_util::rt::{TokioIo, TokioTimer};
 use rustls::ServerConfig;
-use tokio::{runtime, task::JoinSet};
+use tokio::{runtime, signal, task::JoinSet};
 use tokio_util::sync::CancellationToken;
 
 use crate::{
@@ -103,6 +103,19 @@ fn print_hint(mut output: impl Write, address: SocketAddr, domain: &DomainName) 
     output.flush()
 }
 
+async fn shutdown() -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        let mut terminate = signal::unix::signal(signal::unix::SignalKind::terminate())?;
+        tokio::select! {
+            result = signal::ctrl_c() => result,
+            _ = terminate.recv() => Ok(()),
+        }
+    }
+    #[cfg(not(unix))]
+    signal::ctrl_c().await
+}
+
 async fn serve<S: Service>(
     config: &IoOptimizeConfig,
     address: SocketAddr,
@@ -116,7 +129,7 @@ async fn serve<S: Service>(
     let stop = CancellationToken::new();
     let result = tokio::select! {
         biased;
-        signal = super::shutdown() => signal.map_err(service_error),
+        signal = shutdown() => signal.map_err(service_error),
         result = async {
             let listener = service.bind(address).await.map_err(service_error)?;
             let local = listener.local_addr().map_err(service_error)?;
