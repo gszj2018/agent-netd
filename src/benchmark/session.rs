@@ -42,16 +42,19 @@ impl Benchmark {
             return self.receive(&stream, &counters.rx);
         };
 
-        // Publish the original result before shutdown wakes the other direction with EOF or an error.
+        // Publish the original result before waking the other direction. After EOF, macOS can reject
+        // Shutdown::Both before shutting down the write side, leaving the sender running.
         let result = OnceLock::new();
-        let finish = |outcome| {
+        let finish = |outcome, other_direction| {
             if result.set(outcome).is_ok() {
-                let _ = stream.shutdown(Shutdown::Both);
+                let _ = stream.shutdown(other_direction);
             }
         };
         thread::scope(|scope| {
-            thread::Builder::new().spawn_scoped(scope, || finish(self.send(&stream, size.get(), &counters.tx)))?;
-            finish(self.receive(&stream, &counters.rx));
+            thread::Builder::new().spawn_scoped(scope, || {
+                finish(self.send(&stream, size.get(), &counters.tx), Shutdown::Read);
+            })?;
+            finish(self.receive(&stream, &counters.rx), Shutdown::Write);
             Ok::<_, io::Error>(())
         })?;
         result.into_inner().expect("both directions finished")
