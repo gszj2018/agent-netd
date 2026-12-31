@@ -31,7 +31,7 @@ use agent_netd::{
 
 use support::{
     config::{path_value, sample_config, sample_policy, yaml_text},
-    provider::{connect_tls, root_ca, tls_endpoint, write_file},
+    provider::{bind_upstream, connect_tls, root_ca, tls_endpoint, write_file},
 };
 
 mod support;
@@ -69,7 +69,7 @@ impl Fixture {
         write_file(&root, "downstream.crt", &downstream.pem());
         write_file(&root, "downstream.key", &downstream.key().serialize_pem());
         write_file(&root, "upstream.crt", &upstream.pem());
-        let target = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target = bind_upstream(via_socks).await;
         let address = target.local_addr().unwrap();
         let port = address.port();
         let mut main = sample_config(&root.join("policy.yaml"));

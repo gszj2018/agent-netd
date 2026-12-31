@@ -21,7 +21,7 @@ use rcgen::{CertifiedIssuer, KeyPair};
 use rustls::pki_types::ServerName;
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
-    net::{TcpListener, TcpStream},
+    net::TcpStream,
     sync::mpsc,
     task::JoinSet,
     time::timeout,
@@ -31,7 +31,7 @@ use tokio_rustls::client::TlsStream;
 use support::{
     config::{path_value, set_io_optimizations, yaml_text},
     e2e::run_cli,
-    provider::{connect_tls, connector, root_ca, tls_endpoint, tunnel, write_file},
+    provider::{bind_upstream, connect_tls, connector, root_ca, tls_endpoint, tunnel, write_file},
     socks5::Server,
 };
 
@@ -99,7 +99,7 @@ async fn reject_invalid_tls(server: &Server, root: &Path, port: u16, downstream:
     // The downstream signing authority is not an upstream trust anchor. Use a
     // separate local endpoint so this cannot reuse a previously verified socket.
     let untrusted = tls_endpoint("localhost", downstream, &[b"http/1.1"]);
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let listener = bind_upstream(false).await;
     let port = listener.local_addr().unwrap().port();
     let mut tls = connect(server, "localhost", port, root, false).await;
     let request = format!(
@@ -128,7 +128,7 @@ async fn rio_reserves_both_pairs_before_connect_success_and_recovers_after_press
         let ca = root_ca("Test Admission Root");
         write_file(&root, "downstream.crt", &ca.pem());
         write_file(&root, "downstream.key", &ca.key().serialize_pem());
-        let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let upstream = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = upstream.local_addr().unwrap().port();
         let server = Server::start(&root, |main, policy| {
             main["optimize"]["io"]["enabled"] = yaml_serde::from_str("[rio]").unwrap();
@@ -226,7 +226,7 @@ async fn check_h2_opt_in(via_socks: bool) {
     write_file(&root, "upstream.crt", &upstream.pem());
     write_file(&root, "secrets.yaml", &secrets("old-key"));
     let domain = if via_socks { "api.example.com" } else { "localhost" };
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let listener = bind_upstream(via_socks).await;
     let port = listener.local_addr().unwrap().port();
     let reservation = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let rpc = reservation.local_addr().unwrap().to_string();
@@ -393,7 +393,7 @@ async fn provider_https_service() {
             let domain = if via_socks { "api.example.com" } else { "localhost" };
             let expected = if upstream_h2 { b"h2".as_slice() } else { b"http/1.1" };
             let acceptor = tls_endpoint(domain, &upstream, &[expected]);
-            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let listener = bind_upstream(via_socks).await;
             let port = listener.local_addr().unwrap().port();
             let socks_port = if via_socks { Some(port) } else { None };
             let (seen, mut requests) = mpsc::channel(16);

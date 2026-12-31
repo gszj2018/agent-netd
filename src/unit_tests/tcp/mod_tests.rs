@@ -69,6 +69,20 @@ async fn tcp_backends_reject_invalid_settings() {
 
 #[tokio::test]
 async fn tcp_creation_preserves_connection_and_stream_semantics() {
+    async fn ensure_localhost_listener<S: Service>(service: &S, listener: &mut S::Listener) -> u16 {
+        let preferred = tokio::net::lookup_host(("localhost", 0)).await.unwrap().next().unwrap();
+        assert!(
+            preferred.ip().is_loopback(),
+            "localhost fixture must resolve to loopback"
+        );
+        let address = listener.local_addr().unwrap();
+        if preferred.ip() == address.ip() {
+            return address.port();
+        }
+        *listener = service.bind(preferred).await.unwrap();
+        listener.local_addr().unwrap().port()
+    }
+
     async fn check<S: Service>(service: &S, connector: impl Connector<Stream = S::Stream>) {
         let mut listener = service.bind("127.0.0.1:0".parse().unwrap()).await.unwrap();
         let address = listener.local_addr().unwrap();
@@ -89,7 +103,8 @@ async fn tcp_creation_preserves_connection_and_stream_semantics() {
         );
         drop(client);
 
-        let (client, peer) = tokio::join!(connector.connect(("localhost", address.port())), listener.accept());
+        let port = ensure_localhost_listener(service, &mut listener).await;
+        let (client, peer) = tokio::join!(connector.connect(("localhost", port)), listener.accept());
         assert_eq!(client.unwrap().local_addr().unwrap(), peer.unwrap().1);
     }
     timeout(Duration::from_secs(20), async {

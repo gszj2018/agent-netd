@@ -1,6 +1,6 @@
 //! Local TLS identities and a SOCKS5 client for Provider sessions.
 
-use std::{fs, path::Path, sync::Arc};
+use std::{fs, net::Ipv4Addr, path::Path, sync::Arc};
 
 use rcgen::{
     BasicConstraints, CertificateParams, CertifiedIssuer, DnType, ExtendedKeyUsagePurpose, IsCa, KeyPair,
@@ -13,9 +13,20 @@ use rustls::{
 };
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
-    net::TcpStream,
+    net::{TcpListener, TcpStream, lookup_host},
 };
 use tokio_rustls::{TlsAcceptor, TlsConnector, client::TlsStream};
+
+pub(crate) async fn bind_upstream(via_socks: bool) -> TcpListener {
+    // The mock SOCKS5 endpoint uses IPv4; direct connections resolve localhost in the proxy.
+    let address = if via_socks {
+        (Ipv4Addr::LOCALHOST, 0).into()
+    } else {
+        lookup_host(("localhost", 0)).await.unwrap().next().unwrap()
+    };
+    assert!(address.ip().is_loopback(), "localhost fixture must resolve to loopback");
+    TcpListener::bind(address).await.unwrap()
+}
 
 pub(crate) fn root_ca(name: &str) -> CertifiedIssuer<'static, KeyPair> {
     let mut params = CertificateParams::default();
