@@ -46,8 +46,8 @@ async fn serve_connection(stream: impl Stream, coordinator: &Coordinator) -> Res
                 (response, false)
             }
         };
-        if let Response::Failure(failure) = &response {
-            tracing::debug!(id = ?failure.id, code = ?failure.error.code, "RPC request rejected");
+        if let Response::Failure { id, error } = &response {
+            tracing::debug!(?id, code = ?error.code, "RPC request rejected");
         }
         write_message(&mut stream, &response).await?;
         if close {

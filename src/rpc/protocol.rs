@@ -68,30 +68,16 @@ impl Code {
 }
 
 #[derive(Debug, Deserialize, Serialize)]
-#[serde(untagged)]
+#[serde(untagged, deny_unknown_fields)]
 pub(super) enum Response {
-    Success(Success),
-    Failure(Failure),
-}
-
-#[derive(Debug, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-pub(super) struct Success {
-    pub(super) id: u64,
-    pub(super) result: Generation,
+    Success { id: u64, result: Generation },
+    Failure { id: Option<u64>, error: FailureDetails },
 }
 
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Generation {
-    pub(super) generation: u64,
-}
-
-#[derive(Debug, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-pub(super) struct Failure {
-    pub(super) id: Option<u64>,
-    pub(super) error: FailureDetails,
+    generation: u64,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -103,33 +89,29 @@ pub(super) struct FailureDetails {
 
 impl Response {
     pub(super) fn success(id: u64, generation: u64) -> Self {
-        Self::Success(Success {
+        Self::Success {
             id,
             result: Generation { generation },
-        })
+        }
     }
 
     pub(super) fn failure(id: Option<u64>, code: Code) -> Self {
-        Self::Failure(Failure {
+        Self::Failure {
             id,
             error: FailureDetails {
                 code,
                 message: code.message().into(),
             },
-        })
+        }
     }
 }
 
-pub(super) fn parse_response(line: &str, id: u64) -> Result<Result<u64, Code>, ()> {
-    let value: serde_json::Value = serde_json::from_str(line).map_err(|_| ())?;
-    if !value.is_object() || !(value["result"].is_object() || value["error"].is_object()) {
-        return Err(());
-    }
-    match serde_json::from_str(line).map_err(|_| ())? {
-        Response::Success(response) if response.id == id && response.result.generation != 0 => {
-            Ok(Ok(response.result.generation))
+pub(super) fn parse_response(line: &str, id: u64) -> Option<Result<u64, Code>> {
+    match serde_json::from_str(line).ok()? {
+        Response::Success { id: actual, result } if actual == id && result.generation != 0 => {
+            Some(Ok(result.generation))
         }
-        Response::Failure(response) if response.id == Some(id) => Ok(Err(response.error.code)),
-        _ => Err(()),
+        Response::Failure { id: actual, error } if actual == Some(id) => Some(Err(error.code)),
+        _ => None,
     }
 }

@@ -48,6 +48,6 @@ async fn call_reload(stream: impl Stream) -> Result<u64> {
         return Err(unknown());
     };
     parse_response(&line, ID)
-        .map_err(|_| unknown())?
+        .ok_or_else(unknown)?
         .map_err(|code| Error::Rpc(code.message()))
 }

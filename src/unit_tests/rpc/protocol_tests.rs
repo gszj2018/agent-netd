@@ -32,23 +32,33 @@ fn requests_require_object_with_integer_id_and_method() {
 
 #[test]
 fn responses_require_matching_id_and_one_valid_outcome() {
-    assert_eq!(parse_response(r#"{"id":3,"result":{"generation":2}}"#, 3), Ok(Ok(2)));
+    assert_eq!(parse_response(r#"{"id":3,"result":{"generation":2}}"#, 3), Some(Ok(2)));
+    assert_eq!(
+        parse_response(
+            r#"{"id":18446744073709551615,"result":{"generation":18446744073709551615}}"#,
+            u64::MAX
+        ),
+        Some(Ok(u64::MAX))
+    );
     assert_eq!(
         parse_response(r#"{"id":3,"error":{"code":"busy","message":"busy"}}"#, 3),
-        Ok(Err(Code::Busy))
+        Some(Err(Code::Busy))
     );
     for line in [
         r#"{"id":4,"result":{"generation":2}}"#,
         r#"{"id":3,"result":{"generation":0}}"#,
-        r#"{"id":3,"result":[2]}"#,
+        r#"{"id":3,"result":{"generation":2},"extra":true}"#,
+        r#"{"id":3,"result":{"generation":2,"extra":true}}"#,
         r#"[3,{"generation":2}]"#,
         r#"{"id":3,"id":3,"result":{"generation":2}}"#,
         r#"{"id":3,"result":{"generation":2},"error":{"code":"busy","message":"busy"}}"#,
         r#"{"id":null,"error":{"code":"invalid_request","message":"error"}}"#,
+        r#"{"id":4,"error":{"code":"busy","message":"error"}}"#,
         r#"{"id":3,"error":{"code":"unknown","message":"error"}}"#,
+        r#"{"id":3,"error":{"code":"busy","message":false}}"#,
         r#"{"id":3}"#,
     ] {
-        assert!(parse_response(line, 3).is_err(), "{line}");
+        assert_eq!(parse_response(line, 3), None, "{line}");
     }
 }
 
