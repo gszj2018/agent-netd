@@ -9,6 +9,8 @@ use std::{
     time::Instant,
 };
 
+use socket2::SockRef;
+
 use crate::{
     destination::{Destination, Host},
     error::{Error, Result},
@@ -21,6 +23,8 @@ pub(crate) mod https;
 mod pattern;
 mod session;
 mod socks5;
+
+const SOCKET_BUFFER_SIZE: usize = 1024 * 1024;
 
 pub(super) enum Mode {
     Server(SocketAddr),
@@ -42,11 +46,18 @@ pub(super) fn run(mode: Mode, send: Option<NonZeroUsize>) -> Result<()> {
     })
 }
 
+fn configure_stream(stream: &TcpStream) -> io::Result<()> {
+    let socket = SockRef::from(stream);
+    socket.set_tcp_nodelay(true)?;
+    socket.set_recv_buffer_size(SOCKET_BUFFER_SIZE)?;
+    socket.set_send_buffer_size(SOCKET_BUFFER_SIZE)
+}
+
 fn serve(address: SocketAddr, benchmark: Benchmark) -> io::Result<()> {
     let listener = TcpListener::bind(address)?;
     eprintln!("Listening on {}", listener.local_addr()?);
     let (register, connections) = mpsc::channel();
-    let mut meter = Meter::new();
+    let mut meter = Meter::new(benchmark.send_enabled());
     let accept = thread::Builder::new().spawn(move || accept_connections(listener, benchmark, register))?;
     meter.monitor(connections)?;
     accept
@@ -66,7 +77,7 @@ fn accept_connections(
             Err(error) => return Err(error),
         };
         eprintln!("Accepted connection from {peer}");
-        if let Err(error) = stream.set_nodelay(true) {
+        if let Err(error) = configure_stream(&stream) {
             eprintln!("Connection failed: {peer}: {error}");
             continue;
         }
@@ -98,13 +109,14 @@ fn client(target: Destination, socks5: Option<SocketAddr>, benchmark: Benchmark)
             Host::Domain(name) => TcpStream::connect((name.as_str(), target.port.get()))?,
         },
     };
-    stream.set_nodelay(true)?;
+    configure_stream(&stream)?;
     if socks5.is_some() {
         socks5::handshake(&mut stream, &target)?;
     }
     eprintln!("Benchmark connection established");
     let counters = Arc::new(Counters::default());
     let sampler = SessionSampler::new(counters.clone());
+    let show_tx = benchmark.send_enabled();
     let (done, completion) = mpsc::channel();
     let start = Instant::now();
     let session = thread::Builder::new().spawn(move || {
@@ -112,7 +124,7 @@ fn client(target: Destination, socks5: Option<SocketAddr>, benchmark: Benchmark)
         let _ = done.send(());
         result
     })?;
-    sampler.monitor(start, completion)?;
+    sampler.monitor(start, completion, show_tx)?;
     session
         .join()
         .map_err(|_| io::Error::other("benchmark session panicked"))??;

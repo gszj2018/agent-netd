@@ -33,6 +33,10 @@ impl Benchmark {
         }
     }
 
+    pub(super) fn send_enabled(&self) -> bool {
+        self.send.is_some()
+    }
+
     pub(super) fn transfer(&self, stream: TcpStream, counters: &Counters) -> io::Result<()> {
         let Some(size) = self.send else {
             return self.receive(&stream, &counters.rx);
@@ -109,20 +113,21 @@ struct Bytes {
 }
 
 impl Bytes {
-    fn write(self, output: &mut impl Write, delta: Self, seconds: f64) -> io::Result<()> {
-        let mut direction = |label: &str, bytes: u64, total: u64| {
+    fn write(self, output: &mut impl Write, delta: Self, seconds: f64, show_tx: bool) -> io::Result<()> {
+        let mut direction = |label: &str, bytes: u64, total: u64, suffix: &str| {
             let rate = bytes as f64 / seconds;
             write!(
                 output,
-                "{label}: {:.2} MiB/s  {:.3} Gbit/s  total: {:.2} GiB",
+                "{label}: {:.2} MiB/s  {:.3} Gbit/s  total: {:.2} GiB{suffix}",
                 rate / 1_048_576.0,
                 rate * 8.0 / 1e9,
                 total as f64 / 1_073_741_824.0,
             )
         };
-        direction("TX", delta.tx, self.tx)?;
-        direction(" | RX", delta.rx, self.rx)?;
-        writeln!(output)
+        if show_tx {
+            direction("TX", delta.tx, self.tx, " | ")?;
+        }
+        direction("RX", delta.rx, self.rx, "\n")
     }
 }
 
@@ -161,7 +166,7 @@ impl SessionSampler {
         delta
     }
 
-    pub(super) fn monitor(mut self, origin: Instant, completion: Receiver<()>) -> io::Result<()> {
+    pub(super) fn monitor(mut self, origin: Instant, completion: Receiver<()>, show_tx: bool) -> io::Result<()> {
         let mut start = origin;
         loop {
             let status = completion.recv_timeout(remaining(origin, start));
@@ -169,7 +174,7 @@ impl SessionSampler {
             let delta = self.sample();
             if delta != Bytes::default() {
                 let mut output = io::stdout().lock();
-                self.total.write(&mut output, delta, seconds)?;
+                self.total.write(&mut output, delta, seconds, show_tx)?;
                 output.flush()?;
             }
             if status != Err(RecvTimeoutError::Timeout) {
@@ -181,6 +186,7 @@ impl SessionSampler {
 
 pub(super) struct Meter {
     start: Instant,
+    show_tx: bool,
     sessions: Vec<(u64, SocketAddr, SessionSampler)>,
     rows: Vec<(u64, SocketAddr, Bytes, Bytes)>,
     total: Bytes,
@@ -188,9 +194,10 @@ pub(super) struct Meter {
 }
 
 impl Meter {
-    pub(super) fn new() -> Self {
+    pub(super) fn new(show_tx: bool) -> Self {
         Self {
             start: Instant::now(),
+            show_tx,
             sessions: Vec::new(),
             rows: Vec::new(),
             total: Bytes::default(),
@@ -238,12 +245,12 @@ impl Meter {
         }
         for (id, peer, total, bytes) in &self.rows {
             write!(output, "[#{id} {peer}] ")?;
-            total.write(&mut output, *bytes, seconds)?;
+            total.write(&mut output, *bytes, seconds, self.show_tx)?;
         }
         self.total.tx += delta.tx;
         self.total.rx += delta.rx;
         write!(output, "[TOTAL] ")?;
-        self.total.write(&mut output, delta, seconds)?;
+        self.total.write(&mut output, delta, seconds, self.show_tx)?;
         output.flush()
     }
 }

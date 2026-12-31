@@ -166,7 +166,13 @@ async fn proxied_client() {
     assert!(client.wait().await.success(), "{}", client.diagnostics());
     let reports = fs::read_to_string(&client.stdout).unwrap();
     assert!(
-        reports.starts_with("TX: 0.00 MiB/s") && reports.contains(" | RX: "),
+        !reports.is_empty()
+            && reports.lines().all(|line| {
+                line.starts_with("RX: ")
+                    && line.contains(" MiB/s")
+                    && line.contains(" Gbit/s  total: ")
+                    && line.ends_with(" GiB")
+            }),
         "{reports}"
     );
 }

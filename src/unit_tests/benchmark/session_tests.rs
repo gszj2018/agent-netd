@@ -15,9 +15,18 @@ fn broken_report_output_is_not_a_peer_disconnect() {
     }
 
     let counters = Arc::new(Counters::default());
-    let mut meter = Meter::new();
+    let mut meter = Meter::new(false);
     meter.register("127.0.0.1:1001".parse().unwrap(), counters.clone());
-    counters.rx.store(1, Ordering::Relaxed);
+    counters.rx.store(1 << 30, Ordering::Relaxed);
+    let mut output = Vec::new();
+    meter.report(meter.start + Duration::from_secs(1), &mut output).unwrap();
+    let rx = "RX: 1024.00 MiB/s  8.590 Gbit/s  total: 1.00 GiB";
+    assert_eq!(
+        std::str::from_utf8(&output).unwrap(),
+        format!("[#1 127.0.0.1:1001] {rx}\n[TOTAL] {rx}\n")
+    );
+
+    counters.rx.fetch_add(1, Ordering::Relaxed);
     let error = meter
         .report(meter.start + Duration::from_secs(1), BrokenOutput)
         .unwrap_err();
@@ -26,7 +35,7 @@ fn broken_report_output_is_not_a_peer_disconnect() {
 
 #[test]
 fn reports_duplex_windows_and_keeps_totals_after_sessions_finish() {
-    let mut meter = Meter::new();
+    let mut meter = Meter::new(true);
     let first = Arc::new(Counters::default());
     let second = Arc::new(Counters::default());
     meter.register("127.0.0.1:1001".parse().unwrap(), first.clone());
