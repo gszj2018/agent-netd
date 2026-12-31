@@ -7,7 +7,7 @@ use windows_sys::Win32::Networking::WinSock::RIORESULT;
 use super::{
     super::resources::{RegisteredBuffer, invalid_completion},
     check_send_length,
-    connection::{Connection, TransferPrefix},
+    connection::Connection,
     pool::BufferPool,
 };
 
@@ -95,13 +95,6 @@ impl Flow {
             input: Input::Open,
             shut_down: false,
         }
-    }
-
-    fn prefix(&mut self, length: u32) -> usize {
-        let slot = self.free.pop().unwrap();
-        self.slots[slot] = Slot::Ready(length);
-        self.ordered.push_back(slot);
-        slot
     }
 
     // Each accepted request is in flight even if a later submission fails to trigger the batch.
@@ -208,21 +201,12 @@ pub(super) struct Pipeline {
 }
 
 impl Pipeline {
-    pub(super) fn new(pair: [RegisteredBuffer; 2], mut buffers: Vec<RegisteredBuffer>, prefix: TransferPrefix) -> Self {
+    pub(super) fn new(pair: [RegisteredBuffer; 2], mut buffers: Vec<RegisteredBuffer>, read_eof: bool) -> Self {
         let capacity = pair[0].capacity();
-        let read = buffers.len();
         buffers.extend(pair);
         let mut flow = Flow::new((buffers.len() / 2) as u32);
-        match prefix {
-            TransferPrefix::Empty => {}
-            TransferPrefix::Eof => flow.input = Input::Ended,
-            TransferPrefix::Bytes(remaining) => {
-                let slot = flow.prefix(remaining.len() as u32);
-                buffers.swap(slot, read);
-                if remaining.start != 0 {
-                    buffers[slot].bytes_mut().copy_within(remaining, 0);
-                }
-            }
+        if read_eof {
+            flow.input = Input::Ended;
         }
         Self {
             buffers,

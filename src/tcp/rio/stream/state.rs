@@ -82,7 +82,8 @@ impl State {
         if !matches!(self.write, WriteState::Idle) {
             return Err(io::ErrorKind::WouldBlock.into());
         }
-        if self.tls.is_some() || matches!(self.read, ReadState::Requested(_) | ReadState::InFlight) {
+        // A cancelled read can leave completed bytes even after the native request retires.
+        if self.tls.is_some() || !matches!(self.read, ReadState::Idle | ReadState::Eof) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "RIO stream has unfinished protocol I/O",
@@ -92,23 +93,17 @@ impl State {
     }
 
     // Called only after check_idle. Revoke ordinary access before publishing the handoff.
-    fn detach(&mut self) -> (Prefix, Arc<BufferSlot>) {
+    fn detach(&mut self) -> Arc<BufferSlot> {
         self.read_waker = None;
         self.write_waker = None;
-        let prefix = match mem::replace(&mut self.read, ReadState::Idle) {
-            ReadState::Idle => Prefix::Empty,
-            ReadState::Ready { buffer, remaining } => Prefix::Bytes { buffer, remaining },
-            ReadState::Eof => Prefix::Eof,
-            _ => unreachable!(),
-        };
-        (prefix, self.write_buffer.take().unwrap())
+        self.read = ReadState::Idle;
+        self.write_buffer.take().unwrap()
     }
 }
 
 pub(in crate::tcp::rio) enum TlsRequest {
     Prepare(Reply<()>),
     Activate {
-        prefix: Prefix,
         write: Arc<BufferSlot>,
         result: Reply<Arc<Traffic>>,
     },
@@ -119,15 +114,6 @@ pub(in crate::tcp::rio) struct Requests {
     pub(in crate::tcp::rio) read: Option<u32>,
     pub(in crate::tcp::rio) write: Option<u32>,
     pub(in crate::tcp::rio) shutdown: bool,
-}
-
-pub(in crate::tcp::rio) enum Prefix {
-    Empty,
-    Bytes {
-        buffer: Arc<BufferSlot>,
-        remaining: Range<usize>,
-    },
-    Eof,
 }
 
 pub(in crate::tcp::rio) struct IoState {
@@ -189,9 +175,9 @@ impl IoState {
     }
 
     pub(in crate::tcp::rio) async fn activate_tls(&self, lease: &Lease) -> Result<Arc<Traffic>, TransferError> {
-        self.request_tls(lease, |state, result| {
-            let (prefix, write) = state.detach();
-            TlsRequest::Activate { prefix, write, result }
+        self.request_tls(lease, |state, result| TlsRequest::Activate {
+            write: state.detach(),
+            result,
         })
         .await
     }
@@ -450,9 +436,10 @@ impl IoState {
         }
     }
 
-    pub(in crate::tcp::rio) fn take_prefix(&self) -> io::Result<Prefix> {
+    pub(in crate::tcp::rio) fn detach_for_transfer(&self) -> io::Result<()> {
         let mut state = self.lock();
         state.check_idle()?;
-        Ok(state.detach().0)
+        state.detach();
+        Ok(())
     }
 }

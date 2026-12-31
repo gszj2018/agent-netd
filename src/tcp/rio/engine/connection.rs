@@ -3,7 +3,6 @@
 use std::{
     io,
     net::Shutdown,
-    ops::Range,
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -15,7 +14,7 @@ use super::{
     super::{
         control::{Client, CloseRequest, CloseSignal, Lease, Ticket, stopped_error},
         resources::{CompletionQueue, RegisteredBuffer, invalid_completion, local_addr, peer_addr},
-        stream::{IoState, Prefix, RioStream, TlsRequest},
+        stream::{IoState, RioStream, TlsRequest},
         tls::traffic::{Received, Traffic},
     },
     check_send_length,
@@ -53,7 +52,7 @@ impl Tls {
         Ok(())
     }
 
-    fn handle(&mut self, request: TlsRequest, pool: &mut BufferPool) -> io::Result<()> {
+    fn handle(&mut self, request: TlsRequest, pool: &mut BufferPool, read_eof: bool) -> io::Result<()> {
         match request {
             TlsRequest::Prepare(result) => {
                 if result.is_closed() {
@@ -62,7 +61,7 @@ impl Tls {
                 // A rejected reservation must still allow a plain SOCKS failure reply.
                 result.send(self.reserve(pool)).map_err(|_| stopped_error())
             }
-            TlsRequest::Activate { prefix, write, result } => {
+            TlsRequest::Activate { write, result } => {
                 if result.is_closed() {
                     return Err(stopped_error());
                 }
@@ -70,7 +69,7 @@ impl Tls {
                     panic!("RIO TLS activation requires a reservation");
                 };
                 let [read, mut spare] = *pair;
-                let traffic = Arc::new(Traffic::new(prefix, [write, spare.share()]));
+                let traffic = Arc::new(Traffic::new(read_eof, [write, spare.share()]));
                 *self = Self::Active(Box::new(DoubleBuffers {
                     traffic: traffic.clone(),
                     read,
@@ -123,12 +122,6 @@ impl DoubleBuffers {
         }
         Ok(())
     }
-}
-
-pub(super) enum TransferPrefix {
-    Empty,
-    Bytes(Range<usize>),
-    Eof,
 }
 
 pub(super) struct Connection {
@@ -353,7 +346,7 @@ impl Connection {
         let requests = self.shared.take_requests();
         if let Some(request) = requests.tls {
             assert!(!self.pending());
-            self.tls.handle(request, pool)?;
+            self.tls.handle(request, pool, self.read_eof)?;
         }
         if let Some(length) = requests.read {
             assert!(self.reading.is_none());
@@ -456,7 +449,8 @@ impl Connection {
         self.socket.is_some() && self.drain.is_none() && matches!(self.tls, Tls::Plain)
     }
 
-    pub(super) fn prepare_transfer(&mut self) -> io::Result<TransferPrefix> {
+    // Return the TCP EOF already observed by the worker, if any.
+    pub(super) fn prepare_transfer(&mut self) -> io::Result<bool> {
         assert!(matches!(self.tls, Tls::Plain), "RIO transfer requires a plain stream");
         if self.pending() {
             return Err(io::Error::new(
@@ -464,28 +458,16 @@ impl Connection {
                 "RIO stream has outstanding protocol requests",
             ));
         }
-        let read = self.read.as_mut().unwrap();
-        let prefix = match self.shared.take_prefix()? {
-            Prefix::Empty => TransferPrefix::Empty,
-            Prefix::Eof => TransferPrefix::Eof,
-            Prefix::Bytes { buffer, remaining } => {
-                assert!(
-                    !remaining.is_empty() && remaining.end <= read.capacity() as usize,
-                    "invalid RIO transfer prefix range"
-                );
-                drop(buffer);
-                TransferPrefix::Bytes(remaining)
-            }
-        };
+        self.shared.detach_for_transfer()?;
         // The stream relinquished both slots. Leave the pair on the connection until both
         // sides have passed this check, so a failed handoff can still retire normally.
-        if !read.reclaim() || !self.write.as_mut().unwrap().reclaim() {
+        if !self.read.as_mut().unwrap().reclaim() || !self.write.as_mut().unwrap().reclaim() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "RIO stream buffers still in use",
             ));
         }
-        Ok(prefix)
+        Ok(self.read_eof)
     }
 
     pub(super) fn take_buffers(&mut self) -> [RegisteredBuffer; 2] {

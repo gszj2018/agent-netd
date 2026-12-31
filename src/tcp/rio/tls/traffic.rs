@@ -8,7 +8,7 @@ use std::{
     task::{Context, Poll, Waker},
 };
 
-use super::super::{clone_error, resources::BufferSlot, stream::Prefix};
+use super::super::{clone_error, resources::BufferSlot};
 
 #[cfg(test)]
 #[path = "../../../unit_tests/tcp/rio/tls/traffic_tests.rs"]
@@ -51,25 +51,13 @@ impl State {
 pub(in crate::tcp::rio) struct Traffic(Mutex<State>);
 
 impl Traffic {
-    pub(in crate::tcp::rio) fn new(prefix: Prefix, writes: [Arc<BufferSlot>; 2]) -> Self {
-        let mut free_reads = VecDeque::from([1, 0]);
-        let mut received = VecDeque::with_capacity(2);
-        let stopped = matches!(prefix, Prefix::Eof);
-        if let Prefix::Bytes { buffer, remaining } = prefix {
-            // The ordinary receive owns slot zero until its unread suffix is consumed.
-            free_reads.pop_back();
-            received.push_back(Received {
-                index: 0,
-                buffer,
-                range: remaining,
-            });
-        }
+    pub(in crate::tcp::rio) fn new(read_eof: bool, writes: [Arc<BufferSlot>; 2]) -> Self {
         let [first, second] = writes;
         Self(Mutex::new(State {
-            free_reads,
-            received,
+            free_reads: VecDeque::from([0, 1]),
+            received: VecDeque::with_capacity(2),
             read_claimed: false,
-            stopped,
+            stopped: read_eof,
             free_writes: VecDeque::from([(0, first), (1, second)]),
             queued: VecDeque::with_capacity(2),
             write_claimed: false,

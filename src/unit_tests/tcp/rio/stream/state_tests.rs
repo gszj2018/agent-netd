@@ -132,7 +132,7 @@ fn cancelled_tls_switch_revokes_the_ordinary_slot_and_drops_the_reply() {
     let (stream, _buffer, slot) = state_with_buffer();
     let mut cx = Context::from_waker(Waker::noop());
     assert!(pin!(stream.activate_tls(&lease)).poll(&mut cx).is_pending());
-    let Some(TlsRequest::Activate { write, result, .. }) = stream.take_requests().tls else {
+    let Some(TlsRequest::Activate { write, result }) = stream.take_requests().tls else {
         panic!("missing TLS activation");
     };
     assert!(result.is_closed());
@@ -283,8 +283,9 @@ fn exact_read_requests_only_the_remaining_field_after_a_short_read() {
 }
 
 #[test]
-fn cancelled_read_preserves_unconsumed_result_for_transfer() {
-    let control = control();
+fn cancelled_read_blocks_handoff_until_ordinary_reads_consume_the_result() {
+    let control = Arc::new(control());
+    let lease = Lease::new(1, control.clone());
     let (stream, _write_buffer, _) = state_with_buffer();
     let mut cx = Context::from_waker(Waker::noop());
     assert!(
@@ -292,21 +293,32 @@ fn cancelled_read_preserves_unconsumed_result_for_transfer() {
             .poll(&mut cx)
             .is_pending()
     );
+    let rejected = || {
+        assert_eq!(
+            stream.detach_for_transfer().unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        )
+    };
+    rejected();
     assert_eq!(stream.take_requests().read, Some(8));
+    rejected();
     let mut buffer = RegisteredBuffer::new(Api::load().unwrap(), stream.buffer_size).unwrap();
     buffer.bytes_mut()[..8].copy_from_slice(b"abcdefgh");
     stream.received(Some((buffer.share(), 0..8)));
+    rejected();
     let smaller = stream.receive_exact(3, &control, |bytes| assert_eq!(bytes, b"abc"));
     assert!(matches!(pin!(smaller).poll(&mut cx), Poll::Ready(Ok(()))));
-    let Prefix::Bytes {
-        buffer: slot,
-        remaining,
-    } = stream.take_prefix().unwrap()
-    else {
-        panic!("missing receive suffix")
-    };
-    drop(buffer);
-    slot.with_bytes(|bytes| assert_eq!(&bytes[remaining], b"defgh"));
+    rejected();
+    assert!(matches!(
+        pin!(stream.prepare_tls(&lease)).poll(&mut cx),
+        Poll::Ready(Err(TransferError::General(error))) if error.kind() == io::ErrorKind::InvalidInput
+    ));
+    assert!(stream.take_requests().tls.is_none());
+    assert_eq!(lease.close.get(), CloseRequest::Open);
+    let rest = stream.receive_exact(5, &control, |bytes| assert_eq!(bytes, b"defgh"));
+    assert!(matches!(pin!(rest).poll(&mut cx), Poll::Ready(Ok(()))));
+    assert!(buffer.reclaim());
+    stream.detach_for_transfer().unwrap();
 }
 
 #[derive(Default)]

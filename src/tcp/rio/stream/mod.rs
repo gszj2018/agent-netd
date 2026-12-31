@@ -8,7 +8,7 @@ use super::control::{Client, CloseRequest, Command, Lease, Pending, Scope};
 
 mod state;
 
-pub(super) use state::{IoState, Prefix, TlsRequest};
+pub(super) use state::{IoState, TlsRequest};
 
 pub struct RioListener {
     lease: Lease,

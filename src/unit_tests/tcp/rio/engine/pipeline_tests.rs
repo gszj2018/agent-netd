@@ -58,37 +58,26 @@ fn depth_one_waits_for_the_previous_send_before_forwarding_ready_data() {
 }
 
 #[test]
-fn handoff_sends_only_the_unconsumed_range_from_the_original_read_buffer() {
+fn handoff_after_protocol_eof_is_ready_for_half_close_without_receiving_again() {
     use crate::{tcp::rio::resources::Api, unit_test_kit::support::rio_settings};
 
     let mut pool = BufferPool::new(Api::load().unwrap(), rio_settings(1024));
-    let mut pair = pool.connection().unwrap();
-    pair[0].bytes_mut()[..9].copy_from_slice(b"abcde1234");
-    let original = pair[0].bytes_mut().as_ptr();
-    let mut pipeline = Pipeline::new(pair, Vec::new(), TransferPrefix::Bytes(5..9));
-    let [(slot, Operation::Send(4), false), (_, Operation::Receive, false)] = pump(&mut pipeline.flow)[..] else {
-        panic!("expected a prefix and a receive");
-    };
-    let bytes = pipeline.buffers[slot].bytes_mut();
-    assert_eq!(bytes.as_ptr(), original);
-    assert_eq!(&bytes[..4], b"1234");
+    let mut pipeline = Pipeline::new(pool.connection().unwrap(), Vec::new(), true);
+    assert!(pump(&mut pipeline.flow).is_empty());
+    assert!(pipeline.flow.should_shutdown());
+    pipeline.release(&mut pool);
 }
 
 #[test]
-fn prefix_and_eof_wait_for_both_completions_in_either_order() {
+fn send_and_eof_wait_for_both_completions_in_either_order() {
     for send_first in [false, true] {
         let mut flow = Flow::new(1);
-        flow.prefix(17);
-        let [
-            (prefix, Operation::Send(17), false),
-            (receive, Operation::Receive, false),
-        ] = pump(&mut flow)[..]
-        else {
-            panic!("expected the prefix send followed by a receive");
-        };
+        let [first] = receives(&mut flow);
+        complete(&mut flow, first, false, 17).unwrap();
+        let receive = send_and_receive(&mut flow, first, 17);
         for send in [send_first, !send_first] {
             assert!(!flow.should_shutdown());
-            let (slot, count) = if send { (prefix, 17) } else { (receive, 0) };
+            let (slot, count) = if send { (first, 17) } else { (receive, 0) };
             complete(&mut flow, slot, send, count).unwrap();
             assert!(pump(&mut flow).is_empty());
         }
@@ -139,13 +128,15 @@ fn receive_batches_trigger_at_the_depth_or_free_slot_limit() {
 #[test]
 fn partial_submission_failure_only_drains_accepted_requests() {
     let mut flow = Flow::new(2);
-    flow.prefix(13);
+    for slot in receives::<2>(&mut flow) {
+        complete(&mut flow, slot, false, 13).unwrap();
+    }
     let mut accepted = Vec::new();
     let error = flow
         .pump(|slot, operation, defer| {
-            // The prefix send is immediate, the first receive deferred, and the triggering receive fails.
-            assert_eq!(defer, accepted.len() == 1);
-            if accepted.len() == 2 {
+            // Both sends succeed, then the triggering receive fails after a deferred receive.
+            assert_eq!(defer, matches!(accepted.len(), 0 | 2));
+            if accepted.len() == 3 {
                 return Err(io::ErrorKind::ConnectionReset.into());
             }
             accepted.push(Request {
@@ -157,7 +148,7 @@ fn partial_submission_failure_only_drains_accepted_requests() {
         })
         .unwrap_err();
     assert_eq!(error.kind(), io::ErrorKind::ConnectionReset);
-    assert_eq!((flow.receiving, flow.sending), (1, 1));
+    assert_eq!((flow.receiving, flow.sending), (1, 2));
     let cancelled = RIORESULT {
         Status: 995,
         ..Default::default()

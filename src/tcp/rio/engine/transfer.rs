@@ -96,13 +96,13 @@ impl TransferState {
             return;
         }
         let result = (|| {
-            let client = self.connections[0].prepare_transfer()?;
-            let target = self.connections[1].prepare_transfer()?;
+            let client_eof = self.connections[0].prepare_transfer()?;
+            let target_eof = self.connections[1].prepare_transfer()?;
             let [forward, reverse] = pool.extensions()?;
             // Install both leases before cancellation or the first submit can interrupt startup.
             self.directions = Some([
-                Pipeline::new(self.connections[0].take_buffers(), forward, client),
-                Pipeline::new(self.connections[1].take_buffers(), reverse, target),
+                Pipeline::new(self.connections[0].take_buffers(), forward, client_eof),
+                Pipeline::new(self.connections[1].take_buffers(), reverse, target_eof),
             ]);
             for index in 0..2 {
                 if self.cancelled() {

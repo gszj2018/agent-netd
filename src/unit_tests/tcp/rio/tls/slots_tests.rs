@@ -36,7 +36,7 @@ async fn releasing_the_first_tls_slot_allows_two_prefetches_without_another_view
             .await
             .unwrap()
             .unwrap();
-        assert_eq!((first.index, second.index), (0, 1));
+        assert_ne!(first.index, second.index);
         first
             .buffer
             .access(|bytes| assert_eq!(&bytes[first.range.clone()], b"a"));

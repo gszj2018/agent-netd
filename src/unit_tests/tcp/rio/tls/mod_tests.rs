@@ -46,17 +46,18 @@ async fn rio_tls_uses_both_registered_directions_and_drains_after_cancellation()
                 let mut client = client.unwrap();
                 let (mut server, _) = accepted.unwrap();
                 let mut downstream = service.session(&server);
-                client.write_all(b"ready").await.unwrap();
-                server
-                    .receive_exact(5, |bytes| assert_eq!(bytes, b"ready"))
-                    .await
-                    .unwrap();
-                RioTls::prepare(&mut server).await.unwrap();
                 let (client_config, server_config) = configs(version);
                 let connector = TlsConnector::from(client_config);
+                // Start the ClientHello immediately after the protocol field, before the server prepares TLS.
+                client.write_all(b"ready").await.unwrap();
                 let (client, server_tls) = tokio::join!(
+                    biased;
                     connector.connect(DOMAIN.try_into().unwrap(), client),
-                    RioTls::accept(&mut server, server_config),
+                    async {
+                        server.receive_exact(5, |bytes| assert_eq!(bytes, b"ready")).await.unwrap();
+                        RioTls::prepare(&mut server).await.unwrap();
+                        RioTls::accept(&mut server, server_config).await
+                    },
                 );
                 let mut client = client.unwrap();
                 let (mut server_tls, h2) = server_tls.unwrap();

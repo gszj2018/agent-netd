@@ -95,16 +95,7 @@ async fn rio_transfers_after_protocol_io_and_preserves_half_close() {
         let service = worker.client();
         let mut listener = service.bind("127.0.0.1:0".parse().unwrap()).await.unwrap();
         let (mut client, mut downstream, mut outbound, mut target) = socket_pairs(&mut listener, &service).await;
-        // An abandoned larger read may complete before the exact protocol read.
-        // Its unconsumed suffix must be transferred in order, not discarded.
-        assert!(
-            timeout(
-                Duration::from_millis(20),
-                downstream.receive_exact(14, |_| panic!("unexpected data"))
-            )
-            .await
-            .is_err()
-        );
+        // Each exact read must leave the first application bytes in the socket for the pipeline.
         client.write_all(b"handshakeearly").await.unwrap();
         downstream
             .receive_exact(9, |bytes| assert_eq!(bytes, b"handshake"))
@@ -297,6 +288,74 @@ async fn failed_handoff_drains_the_second_streams_protocol_receive() {
         assert!(matches!(outcome.result, Err(TransferError::General(e)) if e.kind() == io::ErrorKind::InvalidInput));
         scope.wait().await;
         drop((client, target, listener));
+        worker.shutdown().await.unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn completed_unconsumed_reads_reject_handoff_and_release_the_pool() {
+    async fn leave_unread_byte(stream: &mut RioStream, peer: &mut TcpStream) {
+        struct Completion(tokio::sync::Notify);
+        impl std::task::Wake for Completion {
+            fn wake(self: Arc<Self>) {
+                self.0.notify_one();
+            }
+        }
+
+        // Wait for the worker's completion without polling the cancelled read again.
+        let completion = Arc::new(Completion(tokio::sync::Notify::new()));
+        let waker = Waker::from(completion.clone());
+        assert!(
+            pin!(stream.receive_byte())
+                .poll(&mut Context::from_waker(&waker))
+                .is_pending()
+        );
+        peer.write_all(b"!").await.unwrap();
+        completion.0.notified().await;
+    }
+
+    timeout(Duration::from_secs(10), async {
+        let mut settings = rio_settings(BUFFER_SIZE);
+        settings.max_buffers = 4;
+        let worker = Worker::start(1, settings).await.unwrap();
+        let service = worker.client();
+        let mut listener = service.bind("127.0.0.1:0".parse().unwrap()).await.unwrap();
+        let (client, downstream, mut outbound, mut target) = socket_pairs(&mut listener, &service).await;
+        let scope = downstream.scope();
+        leave_unread_byte(&mut outbound, &mut target).await;
+        let mut transfer = service.transfer(downstream, outbound).await.unwrap();
+        assert!(matches!(
+            transfer.wait().await.result,
+            Err(TransferError::General(error)) if error.kind() == io::ErrorKind::InvalidInput
+        ));
+        scope.wait().await;
+        drop((client, target));
+
+        // Reserving both pairs requires all registrations from the failed transfer to be reusable.
+        let (peer, accepted) = tokio::join!(TcpStream::connect(listener.local_addr()), listener.accept());
+        let mut peer = peer.unwrap();
+        let mut stream = accepted.unwrap().0;
+        let scope = stream.scope();
+        leave_unread_byte(&mut stream, &mut peer).await;
+        assert!(matches!(
+            stream.io.prepare_tls(&stream.lease).await,
+            Err(TransferError::General(error)) if error.kind() == io::ErrorKind::InvalidInput
+        ));
+        assert_eq!(stream.receive_byte().await.unwrap(), b'!');
+        stream.io.prepare_tls(&stream.lease).await.unwrap();
+        leave_unread_byte(&mut stream, &mut peer).await;
+        assert!(matches!(
+            RioBuffers::new(&mut stream).await,
+            Err(TransferError::General(error)) if error.kind() == io::ErrorKind::InvalidInput
+        ));
+        assert_eq!(stream.receive_byte().await.unwrap(), b'!');
+        drop(RioBuffers::new(&mut stream).await.unwrap());
+        let state = Arc::downgrade(&stream.io);
+        drop((stream, peer, listener));
+        scope.wait().await;
+        wait_for_retirement(state).await;
         worker.shutdown().await.unwrap();
     })
     .await
@@ -520,9 +579,6 @@ async fn tls_preparation_reserves_the_last_pair_and_drains_before_and_after_acti
                     io::ErrorKind::UnexpectedEof
                 );
             } else {
-                // Leave a larger read in progress, then consume only the protocol byte.
-                let mut cx = Context::from_waker(Waker::noop());
-                assert!(pin!(stream.receive_exact(6, |_| ())).poll(&mut cx).is_pending());
                 peer.write_all(b"!\x01\x02\x03\x04\x05").await.unwrap();
                 assert_eq!(stream.receive_byte().await.unwrap(), b'!');
             }
