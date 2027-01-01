@@ -68,7 +68,7 @@ fn backend_config(optimize: bool) -> IoOptimizeConfig {
             queue_size: 4096,
             max_buffers: 2048,
             low_watermark: 0,
-            depth: 1,
+            depth: 2,
             batch_size: 64,
             completion_budget: 256,
         }),

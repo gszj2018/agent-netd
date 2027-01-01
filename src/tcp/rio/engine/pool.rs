@@ -90,7 +90,8 @@ impl BufferPool {
     // Both sockets keep their original pair. Decide once, before taking any extra slots,
     // and never resize an active pipeline or change the socket's declared RQ capacity.
     pub(super) fn extensions(&mut self) -> io::Result<[Vec<RegisteredBuffer>; 2]> {
-        let extra = 4 * (self.settings.depth as usize - 1);
+        let per_direction = self.settings.depth as usize - 2;
+        let extra = 2 * per_direction;
         if extra == 0 {
             return Ok(Default::default());
         }
@@ -98,7 +99,6 @@ impl BufferPool {
         if self.available() < self.settings.low_watermark.max(extra) {
             return Ok(Default::default());
         }
-        let per_direction = extra / 2;
         let mut extensions = [Vec::new(), Vec::new()];
         for buffers in &mut extensions {
             if buffers.try_reserve_exact(per_direction + 2).is_err() {

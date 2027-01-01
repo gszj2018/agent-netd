@@ -51,9 +51,11 @@ async fn tcp_backends_reject_invalid_settings() {
             settings.low_watermark = low_watermark;
             check::<RioService>(invalid, 1).await;
         }
-        let mut invalid = config();
-        invalid.rio.as_mut().unwrap().depth = 0;
-        check::<RioService>(invalid, 1).await;
+        for depth in [0, 1, 513] {
+            let mut invalid = config();
+            invalid.rio.as_mut().unwrap().depth = depth;
+            check::<RioService>(invalid, 1).await;
+        }
         let mut missing = config();
         missing.rio = None;
         check::<RioService>(missing, 1).await;
@@ -65,6 +67,21 @@ async fn tcp_backends_reject_invalid_settings() {
             check::<RioService>(config(), limit).await;
         }
     }
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn rio_starts_with_minimum_odd_typical_and_maximum_slot_counts() {
+    timeout(Duration::from_secs(10), async {
+        for depth in [2, 3, 64, 512] {
+            let mut config = io_config(true, 1024);
+            config.rio.as_mut().unwrap().depth = depth;
+            let service = RioService::start(&config, 1).await.unwrap();
+            service.shutdown().await.unwrap();
+        }
+    })
+    .await
+    .unwrap();
 }
 
 #[tokio::test]

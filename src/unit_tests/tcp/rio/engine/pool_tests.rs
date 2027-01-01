@@ -6,7 +6,7 @@ fn pool(max_buffers: usize, low_watermark: usize) -> BufferPool {
     let mut settings = rio_settings(1024);
     settings.max_buffers = max_buffers;
     settings.low_watermark = low_watermark;
-    settings.depth = 2;
+    settings.depth = 4;
     BufferPool::new(Api::load().unwrap(), settings)
 }
 
@@ -53,6 +53,19 @@ fn a_second_connection_pair_can_use_the_last_two_slots_and_clears_them_before_re
     shared.release(extra);
     shared.release(downstream);
     assert_eq!(shared.available(), 4);
+}
+
+#[test]
+fn two_slots_need_no_extension_and_three_need_one_more_per_direction() {
+    for (depth, capacity, extra) in [(2, 8, 0), (3, 5, 0), (3, 6, 1)] {
+        let mut pool = pool(capacity, 0);
+        pool.settings.depth = depth;
+        let _sockets = [pool.connection().unwrap(), pool.connection().unwrap()];
+        let extensions = pool.extensions().unwrap();
+        assert!(extensions.iter().all(|buffers| buffers.len() == extra));
+        assert_eq!(pool.available(), capacity - 4 - 2 * extra);
+        assert_eq!(pool.created, 4 + 2 * extra);
+    }
 }
 
 #[test]

@@ -192,11 +192,11 @@
           "allOf": [{ "$ref": "#/definitions/uint32" }]
         },
         "low_watermark": {
-          "description": "Use depth 1 below this many free buffers (0 to max_buffers). Zero disables this threshold.",
+          "description": "Use two slots per direction below this many available buffers (0 to max_buffers). Zero disables this threshold.",
           "allOf": [{ "$ref": "#/definitions/uint32" }]
         },
         "depth": {
-          "description": "Outstanding requests per socket in each direction, from 1 to 256 when active.",
+          "description": "Total slots per transparent transfer direction, from 2 to 512 when active.",
           "allOf": [{ "$ref": "#/definitions/uint32" }]
         },
         "batch_size": {

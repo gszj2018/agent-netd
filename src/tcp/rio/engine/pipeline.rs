@@ -74,7 +74,6 @@ struct Flow {
     free: Vec<usize>,
     // Receive submission order, including gaps whose completions have not yet arrived.
     ordered: VecDeque<usize>,
-    depth: usize,
     receiving: usize,
     sending: usize,
     input: Input,
@@ -82,14 +81,11 @@ struct Flow {
 }
 
 impl Flow {
-    fn new(depth: u32) -> Self {
-        let depth = depth as usize;
-        let slots = 2 * depth;
+    fn new(slots: usize) -> Self {
         Self {
             slots: vec![Slot::Free; slots],
             free: (0..slots).collect(),
             ordered: VecDeque::with_capacity(slots),
-            depth,
             receiving: 0,
             sending: 0,
             input: Input::Open,
@@ -101,7 +97,7 @@ impl Flow {
     fn pump(&mut self, mut submit: impl FnMut(usize, Operation, bool) -> io::Result<()>) -> io::Result<()> {
         // Every outstanding receive is in ordered. If they account for the whole queue,
         // there is no ready data or EOF to inspect, even after a send frees capacity.
-        while self.ordered.len() > self.receiving && self.sending < self.depth {
+        while self.ordered.len() > self.receiving {
             let slot = self.ordered[0];
             match self.slots[slot] {
                 Slot::Pending(Operation::Receive) => break,
@@ -109,12 +105,11 @@ impl Flow {
                     if self.input == Input::Ended {
                         return Err(io::Error::new(io::ErrorKind::InvalidData, "RIO data after ordered EOF"));
                     }
-                    // Defer only if this pump can submit the very next send before a gap, EOF or backpressure.
-                    let defer = self.sending + 1 < self.depth
-                        && self
-                            .ordered
-                            .get(1)
-                            .is_some_and(|&next| matches!(self.slots[next], Slot::Ready(_)));
+                    // A ready slot already owns everything needed to send, up to the next gap or EOF.
+                    let defer = self
+                        .ordered
+                        .get(1)
+                        .is_some_and(|&next| matches!(self.slots[next], Slot::Ready(_)));
                     let operation = Operation::Send(length);
                     submit(slot, operation, defer)?;
                     self.slots[slot] = Slot::Pending(operation);
@@ -132,12 +127,9 @@ impl Flow {
         if self.input != Input::Open {
             return Ok(());
         }
-        // The final receive triggers this refill even when free slots, not depth, limit the batch.
-        let count = (self.depth - self.receiving).min(self.free.len());
-        for index in 0..count {
-            let slot = *self.free.last().unwrap();
+        while let Some(&slot) = self.free.last() {
             debug_assert!(matches!(self.slots[slot], Slot::Free));
-            submit(slot, Operation::Receive, index + 1 < count)?;
+            submit(slot, Operation::Receive, self.free.len() > 1)?;
             self.free.pop();
             self.slots[slot] = Slot::Pending(Operation::Receive);
             self.ordered.push_back(slot);
@@ -185,8 +177,8 @@ impl Flow {
     }
 
     fn needs_immediate_pump(&self) -> bool {
-        // Never defer a depth-one flow, ordered EOF handling, or a low receive window we can refill.
-        self.depth == 1 || self.input != Input::Open || (self.receiving <= self.depth / 2 && !self.free.is_empty())
+        let slots = self.slots.len();
+        slots == 2 || self.input != Input::Open || (self.receiving <= slots / 4 && !self.free.is_empty())
     }
 
     fn should_shutdown(&self) -> bool {
@@ -204,7 +196,7 @@ impl Pipeline {
     pub(super) fn new(pair: [RegisteredBuffer; 2], mut buffers: Vec<RegisteredBuffer>, read_eof: bool) -> Self {
         let capacity = pair[0].capacity();
         buffers.extend(pair);
-        let mut flow = Flow::new((buffers.len() / 2) as u32);
+        let mut flow = Flow::new(buffers.len());
         if read_eof {
             flow.input = Input::Ended;
         }

@@ -75,8 +75,8 @@ pub(crate) fn rio_settings(config: &IoOptimizeConfig, max_connections: u32) -> R
             "optimize.io.rio.low_watermark must not exceed max_buffers",
         ));
     }
-    if !(1..=256).contains(&rio.depth) {
-        return Err(Error::Config("optimize.io.rio.depth must be in 1..=256"));
+    if !(2..=512).contains(&rio.depth) {
+        return Err(Error::Config("optimize.io.rio.depth must be in 2..=512"));
     }
     if !(1..=1024).contains(&rio.batch_size) {
         return Err(Error::Config("optimize.io.rio.batch_size must be in 1..=1024"));

@@ -20,7 +20,7 @@ pub(crate) fn sample_config(policy_file: &Path) -> Value {
     let io = &mut config["optimize"]["io"];
     io["buffer_size"] = 262_144.into();
     io["rio"] = yaml_serde::from_str(
-        "{queue_size: 10000, max_buffers: 512, low_watermark: 128, depth: 32, batch_size: 64, completion_budget: 256}",
+        "{queue_size: 10000, max_buffers: 512, low_watermark: 128, depth: 64, batch_size: 64, completion_budget: 256}",
     )
     .unwrap();
     config

@@ -90,7 +90,8 @@ async fn worker_can_join_before_live_streams_and_setup_waiters_resume() {
 async fn rio_transfers_after_protocol_io_and_preserves_half_close() {
     timeout(Duration::from_secs(10), async {
         let mut settings = rio_settings(BUFFER_SIZE);
-        settings.depth = 2;
+        settings.depth = 4;
+        settings.queue_size = 16; // Two sockets with four receive and four send requests each.
         let worker = Worker::start(1, settings).await.unwrap();
         let service = worker.client();
         let mut listener = service.bind("127.0.0.1:0".parse().unwrap()).await.unwrap();
@@ -183,7 +184,7 @@ async fn exchange(
 async fn shared_queue_transfers_concurrent_sessions_with_backpressure() {
     timeout(Duration::from_secs(15), async {
         let mut settings = rio_settings(BUFFER_SIZE);
-        settings.depth = 4;
+        settings.depth = 8;
         let worker = Worker::start(2, settings).await.unwrap();
         let service = worker.client();
         let mut listener = service.bind("127.0.0.1:0".parse().unwrap()).await.unwrap();
@@ -216,10 +217,10 @@ async fn shared_queue_transfers_concurrent_sessions_with_backpressure() {
 }
 
 #[tokio::test]
-async fn busy_queue_allows_new_connections_and_cancellation() {
-    timeout(Duration::from_secs(15), async {
+async fn busy_queue_allows_new_connections_cancellation_and_shutdown() {
+    async fn run(stop_worker: bool) {
         let mut settings = rio_settings(BUFFER_SIZE);
-        settings.depth = 4;
+        settings.depth = 8;
         // The second session can afford full depth but starts below the watermark.
         settings.max_buffers = 32;
         settings.low_watermark = 16;
@@ -258,14 +259,22 @@ async fn busy_queue_allows_new_connections_and_cancellation() {
             _ = traffic => unreachable!(),
             () = other => {}
         }
-        active.cancel();
-        assert!(matches!(active.wait().await.result, Err(TransferError::Cancelled)));
+        if stop_worker {
+            // Stop with the busy session still open, before the waiter resumes.
+            worker.shutdown().await.unwrap();
+            assert!(matches!(active.wait().await.result, Err(TransferError::Cancelled)));
+        } else {
+            active.cancel();
+            assert!(matches!(active.wait().await.result, Err(TransferError::Cancelled)));
+            worker.shutdown().await.unwrap();
+        }
         scope.wait().await;
         drop((client, target, listener));
-        worker.shutdown().await.unwrap();
-    })
-    .await
-    .unwrap();
+    }
+
+    for stop_worker in [false, true] {
+        timeout(Duration::from_secs(15), run(stop_worker)).await.unwrap();
+    }
 }
 
 #[tokio::test]
@@ -390,7 +399,7 @@ async fn a_released_tls_view_cannot_transfer_its_draining_socket() {
 async fn cancellation_drains_completions_and_releases_session_capacity() {
     timeout(Duration::from_secs(10), async {
         let mut settings = rio_settings(BUFFER_SIZE);
-        settings.depth = 4;
+        settings.depth = 8;
         settings.max_buffers = 4;
         let worker = Worker::start(1, settings).await.unwrap();
         let service = worker.client();
@@ -437,7 +446,7 @@ async fn cancellation_drains_completions_and_releases_session_capacity() {
 async fn connection_closure_ends_both_directions() {
     timeout(Duration::from_secs(10), async {
         let mut settings = rio_settings(BUFFER_SIZE);
-        settings.depth = 4;
+        settings.depth = 8;
         let worker = Worker::start(1, settings).await.unwrap();
         let service = worker.client();
         let mut listener = service.bind("127.0.0.1:0".parse().unwrap()).await.unwrap();
@@ -625,8 +634,8 @@ fn request_queue_failure_returns_both_ordinary_buffers() {
 
     let mut settings = rio_settings(BUFFER_SIZE);
     settings.max_buffers = 4;
-    settings.depth = 2;
-    settings.queue_size = 2; // One RQ would need four slots, independently of the pool limit.
+    settings.depth = 4;
+    settings.queue_size = 4; // One RQ would need eight slots, independently of the pool limit.
     let api = Api::load().unwrap();
     let mut pool = BufferPool::new(api, settings);
     let port = Arc::new(CompletionPort::new().unwrap());

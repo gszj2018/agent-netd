@@ -35,7 +35,7 @@ async fn rio_tls_uses_both_registered_directions_and_drains_after_cancellation()
         ] {
             let mut config = io_config(true, capacity);
             let rio = config.rio.as_mut().unwrap();
-            rio.depth = 4;
+            rio.depth = 8;
             rio.max_buffers = 4;
             rio.low_watermark = 4;
             let service = RioService::start(&config, 2).await.unwrap();

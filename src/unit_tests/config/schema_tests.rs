@@ -52,6 +52,12 @@ fn requires_all_non_optional_config_fields() {
             &["optimize"],
             &["optimize", "io"],
             &["optimize", "io", "buffer_size"],
+            &["optimize", "io", "rio", "queue_size"],
+            &["optimize", "io", "rio", "max_buffers"],
+            &["optimize", "io", "rio", "low_watermark"],
+            &["optimize", "io", "rio", "depth"],
+            &["optimize", "io", "rio", "batch_size"],
+            &["optimize", "io", "rio", "completion_budget"],
         ],
     );
     let mut policy = sample_policy();
@@ -138,7 +144,11 @@ fn rejects_invalid_optimization_values() {
             Err(Error::Yaml { .. })
         ));
     }
-    for (field, value) in [("queue_size", "invalid".into()), ("unknown", 1.into())] {
+    for (field, value) in [
+        ("queue_size", "invalid".into()),
+        ("depth", (-1).into()),
+        ("unknown", 1.into()),
+    ] {
         let mut main = sample_config();
         main["optimize"]["io"]["rio"][field] = value;
         assert!(matches!(

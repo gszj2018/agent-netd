@@ -166,8 +166,14 @@ fn rio_settings_are_required_and_validated_only_when_rio_is_active() {
             let result = compile_config(main, &sample_policy(), EMPTY_CREDENTIALS);
             assert_eq!(result.is_err(), cfg!(windows) && rio, "{features}");
         };
-        main["optimize"]["io"]["rio"]["depth"] = 0.into();
-        check(&main);
+        for depth in [2, 3, 64, 512] {
+            main["optimize"]["io"]["rio"]["depth"] = depth.into();
+            compile_config(&main, &sample_policy(), EMPTY_CREDENTIALS).unwrap();
+        }
+        for depth in [0, 1, 513] {
+            main["optimize"]["io"]["rio"]["depth"] = depth.into();
+            check(&main);
+        }
         main["optimize"]["io"].as_mapping_mut().unwrap().remove("rio");
         check(&main);
     }

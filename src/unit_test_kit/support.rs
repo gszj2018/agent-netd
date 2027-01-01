@@ -36,7 +36,7 @@ pub(crate) fn sample_config() -> Value {
     let io = &mut config["optimize"]["io"];
     io["enabled"] = yaml_serde::from_str("[splice]").unwrap();
     io["rio"] = yaml_serde::from_str(
-        "{queue_size: 10000, max_buffers: 128, low_watermark: 0, depth: 1, batch_size: 64, completion_budget: 256}",
+        "{queue_size: 10000, max_buffers: 128, low_watermark: 0, depth: 2, batch_size: 64, completion_budget: 256}",
     )
     .unwrap();
     config
@@ -50,7 +50,7 @@ pub(crate) fn io_config(enabled: bool, buffer_size: u32) -> crate::config::runti
             queue_size: 10_000,
             max_buffers: 128,
             low_watermark: 0,
-            depth: 1,
+            depth: 2,
             batch_size: 64,
             completion_budget: 256,
         }),
